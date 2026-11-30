@@ -221,8 +221,28 @@ mod tests {
     #[test]
     fn extract_returns_scanner_negative_invalid_json_without_parsing() {
         let (tx, _rx) = mpsc::channel(1);
-        let config =
-            serde_json::from_str(include_str!("../../kv-orchestration.example.json")).unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "caller_id": "router-kv-orchestrator",
+            "control_bearer": "test-control",
+            "queue_capacity": 8,
+            "max_operations": 8,
+            "max_workers": 2,
+            "max_engine_bytes": 65536,
+            "rpc_timeout_ms": 1000,
+            "poll_ms": 50,
+            "operation_ttl_ms": 1000,
+            "limits": {
+                "max_sessions": 8,
+                "max_branches": 16,
+                "max_requests": 16,
+                "max_token_material_bytes": 65536,
+                "max_claims": 8,
+                "max_intents": 8,
+                "max_identifier_bytes": 128,
+                "max_components": 8
+            }
+        }))
+        .unwrap();
         let runtime = Runtime {
             tx,
             dropped_routes: Arc::new(AtomicU64::new(0)),

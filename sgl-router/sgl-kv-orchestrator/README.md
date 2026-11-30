@@ -8,10 +8,35 @@ Engine executes the action through HiCache.
 
 Enable Engine KV control with `--kv-control-config` and hierarchical caching.
 Use a shared Mooncake namespace for storage transfers. Configure the Router
-with `--kv-orchestration-config` and a protected copy of
-[kv-orchestration.example.json](kv-orchestration.example.json). Send its
-`control_bearer` as an `Authorization: Bearer <control_bearer>` header on
-Router KV control and lifecycle requests.
+with `--kv-orchestration-config <FILE>` pointing to a protected JSON file such
+as:
+
+```json
+{
+  "caller_id": "router-kv-orchestrator",
+  "control_bearer": "replace-with-control-token",
+  "queue_capacity": 64,
+  "max_operations": 128,
+  "max_workers": 8,
+  "max_engine_bytes": 8388608,
+  "rpc_timeout_ms": 5000,
+  "poll_ms": 100,
+  "operation_ttl_ms": 60000,
+  "limits": {
+    "max_sessions": 128,
+    "max_branches": 512,
+    "max_requests": 2048,
+    "max_token_material_bytes": 67108864,
+    "max_claims": 512,
+    "max_intents": 256,
+    "max_identifier_bytes": 128,
+    "max_components": 64
+  }
+}
+```
+
+Send its `control_bearer` as an `Authorization: Bearer <control_bearer>` header
+on Router KV control and lifecycle requests.
 
 | Action | Use |
 | --- | --- |
@@ -93,5 +118,5 @@ page-aligned prefix and forwards the full inference input immediately.
 The Router discovers the Engine protocol at `GET /v1/kv/capabilities` and
 sends version `1.0` actions in a version `0.1` envelope to
 `POST /v1/kv/control`. See the
-[Engine control README](../python/sglang/srt/managers/kv_control/README.md)
+[Engine control README](../../python/sglang/srt/managers/kv_control/README.md)
 for Engine setup and command envelopes.
