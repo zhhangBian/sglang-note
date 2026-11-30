@@ -357,6 +357,8 @@ class TestPublicKVProtocol(CustomTestCase):
             ("pin", pin, Pin),
             ("pin", dict(pin, revision=1 << 53), "invalid_payload"),
             ("pin", dict(pin, priority=1 << 31), "invalid_payload"),
+            ("pin", dict(pin, ttl_seconds=float("nan")), "invalid_payload"),
+            ("pin", dict(pin, ttl_seconds=float("inf")), "invalid_payload"),
             ("pin", dict(pin, mode="release"), "invalid_payload"),
             ("pin", dict(pin, owner_task={}), "invalid_payload"),
             ("prefetch", dict(prefetch, target="request_cached"), "invalid_payload"),

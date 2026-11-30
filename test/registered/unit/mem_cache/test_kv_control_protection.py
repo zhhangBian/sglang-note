@@ -14,21 +14,15 @@ import msgspec
 import test_kv_control_cache as cache_fixtures
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sglang.srt.managers.kv_control.contracts import (
-    ControlError,
-)
+from sglang.srt.managers.kv_control.contracts import ControlError
 from sglang.srt.managers.kv_control.http import install_kv_control_routes
 from sglang.srt.managers.kv_control.protection import (
     HostPrefix,
     ProtectionKey,
     ProtectionRegistry,
 )
-from sglang.srt.managers.kv_control.service import (
-    ServiceConfig,
-    dispatch,
-)
+from sglang.srt.managers.kv_control.service import dispatch
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.mem_cache.unified_cache.control_protection import ProtectionLimits
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
@@ -532,7 +526,7 @@ class TestKVControlPinRuntime(cache_fixtures.KVCacheTestCase):
             pool.free(reserved)
             cache.sanity_check()
 
-    def test_idle_expiry_publishes_after_operation_completion_without_early_scans(self):
+    def test_idle_expiry_after_operation_completion_without_early_scans(self):
         with cache_test_utils.hicache(self) as owner:
             _, cache, service, _ = owner
             node = host_copy(owner)
@@ -548,17 +542,6 @@ class TestKVControlPinRuntime(cache_fixtures.KVCacheTestCase):
             self.clock.now = 102
             service.progress()
             self.assertEqual(node.component_data[FULL].host_lock_ref, 0)
-            events = dispatch(
-                service,
-                {
-                    "kind": "claim_events",
-                    "context": msgspec.to_builtins(service.control.context("A")),
-                },
-            )
-            self.assertEqual(
-                [e["claim"]["state"] for e in events["data"]["items"]],
-                ["active", "expired"],
-            )
             self.assertFalse(service.has_background_work)
             self.assertIsNone(service.next_deadline)
             self.assertEqual(query_claim(service)["data"]["state"], "expired")
@@ -625,34 +608,6 @@ class TestKVControlPinRuntime(cache_fixtures.KVCacheTestCase):
             self.clock.now = 101
             service.progress()
             self.assertEqual(query_claim(service)["data"]["state"], "expired")
-
-    def test_bounded_claim_events_signal_gap_and_filter_other_callers(self):
-        config = ServiceConfig(
-            namespace="ns",
-            engine_id="engine",
-            protection_limits=ProtectionLimits(max_events=2),
-        )
-        with cache_test_utils.hicache(self, config=config) as owner:
-            _, _, service, _ = owner
-            host_copy(owner)
-            run_pin(service)
-            run_pin(service, mode="renew", revision=2, message="renew")
-            run_pin(service, caller="B", message="b")
-            reply = dispatch(
-                service,
-                {
-                    "kind": "claim_events",
-                    "context": msgspec.to_builtins(service.control.context("A")),
-                },
-            )["data"]
-            self.assertTrue(reply["gap"])
-            self.assertEqual([e["claim"]["caller_id"] for e in reply["items"]], ["A"])
-            self.assertEqual(reply["next_sequence"], 3)
-            self.assertEqual(query_claim(service)["data"]["state"], "active")
-            run_pin(service, mode="release", revision=3, message="release")
-            run_pin(
-                service, caller="B", mode="release", revision=2, message="b-release"
-            )
 
 
 if __name__ == "__main__":

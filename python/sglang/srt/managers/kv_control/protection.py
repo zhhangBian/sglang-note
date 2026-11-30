@@ -11,7 +11,6 @@ import time
 from array import array
 from collections import OrderedDict
 from collections.abc import Callable
-from itertools import islice
 from typing import TYPE_CHECKING, Literal
 
 import msgspec
@@ -171,7 +170,6 @@ class ProtectionRegistry:
         self._physical_refs: dict[int, int] = {}
         self._priority_refs: dict[int, dict[ProtectionKey, int]] = {}
         self.priorities: dict[int, int] = {}
-        self._pending_changes: dict[ProtectionKey, ProtectionSnapshot] = {}
         self._retired: OrderedDict[ProtectionKey, _Record] = OrderedDict()
         self._deadlines: list[tuple[float, ProtectionKey, int]] = []
         self._invalidated = ""
@@ -206,9 +204,7 @@ class ProtectionRegistry:
         ):
             # Reset destroyed the old tree/allocator ownership. Replaying old
             # receipts against recycled node IDs would release unrelated locks.
-            self._pending_changes.update(
-                (s.key, s) for s in self._invalidate("cache_reset", release_holds=False)
-            )
+            self._invalidate("cache_reset", release_holds=False)
 
     def _now(self) -> float:
         now = self._clock()
@@ -246,8 +242,8 @@ class ProtectionRegistry:
         if not isinstance(key, ProtectionKey):
             raise ControlError("invalid", "Protection requires a typed claim key")
         record = self._records.get(key) or self._retired.get(key)
-        if record is not None and self._expire(record, now):
-            self._pending_changes[key] = record.snapshot
+        if record is not None:
+            self._expire(record, now)
         return record
 
     def _replay(
@@ -636,7 +632,6 @@ class ProtectionRegistry:
             self._set_priority(record, None)
             record.pages = frozenset()
             del self._records[record.snapshot.key]
-            self._pending_changes.pop(record.snapshot.key, None)
             record.snapshot = msgspec.structs.replace(
                 record.snapshot,
                 state=state,
@@ -652,8 +647,7 @@ class ProtectionRegistry:
     def _remember_retired(self, record):
         self._retired[record.snapshot.key] = record
         if len(self._retired) > self.max_records:
-            key, _ = self._retired.popitem(last=False)
-            self._pending_changes.pop(key, None)
+            self._retired.popitem(last=False)
 
     def _schedule(self, snapshot):
         if snapshot.expires_at is None:
@@ -683,31 +677,27 @@ class ProtectionRegistry:
             heapq.heappop(self._deadlines)
         return None
 
-    def _expire(self, record: _Record, now: float) -> bool:
+    def _expire(self, record: _Record, now: float) -> None:
         snapshot = record.snapshot
         if (
             snapshot.state != "active"
             or snapshot.expires_at is None
             or snapshot.expires_at > now
         ):
-            return False
+            return
         if snapshot.priority is None:
             self._retire(record, state="expired", reason="ttl_expired")
         else:
             self._drop_holds(record)
             record.snapshot = msgspec.structs.replace(snapshot, expires_at=None)
-        return True
 
-    def host_evicted(self, pages) -> tuple[ProtectionSnapshot, ...]:
+    def host_evicted(self, pages) -> None:
         self._check()
         keys = {key for page in pages for key in self._priority_refs.get(page, ())}
-        changes = []
         for key in sorted(keys):
             record = self._records[key]
             assert not record.holds, "Capacity eviction must respect L2 host holds"
             self._retire(record, state="invalidated", reason="host_evicted")
-            changes.append(record.snapshot)
-        return tuple(changes)
 
     def get(self, key: ProtectionKey) -> ProtectionSnapshot | None:
         self._check()
@@ -715,11 +705,7 @@ class ProtectionRegistry:
         return record.snapshot if record is not None else None
 
     def expire(self, *, limit: int = 64) -> tuple[ProtectionSnapshot, ...]:
-        """Retire a bounded batch and return unreported expiry/reset changes.
-
-        Lazy expiry and reset detection also enqueue their latest change per
-        claim, keeping publication work within the revision record bound.
-        """
+        """Expire a bounded batch of claims whose deadlines have passed."""
         self._check()
         if type(limit) is not int or not 1 <= limit <= 1 << 24:
             raise ControlError(
@@ -727,11 +713,6 @@ class ProtectionRegistry:
             )
         now = self._now()
         expired = []
-        for key in tuple(islice(self._pending_changes, limit)):
-            snapshot = self._pending_changes.pop(key)
-            record = self._records.get(key) or self._retired.get(key)
-            if record is not None and record.snapshot == snapshot:
-                expired.append(snapshot)
         while len(expired) < limit:
             deadline = self._first_deadline()
             if deadline is None or deadline > now:
@@ -742,38 +723,22 @@ class ProtectionRegistry:
             expired.append(record.snapshot)
         return tuple(expired)
 
-    def _invalidate(
-        self, reason: str, *, release_holds: bool
-    ) -> tuple[ProtectionSnapshot, ...]:
-        changes = []
+    def _invalidate(self, reason: str, *, release_holds: bool) -> None:
         for record in list(self._records.values()):
             self._retire(
                 record, state="invalidated", reason=reason, release_holds=release_holds
             )
-            changes.append(record.snapshot)
         self._invalidated = reason
         self._root = None
-        return tuple(changes)
 
-    def invalidate(
-        self, *, reason: str = "cache_cleared"
-    ) -> tuple[ProtectionSnapshot, ...]:
+    def invalidate(self, *, reason: str = "cache_cleared") -> None:
         self._check()
         _identifier(reason, "reason")
-        pending = tuple(
-            s
-            for key, s in self._pending_changes.items()
-            if (record := self._records.get(key) or self._retired.get(key)) is not None
-            and record.snapshot == s
-        )
-        self._pending_changes.clear()
-        return pending + self._invalidate(reason, release_holds=not self._invalidated)
+        self._invalidate(reason, release_holds=not self._invalidated)
 
     @property
     def next_deadline(self) -> float | None:
         self._check()
-        if self._pending_changes:
-            return self._now()
         return self._first_deadline()
 
     @property

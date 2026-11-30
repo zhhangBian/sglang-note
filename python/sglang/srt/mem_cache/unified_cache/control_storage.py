@@ -140,12 +140,11 @@ class StorageCacheTransfers:
             )
             self.executor._hold_host(job.host_locks, (node for node, _, _ in rows))
             # The worker owns the complete hash chain and source slots through ACK.
-            job.operation_id = self.cache.cache_controller.write_storage(
+            job.operation_id = self.cache.cache_controller.write_verified_storage(
                 host_indices,
                 list(job.tokens),
                 hashes,
                 [] if self.cache.hicache_storage_pass_prefix_keys else None,
-                verify_prefix=True,
             )
             self.cache._backup_requested_tokens[job.operation_id] = len(job.tokens)
             self.cache._native_storage_write_results[job.operation_id] = None

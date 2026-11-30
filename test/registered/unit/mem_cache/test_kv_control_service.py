@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Serving control, request completion and static model namespaces."""
+"""Serving control, request completion and model namespaces."""
 
 import unittest
 from array import array
@@ -7,13 +7,16 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import kv_control_test_utils as transfer_fixtures
 import msgspec
 import pytest
 import test_kv_control_cache as cache_fixtures
-from sglang.srt.managers.io_struct import (
-    CheckWeightsReqInput,
-    UpdateWeightFromDiskReqInput,
-    UpdateWeightVersionReqInput,
+from sglang.srt.managers.io_struct import UpdateWeightFromDiskReqInput
+from sglang.srt.managers.kv_control.contracts import (
+    ControlError,
+    Limits,
+    Status,
+    validated,
 )
 from sglang.srt.managers.kv_control.key_namespace import encode_cache_salt
 from sglang.srt.managers.kv_control.service import (
@@ -29,6 +32,7 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from test_kv_control_protection import query_claim, run_pin
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -49,9 +53,6 @@ def service_owner(case, *, namespace_keys=False):
 
 class TestKVControlService(cache_fixtures.KVCacheTestCase):
     def test_owner_watermark_orders_real_ready_remove_and_scoped_reconciliation(self):
-        import kv_control_test_utils as transfer_fixtures
-        from sglang.srt.managers.kv_control.contracts import Status
-
         with transfer_fixtures.hicache(self, storage=True) as owner:
             _, cache, service, dma = owner
             self.assertFalse(cache.tree_core.kv_events.enabled)
@@ -145,7 +146,7 @@ class TestKVControlService(cache_fixtures.KVCacheTestCase):
                 vocab_size=128,
                 cache_salt=salt,
             )
-            scheduler._maybe_namespace_elastic_radix_cache(req)
+            scheduler._maybe_namespace_kv_control(req)
             assert req.cache_salt == encode_cache_salt("ns", salt)
             cache_fixtures.insert(cache, req.origin_input_ids, salt=req.cache_salt)
 
@@ -165,50 +166,70 @@ class TestKVControlService(cache_fixtures.KVCacheTestCase):
             assert not miss["items"] and miss["missing"]
 
 
-class TestKVControlWeights(cache_fixtures.KVCacheTestCase):
-    def test_mutations_rejected_before_touching_runner_or_cache(self):
-        from sglang.srt.managers.scheduler import Scheduler
+    def test_limits_validate_direct_and_nested_inputs(self):
+        self.assertEqual(
+            validated(ServiceConfig(namespace="ns"), ServiceConfig).limits, Limits()
+        )
+        for field in ("max_actions", "retention_seconds"):
+            for value in (0, -1, True, float("nan"), float("inf")):
+                with self.subTest(field=field, value=value):
+                    values = {field: value}
+                    with pytest.raises(ValueError):
+                        Limits(**values)
+                    with pytest.raises(ControlError):
+                        validated({"namespace": "ns", "limits": values}, ServiceConfig)
 
-        with service_owner(self, namespace_keys=True) as (_, service):
-            scheduler = Mock(kv_control_service=service)
-            worker = Mock()
-            flush = Mock()
-            with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
-                manager = SchedulerWeightUpdaterManager(
-                    tp_worker=worker,
-                    draft_worker=None,
-                    memory_saver_adapter=None,
-                    flush_cache=flush,
-                    is_fully_idle=lambda: True,
-                    scheduler=scheduler,
-                )
-            for method in (
-                manager.begin_weight_update,
-                manager.end_weight_update,
-                manager.update_weights_from_disk,
-                manager.update_weights_from_tensor,
-                manager.update_weights_from_distributed,
-                manager.update_weights_from_ipc,
-                manager.release_memory_occupation,
-                manager.resume_memory_occupation,
+
+class TestKVControlWeights(cache_fixtures.KVCacheTestCase):
+    def test_runtime_profile_rejects_memory_saver(self):
+        with get_context().override_server_args(
+            kv_control_config={"namespace": "ns"},
+            enable_memory_saver=True,
+        ):
+            with pytest.raises(
+                ValueError, match="does not support --enable-memory-saver"
             ):
-                with self.subTest(method=method.__name__):
-                    self.assertFalse(method(SimpleNamespace()).success)
-            self.assertFalse(
-                manager.check_weights(
-                    CheckWeightsReqInput(action="reset_tensors")
-                ).success
+                runtime_config()
+
+    def test_weight_version_retires_operations_and_claims(self):
+        with transfer_fixtures.hicache(self, namespace_keys=True) as owner:
+            _, cache, service, dma = owner
+            node = transfer_fixtures.seed(cache)
+            transfer_fixtures.backup_prefix(cache, dma, node, evict=True)
+            pin = run_pin(service, ttl=10, priority=3)
+            self.assertEqual(pin["public_result"]["claim"]["state"], "active")
+
+            tokens = (5, 6, 7, 8)
+            demote_node = transfer_fixtures.seed(cache, tokens)
+            transfer_fixtures.backup_prefix(cache, dma, demote_node, evict=True)
+            operation = transfer_fixtures.public_transfer(
+                service, "demote", "host", "storage", "prior-demote", tokens=tokens
             )
-            self.assertFalse(
-                Scheduler.handle_update_weight_version(
-                    scheduler, UpdateWeightVersionReqInput(new_version="v2")
-                ).success
+            self.assertFalse(operation.status.terminal, operation)
+            old_registry = service.control.registry
+            old_salt = service.cache_salt(None)
+
+            service.on_weight_version_change("v2")
+
+            capabilities = service.capabilities()
+            self.assertEqual(capabilities["weight_updates"], "reset_on_version_change")
+            self.assertEqual(capabilities["cache_salt_namespace"], "ns:wv=v2")
+            self.assertEqual(service.cache_salt(None), encode_cache_salt("ns:wv=v2", None))
+            self.assertNotEqual(service.cache_salt(None), old_salt)
+            self.assertNotEqual(capabilities["engine_epoch"], old_registry.engine_epoch)
+            self.assertEqual(old_registry.get(operation.ref).status, Status.CANCELLED)
+            self.assertFalse(service.has_pending)
+            self.assertEqual(query_claim(service)["error"]["code"], "missing")
+            self.assertEqual(node.component_data[transfer_fixtures.FULL].host_lock_ref, 0)
+            self.assertEqual(
+                dispatch(service, {"kind": "cancel", "ref": operation.ref})["error"][
+                    "code"
+                ],
+                "stale_epoch",
             )
-            self.assertEqual(worker.mock_calls, [])
-            scheduler.record_weight_version_change.assert_not_called()
-            flush.assert_not_called()
-            self.assertIsNone(manager._session)
-            self.assertEqual(service.capabilities()["weight_updates"], "unsupported")
+            self.assertFalse(cache.ongoing_backup)
+            self.assertFalse(cache._native_storage_write_results)
+            cache.sanity_check()
 
     def test_disk_update_uses_normal_runner_when_control_disabled(self):
         worker = Mock()

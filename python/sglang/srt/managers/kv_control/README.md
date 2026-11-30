@@ -28,6 +28,11 @@ scheduler or a tensor-parallel group on one node. Rank-sharded transfers use
 Mooncake FULL MHA with the page_first_direct host layout. File storage also
 supports single-rank tests. Discovery reports the available actions and layout.
 
+KV control cannot be enabled with `--enable-memory-saver`. A weight-version
+change rotates the control epoch, retires active operations and claims, and
+adds the new version to the cache salt namespace. Discover the new epoch
+before issuing another control command.
+
 ## Control API
 
 Use `GET /v1/kv/capabilities` for discovery and `POST /v1/kv/control` for commands.

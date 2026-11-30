@@ -6,7 +6,6 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
-import math
 import time
 import uuid
 from collections.abc import Callable
@@ -14,7 +13,6 @@ from dataclasses import dataclass
 
 import msgspec
 from sglang.srt.managers.kv_control.contracts import (
-    MAX_INTEGER,
     PUBLIC_ACTIONS,
     Acknowledgement,
     ControlContext,
@@ -40,7 +38,6 @@ class FrozenAction(Value):
     action_type: str
     action_version: str
     payload_json: bytes
-    invalid_numbers: bool
 
     def thaw(self) -> KvHintAction:
         return KvHintAction(
@@ -83,46 +80,6 @@ def snapshot_envelope(
         ), tuple(unhandled)
     validated(envelope.message_id, Identifier)
     validated(envelope.protocol_version, Identifier)
-    nodes = 0
-    size = 0
-
-    def inspect(value, depth=0):
-        nonlocal nodes, size
-        nodes += 1
-        size += 1
-        if (
-            depth > 32
-            or nodes > limits.max_json_nodes
-            or size > limits.max_envelope_bytes
-        ):
-            raise ControlError("capacity", "Native JSON complexity exceeds limit")
-        if value is None or type(value) is bool:
-            return False
-        if type(value) is int:
-            if value.bit_length() > 128:
-                raise ControlError("capacity", "JSON integer encoding exceeds limit")
-            return abs(value) > MAX_INTEGER
-        if type(value) is float:
-            return not math.isfinite(value)
-        if type(value) is str:
-            size += len(value)
-            if size > limits.max_envelope_bytes:
-                raise ControlError("capacity", "Native JSON size exceeds limit")
-            return False
-        if type(value) not in (list, dict):
-            raise ControlError("invalid_envelope", "Native payload must be JSON")
-        invalid = False
-        if type(value) is dict:
-            for key, item in value.items():
-                if type(key) is not str:
-                    raise ControlError("invalid_envelope", "JSON keys must be strings")
-                inspect(key, depth + 1)
-                invalid |= inspect(item, depth + 1)
-        else:
-            for item in value:
-                invalid |= inspect(item, depth + 1)
-        return invalid
-
     frozen = []
     seen = set()
     for action in native:
@@ -131,12 +88,11 @@ def snapshot_envelope(
         if action.action_id in seen:
             raise ControlError("invalid_envelope", "Duplicate native action_id")
         seen.add(action.action_id)
-        invalid = inspect(action.payload)
         try:
             encoded = json.dumps(
                 action.payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
             ).encode()
-        except (TypeError, ValueError, OverflowError) as error:
+        except (TypeError, ValueError, OverflowError, RecursionError) as error:
             raise ControlError(
                 "invalid_envelope", "Native payload cannot be serialized"
             ) from error
@@ -146,7 +102,6 @@ def snapshot_envelope(
                 action_type=action.action_type,
                 action_version=action.action_version,
                 payload_json=encoded,
-                invalid_numbers=invalid,
             )
         )
     body = msgspec.json.encode(

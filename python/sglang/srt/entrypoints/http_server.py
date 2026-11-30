@@ -180,7 +180,6 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqInput,
     VertexGenerateReqInput,
 )
-from sglang.srt.managers.kv_control.http import install_kv_control_routes
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -553,6 +552,13 @@ from sglang.srt.runtime_context import (
 
 elastic_ep_router.route_class = ORJSONRoute
 app.include_router(elastic_ep_router)
+
+from sglang.srt.managers.kv_control.http import create_kv_control_router
+
+kv_control_router = create_kv_control_router(
+    lambda: _global_state.tokenizer_manager, route_class=ORJSONRoute
+)
+app.include_router(kv_control_router)
 
 # Outermost, and registered at import so that tokenizer workers get it too.
 add_api_key_middleware(
@@ -1084,9 +1090,6 @@ def _refuse_decision_layout(obj: EmbeddingReqInput) -> None:
     # Only /v1/systemone builds a decision layout, from the prompt it compiles.
     if obj.decision_layout is not None:
         raise ValueError("decision_layout is set only by /v1/systemone")
-
-
-install_kv_control_routes(app, lambda: _global_state.tokenizer_manager)
 
 
 @app.api_route("/flush_cache", methods=["GET", "POST"])

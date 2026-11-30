@@ -3,12 +3,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
 import threading
 import time
 import uuid
-from functools import wraps
 from typing import Annotated
 
 import msgspec
@@ -21,7 +21,6 @@ from sglang.srt.managers.kv_control.contracts import (
     Limits,
     Location,
     OperationRef,
-    Position,
     TokensTarget,
     Value,
     resolve_prefix,
@@ -71,6 +70,7 @@ def parse_config(value):
 def runtime_config():
     from sglang.srt.runtime_context import (
         get_disagg,
+        get_exec,
         get_memory,
         get_parallel,
         get_spec,
@@ -79,6 +79,8 @@ def runtime_config():
     config = parse_config(get_memory().kv_control_config)
     if config is None:
         return None
+    if get_exec().features.enable_memory_saver:
+        raise ValueError("KV control does not support --enable-memory-saver")
     parallel = get_parallel()
     if (
         any(
@@ -160,23 +162,8 @@ class Claim(Value, tag="claim", tag_field="kind"):
     claim_id: Identifier
 
 
-class ClaimEvents(Value, tag="claim_events", tag_field="kind"):
-    context: ControlContext
-    after_sequence: Position = 0
-    limit: PageSize = 256
-
-
 Command = (
-    Capabilities
-    | Submit
-    | Query
-    | Lookup
-    | Ack
-    | Cancel
-    | Residency
-    | Capacity
-    | Claim
-    | ClaimEvents
+    Capabilities | Submit | Query | Lookup | Ack | Cancel | Residency | Capacity | Claim
 )
 
 
@@ -220,6 +207,7 @@ class KVControlService:
                 f"{config.namespace}:tp{self.tp_size}"
                 f":p{cache.tree_core.page_size}:{pool.dtype}"
             )
+        self._base_key_namespace = self.key_namespace
         if self.namespace_keys:
             self.cache_salt(None)  # Reject an unencodable namespace at startup.
         self.control = KVControl(
@@ -320,7 +308,7 @@ class KVControlService:
             if self.tp_group is not None
             else "single_owner",
             "tp_size": self.tp_size,
-            "weight_updates": "unsupported",
+            "weight_updates": "reset_on_version_change",
             "cache_salt_namespace": self.key_namespace if self.namespace_keys else None,
             "cache_salt_encoding": SALT_ENCODING
             if self.namespace_keys
@@ -348,7 +336,8 @@ class KVControlService:
 
     def invalidate_protection(self, *, reason):
         protection = self.control.executor.protection
-        return protection.invalidate(reason=reason) if protection is not None else ()
+        if protection is not None:
+            protection.invalidate(reason=reason)
 
     def progress_protection(self, *, limit=64):
         protection = self.control.executor.protection
@@ -373,6 +362,31 @@ class KVControlService:
         self.control.reset(self.config.namespace, engine_epoch=epoch)
         self.control.executor = self._bind_executor()
         self.control.registry.cache_watermark = self.cache_watermark
+
+    def on_weight_version_change(self, new_version: str | None) -> None:
+        if new_version:
+            key_namespace = f"{self._base_key_namespace}:wv={new_version}"
+            if self.namespace_keys:
+                encode_cache_salt(key_namespace, None)
+
+        self.invalidate_protection(reason="weight_version_change")
+        self.control.cancel_pending()
+        # Storage workers keep the old host slots until their acknowledgements.
+        while self.control.registry.capacity()["active"]:
+            self.control.progress()
+            if self.control.registry.capacity()["active"]:
+                time.sleep(0.001)
+
+        if new_version:
+            self.key_namespace = key_namespace
+        # Keep demand and admission receipts held by ordinary requests until
+        # they finish. The weight updater still owns the physical cache flush.
+        reads = self.control.executor.storage_reads
+        self.cache.tree_core.control_state.reset()
+        self.reset_after_cache_flush()
+        if reads is not None:
+            reads.executor = self.control.executor
+            self.control.executor.storage_reads = reads
 
     def _claim_view(self, caller_id, claim_id):
         claim = self.control.executor.protection.get(
@@ -427,7 +441,7 @@ class KVControlService:
             return registry.acknowledge(context, command.message_id)
         if isinstance(command, Cancel):
             return control.cancel(command.ref)
-        if isinstance(command, (Claim, ClaimEvents)):
+        if isinstance(command, Claim):
             protection = control.executor.protection
             if protection is None:
                 raise ControlError("unsupported", "L2 protection is unavailable")
@@ -436,13 +450,7 @@ class KVControlService:
                     "invalid_payload",
                     "Claim queries require an independent caller context",
                 )
-            if isinstance(command, Claim):
-                return self._claim_view(context.caller_id, command.claim_id)
-            return protection.changes(
-                caller_id=context.caller_id,
-                after_sequence=command.after_sequence,
-                limit=command.limit,
-            )
+            return self._claim_view(context.caller_id, command.claim_id)
         if isinstance(command, Residency):
             snapshot = control.executor.residency(
                 resolve_prefix(command.target, context, self.config.limits),
@@ -529,31 +537,6 @@ def sleep_on_idle(sleeper, service):
         sleeper.maybe_sleep(timeout_ms=timeout_ms)
 
 
-def requires_mutable_weights(response_type):
-    return _requires_uncontrolled_cache(
-        response_type, "KV control requires fixed model weights"
-    )
-
-
-def requires_resident_memory(response_type):
-    return _requires_uncontrolled_cache(
-        response_type, "KV control requires resident model and cache memory"
-    )
-
-
-def _requires_uncontrolled_cache(response_type, message):
-    def decorate(function):
-        @wraps(function)
-        def wrapped(self, recv_req):
-            if getattr(self.scheduler, "kv_control_service", None) is not None:
-                return response_type(success=False, message=message)
-            return function(self, recv_req)
-
-        return wrapped
-
-    return decorate
-
-
 async def send_tokenizer_control(manager, command):
     from sglang.srt.runtime_context import get_parallel
 
@@ -567,7 +550,11 @@ async def send_tokenizer_control(manager, command):
                 "reason": "KV control requires one TP group",
             },
         }
-    response = await manager.kv_control_communicator(
-        KVControlReqInput(request_id=uuid.uuid4().hex, command=command)
+    # Keep the communicator slot until its reply arrives even if the caller
+    # disconnects, so the next request cannot consume the cancelled call's reply.
+    response = await asyncio.shield(
+        manager.kv_control_communicator(
+            KVControlReqInput(request_id=uuid.uuid4().hex, command=command)
+        )
     )
     return response[0].result

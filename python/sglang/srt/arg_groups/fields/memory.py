@@ -22,13 +22,6 @@ class Memory(msgspec.Struct):
     """Namespace ``memory``."""
 
     _NS_PATH = "memory"
-    kv_control_config: A[
-        Optional[Dict[str, Any]],
-        Arg(
-            help="Enable standalone Engine KV cache control (PIN, PREFETCH, DEMOTE) with a JSON object containing the model/weight namespace, optional engine_id and bounded limits.",
-            type_parser=json.loads,
-        ),
-    ] = None
     radix_eviction_policy: A[
         str,
         Arg(
@@ -348,5 +341,16 @@ class Memory(msgspec.Struct):
             "Path to the FlexKV YAML / JSON configuration file. "
             "Equivalent to setting the FLEXKV_CONFIG_PATH environment "
             "variable."
+        ),
+    ] = None
+
+    # -------------------------------------------------------------------------
+    # KV cache control
+    # -------------------------------------------------------------------------
+    kv_control_config: A[
+        Optional[Dict[str, Any]],
+        Arg(
+            help="Enable standalone Engine KV cache control (PIN, PREFETCH, DEMOTE) with a JSON object containing the model/weight namespace, optional engine_id and bounded limits.",
+            type_parser=json.loads,
         ),
     ] = None

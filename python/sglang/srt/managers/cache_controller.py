@@ -1709,28 +1709,27 @@ class HiCacheController:
                 prefix_keys = prefix_keys + batch_hashes
             operation.completed_tokens += self.page_size * len(batch_hashes)
 
+    def _verify_backup_prefix(self, operation) -> int:
+        # A bounded backend can evict earlier pages while writing the tail.
+        written = operation.completed_tokens
+        extra_info = HiCacheStorageExtraInfo(prefix_keys=operation.prefix_keys)
+        verify = getattr(self.storage_backend, "verify_backup_prefix", None)
+        if verify is None:
+            present = self.storage_backend.batch_exists(
+                operation.hash_value, extra_info
+            )
+        else:
+            present = verify(operation.hash_value, operation.host_indices, extra_info)
+        return min(written, present * self.page_size)
+
     def _page_backup_or_log(self, operation):
+        verify_prefix = getattr(operation, "verify_backup_prefix", False)
         try:
             self._page_backup(operation)
-            if getattr(operation, "verify_backup_prefix", False):
-                # A bounded backend can evict an earlier batch while the tail
-                # is being written. Certify the jointly reusable prefix at the
-                # worker boundary, not the sum of successful batch receipts.
-                written = operation.completed_tokens
-                operation.completed_tokens = 0
-                extra_info = HiCacheStorageExtraInfo(prefix_keys=operation.prefix_keys)
-                verify = getattr(self.storage_backend, "verify_backup_prefix", None)
-                if verify is None:
-                    present = self.storage_backend.batch_exists(
-                        operation.hash_value, extra_info
-                    )
-                else:
-                    present = verify(
-                        operation.hash_value, operation.host_indices, extra_info
-                    )
-                operation.completed_tokens = min(written, present * self.page_size)
+            if verify_prefix:
+                operation.completed_tokens = self._verify_backup_prefix(operation)
         except Exception:
-            if getattr(operation, "verify_backup_prefix", False):
+            if verify_prefix:
                 operation.completed_tokens = 0
             logger.exception(
                 "HiCache backup failed after %d tokens", operation.completed_tokens

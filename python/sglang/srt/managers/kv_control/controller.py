@@ -140,11 +140,6 @@ class KVControl:
                         "unsupported", "Unsupported native protocol version"
                     )
                 payload = parse_action(frozen.thaw())
-                if frozen.invalid_numbers:
-                    raise ControlError(
-                        "invalid_payload",
-                        "JSON numbers must be finite and within the exact integer bound",
-                    )
                 scope = None
                 if self.executor is None:
                     raise ControlError(
@@ -506,6 +501,10 @@ class KVControl:
             if len(results) >= limit:
                 break
         return tuple(results)
+
+    def cancel_pending(self) -> None:
+        for pending in tuple(self._pending.values()):
+            self.cancel(pending.ref)
 
     def reset(self, namespace: str, *, engine_epoch: str | None = None) -> None:
         """Rotate logical generation after the owner has drained/reset real caches."""

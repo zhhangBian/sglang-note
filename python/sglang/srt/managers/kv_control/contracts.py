@@ -30,30 +30,27 @@ class Value(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=Tru
     """Transport values use immutable children as well as frozen fields."""
 
 
-class Limits(Value):
-    max_actions: int = 128
-    max_envelope_bytes: int = 1 << 20
-    max_json_nodes: int = 100000
-    max_active: int = 1024
-    max_records: int = 4096
-    max_messages: int = 8192
-    retention_seconds: float = 300.0
-    max_scope_spans: int = 4096
-    max_scope_tokens: int = MAX_SCOPE_TOKENS
-    max_page_size: int = 256
+PositiveLimit: TypeAlias = Annotated[int, msgspec.Meta(ge=1, le=MAX_INTEGER)]
 
+
+class _LimitFields(Value):
+    max_actions: PositiveLimit = 128
+    max_envelope_bytes: PositiveLimit = 1 << 20
+    max_active: PositiveLimit = 1024
+    max_records: PositiveLimit = 4096
+    max_messages: PositiveLimit = 8192
+    retention_seconds: Annotated[float, msgspec.Meta(gt=0)] = 300.0
+    max_scope_spans: PositiveLimit = 4096
+    max_scope_tokens: PositiveLimit = MAX_SCOPE_TOKENS
+    max_page_size: PositiveLimit = 256
+
+
+class Limits(_LimitFields, kw_only=True):
     def __post_init__(self):
-        for name in self.__struct_fields__:
-            value = getattr(self, name)
-            if name == "retention_seconds":
-                if (
-                    type(value) not in (int, float)
-                    or not math.isfinite(value)
-                    or value <= 0
-                ):
-                    raise ValueError("retention_seconds must be finite and positive")
-            elif type(value) is not int or not 1 <= value <= MAX_INTEGER:
-                raise ValueError(f"{name} must be a positive bounded integer")
+        # msgspec constructors skip field validation.
+        limits = msgspec.convert(msgspec.structs.asdict(self), type=_LimitFields)
+        if not math.isfinite(limits.retention_seconds):
+            raise ValueError("retention_seconds must be finite and positive")
 
 
 class ControlContext(Value):

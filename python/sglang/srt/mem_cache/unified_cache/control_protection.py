@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Synchronous local L2 PIN execution and bounded owner-confirmed feedback."""
+"""Synchronous local L2 PIN execution and claim state."""
 
 from __future__ import annotations
 
 import heapq
-from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated
 
@@ -46,12 +45,6 @@ class ProtectionLimits(Value):
     max_scope_tokens: Budget = 65536
     max_scope_prefixes: Budget = 256
     max_ttl_seconds: Seconds = 86400.0 * 365
-    max_events: Budget = 4096
-
-
-class ClaimEvent(Value):
-    sequence: int
-    claim: ClaimState
 
 
 class HostCacheProtection:
@@ -64,11 +57,6 @@ class HostCacheProtection:
         max_result_targets: int,
         prepare_shards=None,
     ):
-        if type(limits.max_events) is not int or not 1 <= limits.max_events <= 1 << 24:
-            raise ControlError(
-                "invalid_payload",
-                "Protection event budget must be bounded and positive",
-            )
         self.executor = executor
         self.clock = clock
         self._max_result_targets = min(
@@ -81,15 +69,9 @@ class HostCacheProtection:
             namespace=executor.config.namespace,
             clock=clock,
             prepare_shards=prepare_shards,
-            **{
-                name: getattr(limits, name)
-                for name in limits.__struct_fields__
-                if name != "max_events"
-            },
+            **msgspec.structs.asdict(limits),
         )
         executor.control_state.host_priorities = self.registry.priorities
-        self._events: deque[ClaimEvent] = deque(maxlen=limits.max_events)
-        self._sequence = 0
         self._root = executor.core.root_node
         self._deadline = None
 
@@ -130,13 +112,6 @@ class HostCacheProtection:
             location=PublicLocation(tier="host", engine_id=self.executor.engine_id),
         )
 
-    def _publish(self, snapshot: ProtectionSnapshot) -> ClaimState:
-        state = self.state(snapshot)
-        self._sequence += 1
-        self._events.append(ClaimEvent(sequence=self._sequence, claim=state))
-        self._deadline = self.registry.next_deadline
-        return state
-
     def get(self, *, caller_id: str, claim_id: str) -> ClaimState:
         snapshot = self.registry.get(
             ProtectionKey(caller_id=caller_id, claim_id=claim_id)
@@ -145,45 +120,26 @@ class HostCacheProtection:
             raise ControlError(
                 "missing", "Protection claim is not recorded in this epoch"
             )
+        self._deadline = self.registry.next_deadline
         return self.state(snapshot)
-
-    def changes(self, *, caller_id: str, after_sequence: int, limit: int):
-        self.progress(limit=limit)
-        earliest = self._events[0].sequence if self._events else self._sequence + 1
-        items = tuple(
-            e
-            for e in self._events
-            if e.sequence > after_sequence and e.claim.caller_id == caller_id
-        )[:limit]
-        return {
-            "owner_epoch": self.executor.engine_epoch,
-            "gap": after_sequence < earliest - 1,
-            "items": items,
-            "next_sequence": items[-1].sequence
-            if len(items) == limit
-            else self._sequence,
-        }
 
     def progress(self, *, limit=64):
         reset = self.executor.core.root_node is not self._root
         if not reset and (self._deadline is None or self.clock() < self._deadline):
-            return ()
-        changed = tuple(self._publish(s) for s in self.registry.expire(limit=limit))
+            return
+        self.registry.expire(limit=limit)
         self._deadline = self.registry.next_deadline
         self._root = self.executor.core.root_node
-        return changed
 
     def invalidate(self, *, reason):
-        changed = tuple(
-            self._publish(s) for s in self.registry.invalidate(reason=reason)
-        )
+        self.registry.invalidate(reason=reason)
         self._deadline = self.registry.next_deadline
-        return changed
 
     def host_evicted(self, values):
         page_size = self.executor.core.page_size
         pages = (page for value in values for page in value[::page_size].tolist())
-        return tuple(self._publish(s) for s in self.registry.host_evicted(pages))
+        self.registry.host_evicted(pages)
+        self._deadline = self.registry.next_deadline
 
     def _prefixes(self, scope):
         self.executor._check(scope)
@@ -216,7 +172,6 @@ class HostCacheProtection:
         self, *, ref: OperationRef, payload: Pin, scope: ResolvedTarget | None
     ) -> tuple[ExecutionUpdate, ClaimState | None]:
         key = ProtectionKey(caller_id=ref.context.caller_id, claim_id=payload.claim_id)
-        previous = self.registry.get(key)
         try:
             if payload.mode == "acquire":
                 if scope is None:
@@ -242,11 +197,8 @@ class HostCacheProtection:
                 )
             else:
                 snapshot = self.registry.release(key=key, revision=payload.revision)
-            state = (
-                self._publish(snapshot)
-                if previous != snapshot
-                else self.state(snapshot)
-            )
+            state = self.state(snapshot)
+            self._deadline = self.registry.next_deadline
             outcomes = (
                 snapshot.actual_scope
                 if payload.mode == "acquire" and snapshot.state == "active"

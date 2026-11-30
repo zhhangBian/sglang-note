@@ -105,7 +105,7 @@ class TestKVControlHostDemote(cache_fixtures.KVCacheTestCase):
             backup_prefix(cache, dma, sibling, evict=True)
             pool = cache.host_pool_group.anchor_entry.host_pool
             initial = pool.available_size()
-            with patch.object(cache.cache_controller, "write_storage") as write:
+            with patch.object(cache.cache_controller, "write_verified_storage") as write:
                 blocked = public_transfer(
                     service, "demote", "host", "storage", "ancestor", tokens=(1, 2)
                 )
