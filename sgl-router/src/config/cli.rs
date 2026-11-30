@@ -123,9 +123,6 @@ pub struct ModelArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct ServerArgs {
-    /// JSON file for optional bounded KV orchestration (trusted caller and control bearer).
-    #[arg(long, value_name = "FILE")]
-    pub kv_orchestration_config: Option<std::path::PathBuf>,
     /// Address to bind the HTTP server to.
     #[arg(long, default_value_t = default_host())]
     pub host: String,
@@ -205,6 +202,9 @@ pub struct ServerArgs {
     /// Log output format.
     #[arg(long, value_enum, default_value = "text")]
     pub log_format: LogFormat,
+    /// JSON file for optional bounded KV orchestration (trusted caller and control bearer).
+    #[arg(long, value_name = "FILE")]
+    pub kv_orchestration_config: Option<std::path::PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -696,7 +696,6 @@ impl Cli {
             .transpose()?;
         let config = Config {
             server: ServerConfig {
-                orchestration,
                 host: self.server.host,
                 port: self.server.port,
                 grpc_port: self.server.grpc_port,
@@ -704,6 +703,7 @@ impl Cli {
                 termination_grace_secs: self.server.termination_grace_secs,
                 worker_auth,
                 worker_management_auth,
+                orchestration,
             },
             observability: ObservabilityConfig {
                 log_level: self.server.log_level,

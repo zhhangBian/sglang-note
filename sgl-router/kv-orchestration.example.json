@@ -11,11 +11,8 @@
   "limits": {
     "max_sessions": 128,
     "max_branches": 512,
-    "max_history_revisions": 2048,
     "max_requests": 2048,
-    "max_content_nodes": 32768,
     "max_token_material_bytes": 67108864,
-    "max_tombstones": 1024,
     "max_claims": 512,
     "max_intents": 256,
     "max_identifier_bytes": 128,

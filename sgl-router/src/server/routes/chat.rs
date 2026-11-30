@@ -432,13 +432,13 @@ impl<'a> ModelRouting<'a> {
             }
             let duration = duration
                 .get_or_insert_with(|| RequestDurationGuard::new(ctx, &request.model, start));
-            let selected_url = ctx
+            let control_authorized = ctx
                 .orchestration
                 .as_ref()
-                .map(|_| workers.prefill.url.clone());
+                .is_some_and(|runtime| runtime.request_prefetch_authorized(&headers));
+            let selected_url = control_authorized.then(|| workers.prefill.url.clone());
             if let (Some(runtime), Some(context)) = (&ctx.orchestration, &kv_context) {
-                let prefetch = runtime
-                    .request_prefetch_authorized(&headers)
+                let prefetch = control_authorized
                     .then(|| request.prefetch_prefix_len())
                     .flatten();
                 runtime.routed(
@@ -456,7 +456,10 @@ impl<'a> ModelRouting<'a> {
                 .as_deref()
                 .and_then(|url| axum::http::HeaderValue::from_str(url).ok())
             {
-                attempt.response.headers_mut().insert("x-sgl-worker-url", value);
+                attempt
+                    .response
+                    .headers_mut()
+                    .insert("x-sgl-worker-url", value);
             }
             if attempt.retry_excluding.is_empty() {
                 return Ok(attempt.response);

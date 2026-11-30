@@ -1,48 +1,13 @@
-//! Bounded Engine HTTP adapter. Control responses never become residency evidence.
+//! Bounded Engine KV control HTTP adapter.
 use crate::{
     models::{Compatibility, PrefixTarget},
-    protocol::ACTION_VERSION,
+    protocol::{validate_compatibility, ACTION_VERSION},
 };
 use bytes::BytesMut;
 use futures::StreamExt;
 use reqwest::{header::HeaderValue, Client};
 use serde_json::{json, Value};
 use std::time::Duration;
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct CacheWatermark {
-    source_id: String,
-    source_epoch: String,
-    generation: u64,
-    version: u64,
-}
-impl CacheWatermark {
-    pub fn parse(value: &Value) -> Result<Option<Self>, String> {
-        if value.is_null() {
-            return Ok(None);
-        }
-        let mark: Self =
-            serde_json::from_value(value.clone()).map_err(|_| "invalid cache watermark")?;
-        if [&mark.source_id, &mark.source_epoch]
-            .iter()
-            .any(|id| id.is_empty() || id.len() > 256)
-            || mark.generation > crate::protocol::MAX_INTEGER
-            || mark.version > crate::protocol::MAX_INTEGER
-        {
-            return Err("invalid cache watermark".into());
-        }
-        Ok(Some(mark))
-    }
-    fn same_source(&self, other: &Self) -> bool {
-        self.source_id == other.source_id && self.source_epoch == other.source_epoch
-    }
-    pub fn behind_version(&self, old: &Self) -> bool {
-        self.same_source(old) && self.generation == old.generation && self.version < old.version
-    }
-    pub fn follows(&self, old: &Self) -> bool {
-        self.same_source(old) && (self.generation, self.version) >= (old.generation, old.version)
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Capabilities {
@@ -51,7 +16,6 @@ pub struct Capabilities {
     pub compatibility: Compatibility,
     pub public: std::sync::Arc<Value>,
     pub generation: Option<u64>,
-    pub cache_watermark: Option<CacheWatermark>,
 }
 impl Capabilities {
     pub fn parse(value: Value) -> Result<Self, String> {
@@ -75,8 +39,7 @@ impl Capabilities {
                 .ok_or("hash scheme absent")?
                 .into(),
         };
-        crate::session_index::ContentKey::new(compatibility.clone(), "validate".into())
-            .map_err(|_| "invalid compatibility")?;
+        validate_compatibility(&compatibility).map_err(|_| "invalid compatibility")?;
         Ok(Self {
             engine_id: value["engine_id"]
                 .as_str()
@@ -88,14 +51,22 @@ impl Capabilities {
                 .ok_or("epoch absent")?
                 .into(),
             generation: value["executor"]["cache_generation"].as_u64(),
-            cache_watermark: CacheWatermark::parse(&value["cache_watermark"])?,
             compatibility,
             public: public.into(),
         })
     }
     pub fn context(&self, caller: &str) -> Value {
-        json!({"engine_id":self.engine_id,"engine_epoch":self.epoch,"namespace":self.compatibility.namespace,"caller_id":caller,"binding_id":null})
+        json!({"engine_id":self.engine_id,"engine_epoch":self.epoch,"namespace":self.compatibility.namespace,"caller_id":caller})
     }
+    pub fn cancel(&self, context: &Value, reference: &Value) -> Value {
+        let mut command = json!({"kind":"cancel", "ref":reference});
+        // The Engine build advertising "paths" scopes Cancel through ref.context.
+        if self.public.get("paths").is_none() || self.public.get("transfer_paths").is_some() {
+            command["context"] = context.clone();
+        }
+        command
+    }
+
     pub fn compatible(&self, prefix: &PrefixTarget) -> bool {
         let mut expected = self.compatibility.clone();
         expected.cache_salt = prefix.compatibility.cache_salt.clone();
@@ -117,7 +88,10 @@ impl Capabilities {
         self.public["actions"][action]
             .as_array()
             .is_some_and(|a| a.iter().any(|v| v == ACTION_VERSION))
-            && self.public["paths"][action]
+            && self
+                .public
+                .get("transfer_paths")
+                .unwrap_or(&self.public["paths"])[action]
                 .as_array()
                 .is_some_and(|paths| paths.iter().any(|v| v == &json!([source, destination])))
     }
@@ -190,81 +164,7 @@ impl EngineClient {
     pub async fn command(&self, url: &str, body: &Value) -> Result<Value, String> {
         self.request(url, Some(body)).await
     }
-    /// Logical TokensTarget is understood by residency; public PrefixTarget is
-    /// normalized only on submit. No Engine-local session binding is required.
-    pub async fn residency(
-        &self,
-        url: &str,
-        caps: &Capabilities,
-        caller: &str,
-        prefix: &PrefixTarget,
-        tier: &str,
-    ) -> Result<Value, String> {
-        self.command(url,&json!({"kind":"residency","context":caps.context(caller),"limit":256,
-            "target":{"kind":"tokens","namespace":prefix.compatibility.namespace,"token_ids":prefix.token_ids,
-                "cache_salt":prefix.compatibility.cache_salt,"layout_id":prefix.compatibility.layout_id},
-            "location":{"tier":tier,"engine_id":caps.engine_id}})).await
-    }
 }
-
-/// Returns continuous page-aligned FULL-component coverage proven by this query.
-/// Missing or unsupported/window/checkpoint components never imply full readiness.
-pub fn confirmed_end(
-    snapshot: &Value,
-    caps: &Capabilities,
-    prefix: &PrefixTarget,
-    tier: &str,
-) -> Result<u64, String> {
-    if snapshot["engine_epoch"] != caps.epoch
-        || snapshot["namespace"] != caps.compatibility.namespace
-        || caps
-            .generation
-            .is_some_and(|g| snapshot["cache_generation"].as_u64() != Some(g))
-    {
-        return Err("stale residency owner/generation".into());
-    }
-    let items = snapshot["items"]
-        .as_array()
-        .ok_or("residency items absent")?;
-    let mut end = prefix.end_token;
-    for component in &prefix.compatibility.components {
-        let mut spans: Vec<(u64, u64)> = items
-            .iter()
-            .filter_map(|row| {
-                let d = &row["descriptor"];
-                if row["coverage_kind"] != "tokens"
-                    || d["component"] != *component
-                    || row["location"]["tier"] != tier
-                    || row["location"]["engine_id"] != caps.engine_id
-                {
-                    return None;
-                }
-                let start = d["start_token"].as_u64()?;
-                let finish = d["end_token"].as_u64()?;
-                if start >= finish
-                    || finish > prefix.end_token
-                    || start % prefix.compatibility.page_size != 0
-                    || finish % prefix.compatibility.page_size != 0
-                    || d["dependency_start"].as_u64().unwrap_or(0) > start
-                {
-                    return None;
-                }
-                Some((start, finish))
-            })
-            .collect();
-        spans.sort();
-        let mut covered = 0;
-        for (start, finish) in spans {
-            if start > covered {
-                break;
-            }
-            covered = covered.max(finish);
-        }
-        end = end.min(covered);
-    }
-    Ok(end)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

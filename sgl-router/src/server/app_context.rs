@@ -51,7 +51,6 @@ impl ChatRouting {
 }
 
 pub struct AppContext {
-    pub orchestration: Option<Arc<crate::orchestration::Runtime>>,
     pub config: Config,
     pub tokenizers: Arc<TokenizerRegistry>,
     pub proxy: Arc<Proxy>,
@@ -91,6 +90,7 @@ pub struct AppContext {
     /// `/internal/kv_snapshot` a 404. See [`KvEventIndex::snapshot_source`].
     pub kv_index: Option<Arc<KvEventIndex>>,
     readiness: AtomicU8,
+    pub orchestration: Option<Arc<crate::orchestration::Runtime>>,
 }
 
 impl AppContext {
@@ -143,7 +143,6 @@ impl AppContext {
             )
         });
         Self {
-            orchestration,
             config,
             tokenizers,
             proxy,
@@ -164,6 +163,7 @@ impl AppContext {
             engine_reported_load: EngineReportedLoadTable::new(),
             inflight_http: InflightHttp::new(),
             readiness: AtomicU8::new(READINESS_NOT_READY),
+            orchestration,
         }
     }
 
@@ -218,7 +218,6 @@ impl AppContext {
     #[cfg(test)]
     pub fn stub() -> Self {
         Self {
-            orchestration: None,
             config: Config {
                 server: crate::config::ServerConfig {
                     host: "x".into(),
@@ -276,6 +275,7 @@ impl AppContext {
             engine_reported_load: EngineReportedLoadTable::new(),
             inflight_http: InflightHttp::new(),
             readiness: AtomicU8::new(READINESS_NOT_READY),
+            orchestration: None,
         }
     }
 }

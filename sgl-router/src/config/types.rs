@@ -307,7 +307,6 @@ impl std::fmt::Display for StickyFallbackKind {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
-    pub orchestration: Option<crate::orchestration::OrchestrationConfig>,
     pub host: String,
     pub port: u16,
     /// Native gRPC listener on `host`; `None` disables it.
@@ -322,6 +321,7 @@ pub struct ServerConfig {
     pub worker_auth: Option<HeaderValue>,
     /// `Authorization` required by Worker management mutation endpoints.
     pub worker_management_auth: Option<HeaderValue>,
+    pub orchestration: Option<crate::orchestration::OrchestrationConfig>,
 }
 
 impl ServerConfig {
@@ -347,7 +347,6 @@ pub fn default_shutdown_drain_secs() -> u64 {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            orchestration: None,
             host: default_host(),
             port: default_port(),
             grpc_port: None,
@@ -355,6 +354,7 @@ impl Default for ServerConfig {
             termination_grace_secs: None,
             worker_auth: None,
             worker_management_auth: None,
+            orchestration: None,
         }
     }
 }

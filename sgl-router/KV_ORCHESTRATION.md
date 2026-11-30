@@ -1,42 +1,51 @@
 # Session KV cache orchestration
 
 The optional Router orchestrator lets an application prepare KV for a later
-request in the same task or branch. Preparation uses the caller's worker URL
-when supplied. Otherwise the Router prefers the session's last routed worker,
-then considers healthy workers in load order. It checks prefix compatibility
-and the advertised action and transfer path before placing work. Engines execute
-commands through HiCache and manage capacity, residency, and source reclamation.
-Normal inference remains available when control is disabled, a worker is unavailable,
-or preparation is incomplete.
+request in the same task or branch. The Router uses the requested worker when
+provided. Otherwise it prefers the task's last routed worker and checks
+available workers for prefix compatibility and support for the action. The
+Engine executes the action through HiCache.
 
 Enable Engine KV control with `--kv-control-config` and hierarchical caching.
-Use a shared Mooncake namespace for storage transfers. Configure the Router with
-`--kv-orchestration-config` and a protected copy of
-[kv-orchestration.example.json](kv-orchestration.example.json). Supply its
-`control_bearer` as a Bearer token on control routes. Use the same model
-namespace, layout, page size, and compatible storage configuration on source and
-destination Engines.
+Use a shared Mooncake namespace for storage transfers. Configure the Router
+with `--kv-orchestration-config` and a protected copy of
+[kv-orchestration.example.json](kv-orchestration.example.json). Send its
+`control_bearer` as an `Authorization: Bearer <control_bearer>` header on
+Router KV control and lifecycle requests.
 
-| Action | Initial use |
+| Action | Use |
 | --- | --- |
-| `sglang.pin` | Set or release a TTL and/or eviction priority for a complete host prefix. |
-| `sglang.prefetch` | Prepare a storage prefix in host memory. The Engine reports the actually available range. |
-| `sglang.demote` | Preserve a host prefix in storage and reclaim the eligible host range. The result separates these outcomes. |
+| `sglang.pin` | Acquire, renew, or release eviction protection for a host prefix. |
+| `sglang.prefetch` | Prepare a storage prefix in host memory. |
+| `sglang.demote` | Preserve a host prefix in storage and reclaim eligible host pages. |
 
-Applications can submit these actions directly with `POST /v1/kv/control`. A
-command carries a task identity and an idempotent message ID. A target object
-can select a session, branch, observed request, or compatible prefix. The
-default target is the session. Session and branch selectors freeze their scope
-at acceptance. Use Engine capabilities to check supported transfer directions.
+Send lifecycle events to `POST /v1/kv/session/events`. Each event carries a
+`task` with `session_id` and `incarnation`, an `event_id`, and a monotonic
+`revision`.
 
-The Router discovers capabilities with `GET /v1/kv/capabilities` and sends
-version `1.0` actions to the Engine's `POST /v1/kv/control`. It sends concrete
-`prefix` targets with token IDs and compatibility on submit, and `tokens`
-targets on residency reads. PIN cleanup uses the Router task's locally tracked
-claims. A PIN command carries its claim ID, revision, and Engine location.
+1. Send `task_started`. A child task can name its active `parent` using that
+   parent's task identity.
+2. Record the rendered input with `request_observed` or by supplying
+   `kv_context` on inference, including `/v1/responses`. The metadata carries
+   `session_id`, `incarnation`, `branch_id`, `revision`, `branch_revision`,
+   `request_id`, and `request_incarnation`. The Router strips it before
+   forwarding inference. Association records a logical prefix.
+3. Send `tool_wait` with `pressure: true` to request host-to-storage DEMOTE.
+   Send `prepare` or `resume` to request storage-to-host PREFETCH.
+4. Send `request_finished` with its request ID and incarnation to unbind the
+   request and retain the latest branch prefix.
+5. Send `task_finished` or `task_cancelled` to remove the active task and start
+   cleanup. Set `cascade: true` to include active descendants. Later commands
+   that require the task return `task_started required`. Use a fresh
+   incarnation for a new task.
 
-For example, after registering a task and observing its branch, pin its host
-prefix on the worker that owns it:
+Submit an action directly to `POST /v1/kv/control` using a task identity and
+`message_id`. The target freezes at admission. A `session` selector (the
+default) takes all latest branch prefixes. A `branch` selector uses
+`branch_id` and selects the latest prefix only. A `request` selector uses
+`request_id` and `request_incarnation`. A `prefix` selector supplies the
+concrete Engine prefix and compatibility. Receipts report both the original
+input length and the controlled page-aligned length, up to 65,536 tokens.
 
 ```json
 {
@@ -50,66 +59,39 @@ prefix on the worker that owns it:
   "mode": "acquire",
   "claim_id": "keep",
   "revision": 1,
-  "ttl_seconds": 3,
-  "required_protection": "eviction_exclusion"
+  "ttl_seconds": 3
 }
 ```
 
-Send lifecycle events to `POST /v1/kv/session/events`:
+Use `query` and `cancel` with the original task and message ID. For work
+created by a lifecycle event, use the event ID as the message ID. A repeated
+submit or event with the same ID and payload returns its retained receipt.
+A different payload with that ID reports a conflict.
 
-1. Send `task_started` and observe the actual rendered input via
-   `request_observed` or the inference request's `kv_context`. This establishes
-   logical association; it does not assert physical residency.
-2. On `tool_wait`, supply the intended source worker and `pressure: true`
-   to request host-to-storage DEMOTE. Use PIN to protect a hot prefix in L2.
-3. Send `prepare` or `resume` when the application wants storage-to-host
-   PREFETCH to start. The event queues work without a predicted wait or timer.
-   Send inference at its normal time even if the prefix is still being read.
-4. Send `task_finished` or `task_cancelled` to release the task's interests.
-   An ordinary inference completion leaves the task active.
+Query exposes each child's Engine receipt and any PIN claim returned by the
+Engine. Cancellation asks the Engine to stop in-flight transfers. Routing to a
+different worker cancels obsolete PREFETCH on the previous worker. PIN claims
+can be renewed or explicitly released using the same task, claim ID, prefix,
+and a newer PIN revision. Cancel and task cleanup also release PINs. A
+confirmed Engine epoch change marks jobs from the previous epoch as
+`owner_lost` and quiescent while retaining their last receipt.
 
-The Router reserves cleanup capacity at task admission and keeps a bounded FIFO
-of retired incarnations. Callers can omit `retirement_generation` throughout a
-task's lifecycle. New tasks can then start across FIFO rollovers without a
-capabilities lookup. A retired incarnation's replay protection lasts while its
-tombstone is in the FIFO.
+Terminal transfer receipts and settled cleanup receipts expire automatically
+after `operation_ttl_ms`. Completed request-triggered PREFETCH can be removed
+earlier under admission pressure. Active PIN intents stay tracked until
+release, cleanup, or owner loss. Router limits bound sessions, branch and request
+bindings, token material, claims, and intents. A full budget returns a capacity
+error.
 
-For replay protection after eviction, read `retirement_generation` from Router
-capabilities when starting a new task. Include that value in its task identity
-and inference `kv_context` throughout its lifetime, including query, cancel,
-and ack. Eviction advances the generation for new tasks. Active tasks keep the
-generation they started with.
+To request PREFETCH on the inference worker, send `kv_context` with
+`x-kv-control-authorization: Bearer <control_bearer>`. The Router consumes
+this header locally. The same credential is required to receive
+`x-sgl-worker-url` in an inference response. Inference can use a separate
+`Authorization` credential. The Router queues preparation for the reusable
+page-aligned prefix and forwards the full inference input immediately.
 
-Use a new monotonic event revision and an event ID for each lifecycle transition.
-`query`, `cancel`, and `ack` use the same task and message ID as the original
-intent. Cancel detaches only that intent; shared physical work can continue for
-other interests. Release a PIN before acknowledging its intent and wait for
-quiescence before discarding an operation's receipt.
-
-If discovery confirms a replacement Engine epoch, the old operation reports
-`owner_lost: true` and becomes quiescent. Its result retains the last Engine
-receipt. Cancel and acknowledge the old interest to reclaim its operation slot.
-
-For a passive association, the Router records caller token IDs or tokens from
-the rendered chat template. Its scope reports the original input length in
-`original_end` and the page-aligned prefix length in `controlled_end` (up to
-65,536 tokens). The Engine receives the full inference input. A live claim
-lookup reports PIN protection. A scoped residency read reports PREFETCH
-coverage with the Engine's current cache watermark. Inline watermarks in
-Engine replies can invalidate earlier readiness while terminal operation
-receipts remain available for acknowledgement.
-
-Send `kv_context` on `/v1/responses` to associate the converted chat request.
-
-For request-triggered prefetch, send `kv_context` on a generation request along
-with `x-kv-control-authorization: Bearer <control_bearer>`. The Router consumes
-this header locally; inference can use a separate `Authorization` credential.
-The existing routing policy picks a worker. The Router then offers the
-page-aligned reusable input prefix to that worker's control queue and forwards
-inference without waiting for preparation. The hint can share a compatible
-in-flight HiCache restore. If tokens or queue capacity are unavailable, the
-request takes its normal recovery path. A control receipt by itself does not
-prove subsequent inference reused the prefix.
-
-See the [Engine control README](../python/sglang/srt/managers/kv_control/README.md)
-for configuration and command envelopes.
+The Router discovers the Engine protocol at `GET /v1/kv/capabilities` and
+sends version `1.0` actions in a version `0.1` envelope to
+`POST /v1/kv/control`. See the
+[Engine control README](../python/sglang/srt/managers/kv_control/README.md)
+for Engine setup and command envelopes.

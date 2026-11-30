@@ -34,25 +34,18 @@ use tokio::task::JoinHandle;
 #[derive(Default)]
 struct EngineState {
     operations: BTreeMap<String, Value>,
+    claims: BTreeMap<String, Value>,
     commands: Vec<Value>,
     inference: Vec<Value>,
-    resident: u64,
-    running: bool,
-    cancelled: bool,
-    claims: BTreeMap<String, Value>,
-    pin_missing: bool,
-    page_size: Option<u64>,
     epoch: String,
+    page_size: Option<u64>,
+    running: bool,
     fail_capabilities: bool,
-    validate_context: bool,
-    cache_epoch: String,
-    cache_version: u64,
-    omit_discovery_watermark: bool,
+    legacy_paths: bool,
+    pin_missing: bool,
     include_claim: bool,
     fail_claim: bool,
-    native_generation: u64,
-    residency_override: Option<Value>,
-    delayed_residency: Option<Arc<Delay>>,
+    fail_release_once: bool,
     delayed_capabilities: Option<Arc<Delay>>,
     delayed_submit: Option<Arc<Delay>>,
 }
@@ -76,9 +69,6 @@ impl Delay {
     }
 }
 
-fn cache_watermark(state: &EngineState) -> Value {
-    json!({"source_id":"cache:mock","source_epoch":state.cache_epoch,"generation":state.native_generation,"version":state.cache_version})
-}
 struct Engine {
     url: String,
     state: Arc<Mutex<EngineState>>,
@@ -110,12 +100,17 @@ async fn capabilities(State(state): State<SharedEngine>) -> EngineReply {
         return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     }
     let mut data = json!({"engine_id":"mock-engine","engine_epoch":s.epoch,"namespace":"weights-v1",
-        "cache_salt_encoding":"owner_assertion","executor":{"cache_generation":1},"public_protocol":{"actions":{"sglang.prefetch":["1.0"],"sglang.demote":["1.0"],"sglang.pin":["1.0"]},
-        "paths":{"sglang.prefetch":[["storage","host"],["host","gpu"]],"sglang.demote":[["host","storage"]]},
+        "executor":{"cache_generation":1},"public_protocol":{"actions":{"sglang.prefetch":["1.0"],"sglang.demote":["1.0"],"sglang.pin":["1.0"]},
+        "transfer_paths":{"sglang.prefetch":[["storage","host"]],"sglang.demote":[["host","storage"]]},
         "pin_protections":[{"tier":"host","condition":"eviction_exclusion"},{"tier":"host","condition":"eviction_priority"}],
-        "storage_backend":"mooncake","backend_namespace":"pool-a","prefix":{"namespace":"weights-v1","layout_id":"full:p1","page_size":s.page_size.unwrap_or(1),"components":["full"],"hash_scheme":"sglang.sha256.u32le.i64.v1"}}});
-    if !s.omit_discovery_watermark {
-        data["cache_watermark"] = cache_watermark(&s);
+        "storage_backend":"mooncake","backend_namespace":"pool-a","prefix":{"layout_id":"full:p1","page_size":s.page_size.unwrap_or(1),"components":["full"],"hash_scheme":"sglang.sha256.u32le.i64.v1"}}});
+    if s.legacy_paths {
+        let paths = data["public_protocol"]
+            .as_object_mut()
+            .unwrap()
+            .remove("transfer_paths")
+            .unwrap();
+        data["public_protocol"]["paths"] = paths;
     }
     reply(data)
 }
@@ -123,7 +118,6 @@ async fn command(State(state): State<SharedEngine>, Json(body): Json<Value>) -> 
     let (delay, response) = {
         let mut state = state.lock().unwrap();
         let delay = match body["kind"].as_str() {
-            Some("residency") => state.delayed_residency.take(),
             Some("submit") => state.delayed_submit.take(),
             _ => None,
         };
@@ -136,100 +130,80 @@ async fn command(State(state): State<SharedEngine>, Json(body): Json<Value>) -> 
 }
 
 fn command_now(s: &mut EngineState, body: Value) -> EngineReply {
-    let context = if body["kind"] == "cancel" {
+    let context = if s.legacy_paths && body["kind"] == "cancel" {
+        assert!(body.get("context").is_none());
         &body["ref"]["context"]
     } else {
         &body["context"]
     };
-    if s.validate_context && context["engine_epoch"] != s.epoch {
+    assert_eq!(context["caller_id"], "trusted-router");
+    assert_eq!(context["engine_id"], "mock-engine");
+    assert_eq!(context["namespace"], "weights-v1");
+    if context["engine_epoch"] != s.epoch {
         return error(StatusCode::CONFLICT, "stale_epoch");
     }
     s.commands.push(body.clone());
-    assert!(matches!(
-        body["kind"].as_str(),
-        Some("submit" | "query" | "claim" | "cancel" | "residency")
-    ));
-    if body["kind"] == "claim" {
-        if s.fail_claim {
-            return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
-        }
-        return match s.claims.get(body["claim_id"].as_str().unwrap()) {
-            Some(claim) => {
-                let mut claim = claim.clone();
-                claim["cache_watermark"] = cache_watermark(s);
-                reply(claim)
+    match body["kind"].as_str().unwrap() {
+        "claim" => {
+            if s.fail_claim {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
             }
-            None => error(StatusCode::NOT_FOUND, "missing"),
-        };
-    }
-    if body["kind"] == "residency" {
-        assert_eq!(body["target"]["kind"], "tokens");
-        let end = s.resident.min(token_count(&body["target"]));
-        let items: Vec<_> = (end > 0)
-            .then(|| {
-                json!({"coverage_kind":"tokens",
-            "descriptor":{"component":"full","start_token":0,"end_token":end,"dependency_start":0},
-            "location":body["location"]})
-            })
-            .into_iter()
-            .collect();
-        let mark = s
-            .residency_override
-            .clone()
-            .unwrap_or_else(|| cache_watermark(s));
-        return reply(
-            json!({"namespace":"weights-v1","engine_epoch":s.epoch,"cache_generation":1,
-            "observed_at":1,"items":items,"missing":[],"cache_watermark":mark}),
-        );
-    }
-    if body["kind"] == "submit" {
-        let id = body["envelope"]["message_id"].as_str().unwrap().to_string();
-        let action = action(&body);
-        let target = &action["payload"]["target"];
-        assert_eq!(target["kind"], "prefix");
-        assert_eq!(action["action_version"], "1.0");
-        let count = token_count(target);
-        let pin = action["action_type"] == "sglang.pin";
-        let status = if s.running {
-            "running"
-        } else if pin && s.pin_missing {
-            "missing"
-        } else {
-            "completed"
-        };
-        let mut result = json!({"ref":{"context":body["context"],"message_id":id,"action_id":"transfer","operation_id":format!("op-{id}")},
-            "sequence":1,"update":{"status":status,"quiescent":!s.running},"public_result":{"state_version":99_999}});
-        if pin && !s.pin_missing {
+            match s.claims.get(body["claim_id"].as_str().unwrap()) {
+                Some(claim) => reply(claim.clone()),
+                None => error(StatusCode::NOT_FOUND, "missing"),
+            }
+        }
+        "submit" => {
+            let envelope = &body["envelope"];
+            assert_eq!(envelope["protocol_version"], "0.1");
+            let id = envelope["message_id"].as_str().unwrap();
+            if let Some(receipt) = s.operations.get(id) {
+                return reply(json!({"results":[receipt]}));
+            }
+            let action = action(&body);
             let payload = &action["payload"];
-            if status == "completed" && payload["mode"] == "release" {
-                result["update"]["completed_steps"] = json!(["protection_released"]);
+            assert_eq!(action["action_id"], "transfer");
+            assert_eq!(action["action_version"], "1.0");
+            assert_eq!(payload["target"]["kind"], "prefix");
+            let end = payload["target"]["end_token"].as_u64().unwrap();
+            let pin = action["action_type"] == "sglang.pin";
+            let release = payload["mode"] == "release";
+            if release && std::mem::take(&mut s.fail_release_once) {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
             }
-            let epoch = s.epoch.clone();
-            s.claims.insert(payload["claim_id"].as_str().unwrap().into(),json!({"owner_epoch":epoch,"revision":payload["revision"],
-                "active":payload["mode"]!="release","ttl_remaining_ms":null,"state":if payload["mode"]=="release"{"released"}else{"active"},"priority":payload["priority"],
-                "effective_protection":if payload["ttl_seconds"].is_null(){"eviction_priority"}else{"eviction_exclusion"},
-                "actual_scope":[{"start_token":0,"end_token":count}]}));
+            let status = if pin && s.pin_missing {
+                "missing"
+            } else if s.running {
+                "running"
+            } else {
+                "completed"
+            };
+            let mut result = json!({"ref":{"context":context,"message_id":id,"action_id":"transfer","operation_id":format!("op-{id}")},
+                "sequence":1,"update":{"status":status,"quiescent":status!="running"},
+                "public_result":{"ready_scope":[{"coverage":{"component":"full","start_token":0,"end_token":end}}]}});
+            if pin && !s.pin_missing {
+                let claim = json!({"owner_epoch":s.epoch,"revision":payload["revision"],"active":!release,
+                    "state":if release {"released"} else {"active"},"priority":payload["priority"]});
+                if release {
+                    result["update"]["completed_steps"] = json!(["protection_released"]);
+                    result["public_result"]["claim"] = claim.clone();
+                }
+                s.claims
+                    .insert(payload["claim_id"].as_str().unwrap().into(), claim);
+            }
+            s.operations.insert(id.into(), result.clone());
+            reply(json!({"results":[result]}))
         }
-        s.operations.entry(id).or_insert(result);
-        if !s.running && action["action_type"] == "sglang.prefetch" {
-            s.resident = count;
-        }
-    }
-    if body["kind"] == "cancel" {
-        s.cancelled = true;
-        let id = body["ref"]["message_id"].as_str().unwrap();
-        let result = s.operations.get_mut(id).unwrap();
-        result["sequence"] = json!(2);
-        result["update"] = json!({"status":"cancelled","quiescent":true});
-    }
-    let id = body["message_id"]
-        .as_str()
-        .or_else(|| body["envelope"]["message_id"].as_str())
-        .or_else(|| body["ref"]["message_id"].as_str())
-        .unwrap_or("");
-    match s.operations.get(id) {
-        Some(r) => {
-            let mut data = json!({"results":[r],"cache_watermark":cache_watermark(s)});
+        "query" => {
+            let id = body["message_id"].as_str().unwrap();
+            let Some(receipt) = s.operations.get_mut(id) else {
+                return error(StatusCode::NOT_FOUND, "missing");
+            };
+            if receipt["update"]["status"] == "cancelling" {
+                receipt["sequence"] = json!(3);
+                receipt["update"] = json!({"status":"cancelled","quiescent":true});
+            }
+            let mut data = json!({"results":[receipt]});
             if let Some(id) = body["include_claim_id"]
                 .as_str()
                 .filter(|_| s.include_claim)
@@ -238,11 +212,16 @@ fn command_now(s: &mut EngineState, body: Value) -> EngineReply {
             }
             reply(data)
         }
-        None => error(StatusCode::NOT_FOUND, "missing"),
+        "cancel" => {
+            assert_eq!(body["ref"]["context"], *context);
+            let id = body["ref"]["message_id"].as_str().unwrap();
+            let receipt = s.operations.get_mut(id).unwrap();
+            receipt["sequence"] = json!(2);
+            receipt["update"] = json!({"status":"cancelling","quiescent":false});
+            reply(receipt.clone())
+        }
+        kind => panic!("unexpected command {kind}"),
     }
-}
-fn token_count(target: &Value) -> u64 {
-    target["token_ids"].as_array().unwrap().len() as u64
 }
 
 async fn inference(
@@ -268,9 +247,6 @@ impl Engine {
     async fn start() -> Self {
         let state = Arc::new(Mutex::new(EngineState {
             epoch: "epoch-1".into(),
-            cache_version: 1,
-            cache_epoch: "cache-1".into(),
-            native_generation: 1,
             ..Default::default()
         }));
         let app = Router::new()
@@ -297,8 +273,8 @@ impl Drop for TestRouter {
 fn orchestration() -> OrchestrationConfig {
     serde_json::from_value(json!({"caller_id":"trusted-router","control_bearer":"test-control",
     "queue_capacity":32,"max_operations":64,"max_workers":4,"max_engine_bytes":1048576,"rpc_timeout_ms":1000,"poll_ms":50,"operation_ttl_ms":10000,
-    "limits":{"max_sessions":16,"max_branches":32,"max_history_revisions":64,"max_requests":64,"max_content_nodes":1024,"max_token_material_bytes":1048576,
-        "max_tombstones":32,"max_claims":32,"max_intents":64,"max_identifier_bytes":128,"max_components":8}})).unwrap()
+    "limits":{"max_sessions":16,"max_branches":32,"max_requests":64,"max_token_material_bytes":1048576,
+        "max_claims":32,"max_intents":64,"max_identifier_bytes":128,"max_components":8}})).unwrap()
 }
 async fn router(engine: &Engine) -> TestRouter {
     router_with(&[engine], false, orchestration()).await
@@ -402,11 +378,6 @@ impl TestRouter {
         control_data(self.control(body)).await
     }
 
-    async fn ack(&self, task: &Value, message: &str) {
-        let reply = within(self.operation("ack", task, message)).await;
-        assert_eq!(reply["acknowledged"], true);
-    }
-
     fn generate(&self, task: &Value, revision: u64, ids: &[u32]) -> reqwest::RequestBuilder {
         self.post(
             "/generate",
@@ -429,10 +400,10 @@ impl TestRouter {
         self.api(lifecycle(task, event, revision)).await
     }
 
-    async fn ready(&self, task: &Value, message: &str) -> Value {
+    async fn completed(&self, task: &Value, message: &str) -> Value {
         poll(async || {
             let view = self.operation("query", task, message).await;
-            op(&view)["ready_scope"].is_object().then_some(view)
+            (op(&view)["result"]["update"]["status"] == "completed").then_some(view)
         })
         .await
     }
@@ -491,12 +462,6 @@ fn gated_config() -> OrchestrationConfig {
     }
 }
 
-fn scoped_config() -> OrchestrationConfig {
-    let mut cfg = orchestration();
-    cfg.poll_ms = cfg.operation_ttl_ms;
-    cfg
-}
-
 async fn json_reply(request: reqwest::RequestBuilder) -> Value {
     within(request.send()).await.unwrap().json().await.unwrap()
 }
@@ -516,7 +481,7 @@ async fn inference_ok(request: reqwest::RequestBuilder) -> reqwest::Response {
 }
 
 #[tokio::test]
-async fn lifecycle_uses_passive_association_for_tool_wait_and_prepare() {
+async fn passive_association_drives_lifecycle_actions_and_request_unbinding() {
     let engine = Engine::start().await;
     let router = router(&engine).await;
     let task = task("chat");
@@ -526,458 +491,505 @@ async fn lifecycle_uses_passive_association_for_tool_wait_and_prepare() {
         let state = engine.state();
         assert_eq!(state.inference[0]["input_ids"], json!(TOKENS));
         assert!(state.inference[0].get("kv_context").is_none());
-        assert!(
-            state.commands.is_empty(),
-            "passive metadata cannot trigger control"
-        );
+        assert!(state.commands.is_empty());
     }
-    let legacy = prefetch(&task, "legacy", json!("request_cached"), &engine);
-    assert_eq!(router.control(legacy).send().await.unwrap().status(), 400);
     for (event, revision, action_type, source, destination) in [
         ("tool_wait", 2, "sglang.demote", "host", "storage"),
         ("prepare", 3, "sglang.prefetch", "storage", "host"),
+        ("resume", 4, "sglang.prefetch", "storage", "host"),
     ] {
         let mut body = lifecycle(&task, event, revision);
         body["pressure"] = json!(true);
         body["worker_url"] = json!(engine.url);
-        control_data(
+        let request = || {
             router
-                .post("/v1/kv/session/events", body)
-                .bearer_auth("test-control"),
-        )
-        .await;
-        let receipt = router.operation("query", &task, event).await;
-        assert_eq!(op(&receipt)["result"]["update"]["status"], "completed");
+                .post("/v1/kv/session/events", body.clone())
+                .bearer_auth("test-control")
+        };
+        control_data(request()).await;
+        let receipt = router.completed(&task, event).await;
+        assert_eq!(control_data(request()).await, receipt);
         let state = engine.state();
         let dispatched = state
             .commands
             .iter()
             .map(action)
-            .find(|a| a["action_type"] == action_type)
+            .filter(|a| a["action_type"] == action_type)
+            .last()
             .unwrap();
         assert_eq!(dispatched["payload"]["source"]["tier"], source);
         assert_eq!(dispatched["payload"]["destination"]["tier"], destination);
+        assert_eq!(dispatched["payload"]["target"]["token_ids"], json!(TOKENS));
     }
+
+    let mut unbind = lifecycle(&task, "request_finished", 5);
+    unbind["request_id"] = json!("r");
+    unbind["request_incarnation"] = json!("request-1");
+    assert_eq!(router.api(unbind).await["task_state"], "active");
+    let target = json!({"kind":"request","request_id":"r","request_incarnation":"request-1"});
+    let rejected = json_reply(router.control(prefetch(&task, "unbound", target, &engine))).await;
+    assert_eq!(rejected["error"]["reason"], "unknown request");
+    let ended = lifecycle(&task, "task_finished", 6);
+    let receipt = router.api(ended.clone()).await;
+    assert_eq!(receipt["state"], "cleanup_requested");
+    assert_eq!(router.api(ended.clone()).await, receipt);
+    let mut conflict = ended;
+    conflict["cascade"] = json!(true);
     assert_eq!(
-        op(&router.ready(&task, READ).await)["ready_scope"]["end_token"],
-        4
+        json_reply(router.control(conflict)).await["error"]["code"],
+        "conflict"
     );
-    inference_ok(router.generate(&task, 4, &TOKENS)).await;
-    assert_eq!(engine.state().inference.len(), 2);
-    assert_eq!(
-        router.event(&task, "task_finished", 5).await["state"],
-        "cleanup_requested"
-    );
-    router.ack(&task, READ).await;
+    let rejected =
+        json_reply(router.control(prefetch(&task, "inactive", json!(null), &engine))).await;
+    assert_eq!(rejected["error"]["reason"], "task_started required");
 }
 
 #[tokio::test]
-async fn responses_with_orchestration_returns_output_and_strips_kv_context() {
+async fn responses_conversion_strips_metadata_and_associates_rendered_tokens() {
     let engine = Engine::start().await;
     let router = router(&engine).await;
     let task = task("response");
+    router.event(&task, "task_started", 0).await;
     let body = json!({"model":MODEL,"input":"reply OK","kv_context":context(&task, 1)});
     let response = inference_ok(router.post("/v1/responses", body)).await;
     let response: Value = response.json().await.unwrap();
     assert_eq!(response["object"], "response");
-    assert_eq!(response["status"], "completed");
     assert_eq!(response["output"][0]["content"][0]["text"], "ok");
-    let state = engine.state();
-    assert_eq!(state.inference[0]["messages"][0]["content"], "reply OK");
-    assert!(state.inference[0].get("kv_context").is_none());
+    {
+        let state = engine.state();
+        assert_eq!(state.inference[0]["messages"][0]["content"], "reply OK");
+        assert!(state.inference[0].get("kv_context").is_none());
+    }
+    let target = json!({"kind":"request","request_id":"r","request_incarnation":"request-1"});
+    let receipt = router.api(prefetch(&task, READ, target, &engine)).await;
+    assert!(
+        receipt["known_scope"][0]["controlled_end"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    router.completed(&task, READ).await;
 }
 
 #[tokio::test]
-async fn long_input_is_forwarded_in_full_while_prefetch_dispatch_is_clipped_and_async() {
+async fn long_input_prefetch_is_clipped_asynchronously_and_worker_url_requires_control_auth() {
     let engine = Engine::start().await;
     let delay = Arc::new(Delay::default());
-    {
-        let mut state = engine.state();
-        state.page_size = Some(96);
-        state.delayed_submit = Some(delay.clone());
-    }
+    engine.state().page_size = Some(96);
     let router = router_with(&[&engine], false, gated_config()).await;
     let task = task("long");
+    router.event(&task, "task_started", 0).await;
+    for credential in [None, Some("Bearer wrong")] {
+        let mut request = router.post("/generate", json!({"input_ids":TOKENS}));
+        if let Some(credential) = credential {
+            request = request.header("x-kv-control-authorization", credential);
+        }
+        assert!(!inference_ok(request)
+            .await
+            .headers()
+            .contains_key("x-sgl-worker-url"));
+    }
+    engine.state().delayed_submit = Some(delay.clone());
     let ids: Vec<u32> = (0..70_000).collect();
-    inference_ok(
+    let response = inference_ok(
         router
             .generate(&task, 1, &ids)
             .header("x-kv-control-authorization", "Bearer test-control"),
     )
     .await;
+    assert_eq!(response.headers()["x-sgl-worker-url"], engine.url);
     delay.entered().await;
     const END: usize = 65_472;
     {
         let state = engine.state();
-        assert_eq!(state.inference[0]["input_ids"], json!(ids));
-        assert!(state.inference[0].get("kv_context").is_none());
-        let submitted = state
-            .commands
-            .iter()
-            .map(action)
-            .find(|a| a["action_type"] == "sglang.prefetch")
-            .unwrap();
-        let target = &submitted["payload"]["target"];
+        assert_eq!(state.inference.last().unwrap()["input_ids"], json!(ids));
+        assert!(state.inference.last().unwrap().get("kv_context").is_none());
+        let target = &action(&state.commands[0])["payload"]["target"];
         assert_eq!(target["end_token"], END);
         assert_eq!(target["token_ids"], json!(ids[..END]));
     }
     delay.unblock();
-    let branch = json!({"kind":"branch","branch_id":"main"});
     let view = router
-        .api(prefetch(&task, "inspect", branch, &engine))
+        .api(prefetch(
+            &task,
+            "inspect",
+            json!({"kind":"branch","branch_id":"main"}),
+            &engine,
+        ))
         .await;
     assert_eq!(view["known_scope"][0]["controlled_end"], END);
     assert_eq!(view["known_scope"][0]["original_end"], ids.len());
 }
 
 #[tokio::test]
-async fn pin_cleanup_handles_finish_missing_claim_and_retry_after_failed_lookup() {
-    for (missing, retry) in [(false, false), (true, false), (false, true)] {
+async fn cascade_releases_pins_and_retries_unconfirmed_cleanup() {
+    for (batched, missing, retry) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         let engine = Engine::start().await;
-        engine.state().pin_missing = missing;
-        let router = router_with(&[&engine], false, scoped_config()).await;
-        let task = task("pin");
-        router.event(&task, "task_started", 0).await;
-        router
-            .api(pin(&task, prefix(&TOKENS), i32::from(retry)))
-            .await;
-        let view = router.operation("query", &task, PIN).await;
-        let first = op(&view);
-        assert_eq!(
-            first["result"]["update"]["status"],
-            if missing { "missing" } else { "completed" }
-        );
-        assert!(first["ready_scope"].is_null());
-        if !missing {
-            assert_eq!(first["claim"]["state"], "active");
-            assert_eq!(first["claim"]["priority"], i32::from(retry));
+        {
+            let mut state = engine.state();
+            state.pin_missing = missing;
+            state.include_claim = batched;
+        }
+        let router = router(&engine).await;
+        let parent = task("parent");
+        let child = task("child");
+        router.event(&parent, "task_started", 0).await;
+        let mut start = lifecycle(&child, "task_started", 0);
+        start["parent"] = parent.clone();
+        router.api(start).await;
+        router.api(pin(&child, prefix(&TOKENS), 3)).await;
+        poll(async || {
+            let engine_observed = {
+                let state = engine.state();
+                state
+                    .commands
+                    .iter()
+                    .any(|c| c["include_claim_id"].is_string())
+                    && (batched || state.commands.iter().any(|c| c["kind"] == "claim"))
+            };
+            let view = router.operation("query", &child, PIN).await;
+            (engine_observed && (missing || op(&view)["claim"]["active"] == true)).then_some(())
+        })
+        .await;
+        if batched {
+            assert!(!engine.state().commands.iter().any(|c| c["kind"] == "claim"));
         }
         if retry {
-            engine.state().fail_claim = true;
-            router.operation("cancel", &task, PIN).await;
-            assert_eq!(
-                router.operation("query", &task, PIN).await["quiescent"],
-                false
-            );
             let mut state = engine.state();
-            assert!(state.claims.values().any(|c| c["state"] == "active"));
-            state.fail_claim = false;
-        } else {
-            router.event(&task, "task_finished", 1).await;
+            state.fail_claim = true;
+            state.fail_release_once = true;
         }
-        router.drained(&task, PIN).await;
-
-        // Confirmed cleanup can be acknowledged independently of discovery.
-        engine.state().fail_capabilities = true;
-        let view = router.operation("query", &task, PIN).await;
-        assert_eq!(view["quiescent"], true);
-        if missing {
-            assert!(op(&view)["claim"].is_null());
-            assert!(op(&view)["error"].is_null());
+        let previous_lookups = engine
+            .state()
+            .commands
+            .iter()
+            .filter(|c| c["kind"] == "claim")
+            .count();
+        let mut end = lifecycle(&parent, "task_finished", 1);
+        end["cascade"] = json!(true);
+        let ended = router.api(end).await;
+        let tasks = ended["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0]["session_id"], parent["session_id"]);
+        assert_eq!(tasks[1]["session_id"], child["session_id"]);
+        assert_eq!(ended["claims"].as_array().unwrap().len(), 1);
+        if retry {
+            poll(async || {
+                let view = router.operation("query", &child, PIN).await;
+                (view["quiescent"] == false
+                    && op(&view)["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("unavailable")))
+                .then_some(())
+            })
+            .await;
+            assert!(engine.has_active_claim());
+            engine.state().fail_claim = false;
         }
-        router.ack(&task, PIN).await;
+        router.drained(&child, PIN).await;
+        assert!(!engine.has_active_claim());
         let state = engine.state();
-        assert!(state.claims.values().all(|c| c["active"] == false));
-        assert!(state.commands.iter().any(|c| c["kind"] == "claim"));
-        let pins: Vec<_> = state
+        let payloads: Vec<_> = state
             .commands
             .iter()
             .filter(|c| c["kind"] == "submit")
             .map(|c| &action(c)["payload"])
             .collect();
-        assert_eq!(pins.len(), if missing { 1 } else { 2 });
-        assert!(pins.iter().all(|p| p.get("owner_task").is_none()));
-        if !missing {
-            assert_eq!(pins[1]["mode"], "release");
-            assert!(pins[1]["priority"].is_null() && pins[1]["ttl_seconds"].is_null());
-        }
-    }
-}
-
-#[tokio::test]
-async fn real_pins_release_across_retirement_generations() {
-    let engine = Engine::start().await;
-    let mut cfg = scoped_config();
-    cfg.limits.max_tombstones = 1;
-    cfg.limits.max_claims = 1;
-    let router = router_with(&[&engine], false, cfg).await;
-    let mut first = Value::Null;
-    for n in 0..6 {
-        let mut task = task(&format!("task-{n}"));
-        if n % 2 == 0 {
-            task["retirement_generation"] =
-                router.api(json!({"kind":"capabilities"})).await["retirement_generation"].clone();
-        }
-        let started = lifecycle(&task, "task_started", 0);
-        if n == 0 {
-            first = started.clone();
-        }
-        if n != 3 {
-            router.api(started).await;
-        }
-        inference_ok(router.post("/v1/chat/completions", json!({"model":MODEL,
-            "messages":[{"role":"user","content":"hello"}],"input_ids":TOKENS,"kv_context":context(&task, 1)}))).await;
-        let view = router
-            .api(pin(&task, json!({"kind":"branch","branch_id":"main"}), 3))
-            .await;
-        assert_eq!(view["known_scope"].as_array().unwrap().len(), 1);
-        poll(async || {
-            (op(&router.operation("query", &task, PIN).await)["claim"]["active"] == true)
-                .then_some(())
-        })
-        .await;
-        let ended = router.event(&task, "task_finished", 2).await;
-        assert_eq!(ended["claims"].as_array().unwrap().len(), 1);
         assert_eq!(
-            ended["claims"][0]["task"].get("retirement_generation"),
-            task.get("retirement_generation")
-        );
-        router.drained(&task, PIN).await;
-        router.ack(&task, PIN).await;
-        assert!(!engine.has_active_claim());
-    }
-    let replay = json_reply(router.control(first)).await;
-    assert_eq!(replay["error"]["reason"], "RetiredIncarnation");
-}
-
-#[tokio::test]
-async fn failed_discovery_does_not_prove_owner_loss_but_replacement_epoch_does() {
-    for restart in [false, true] {
-        let engine = Engine::start().await;
-        engine.state().running = true;
-        let router = router_with(
-            &[&engine],
-            false,
-            OrchestrationConfig {
-                max_operations: 1,
-                ..scoped_config()
-            },
-        )
-        .await;
-        let task = task("owner");
-        router.event(&task, "task_started", 0).await;
-        router
-            .api(prefetch(&task, READ, prefix(&TOKENS), &engine))
-            .await;
-        let running = router.operation("query", &task, READ).await;
-        assert_eq!(op(&running)["result"]["update"]["status"], "running");
-        {
-            let mut state = engine.state();
-            state.fail_capabilities = true;
-            state.validate_context = true;
-            if restart {
-                state.epoch = "epoch-2".into();
+            payloads.len(),
+            if missing {
+                1
+            } else if retry {
+                3
+            } else {
+                2
             }
+        );
+        for release in &payloads[1..] {
+            assert_eq!(release["mode"], "release");
+            assert_eq!(release["claim_id"], payloads[0]["claim_id"]);
+            assert_eq!(release["revision"], 2);
+            assert!(release.get("priority").is_none());
         }
-        router.operation("cancel", &task, READ).await;
-        let view = router.operation("query", &task, READ).await;
-        assert!(op(&view)["ready_scope"].is_null());
-        assert_ne!(op(&view)["owner_lost"], true);
-        if restart {
-            assert_eq!(view["quiescent"], false);
-            assert!(op(&view)["error"].as_str().unwrap().contains("stale_epoch"));
-            assert!(!engine.state().cancelled);
-            engine.state().fail_capabilities = false;
-            let retired = router.operation("query", &task, READ).await;
-            assert_eq!(op(&retired)["owner_lost"], true);
-            assert_eq!(retired["quiescent"], true);
-            assert_eq!(op(&retired)["result"], op(&running)["result"]);
-        } else {
-            assert_eq!(op(&view)["result"]["update"]["status"], "cancelled");
-            assert_eq!(view["quiescent"], true);
-            assert!(engine.state().cancelled);
-        }
-        router.ack(&task, READ).await;
-        if restart {
-            let next = router
-                .api(prefetch(&task, "new", prefix(&TOKENS), &engine))
-                .await;
-            assert_eq!(op(&next)["owner_epoch"], "epoch-2");
-        }
+        assert!(
+            state
+                .commands
+                .iter()
+                .filter(|c| c["kind"] == "claim")
+                .count()
+                > previous_lookups
+        );
     }
 }
 
 #[tokio::test]
-async fn inline_watermarks_invalidate_ready_scope_and_reject_stale_residency() {
+async fn explicit_renew_and_release_target_the_same_engine_claim() {
     let engine = Engine::start().await;
-    engine.state().omit_discovery_watermark = true;
-    let router = router_with(&[&engine], false, scoped_config()).await;
-    let task = task("watermark");
+    engine.state().include_claim = true;
+    let mut config = orchestration();
+    config.limits.max_claims = 1;
+    let router = router_with(&[&engine], false, config).await;
+    let task = task("explicit-pin");
     router.event(&task, "task_started", 0).await;
-    let first = prefetch(&task, "a", prefix(&TOKENS), &engine);
-    router.api(first.clone()).await;
-    let second = prefetch(&task, "b", prefix(&[5, 6, 7, 8]), &engine);
-    router.api(second).await;
-    for replace_source in [false, true] {
-        let before = router.ready(&task, "a").await;
-        let old_mark = op(&before)["cache_watermark"].clone();
-        {
-            let mut state = engine.state();
-            state.native_generation += 1;
-            state.cache_version += 1;
-            if replace_source {
-                state.cache_epoch = "replacement".into();
-            }
-        }
-        let current = router.ready(&task, "b").await;
-        let mark = &op(&current)["cache_watermark"];
-        assert_ne!(*mark, old_mark);
-        let old = router.api(first.clone()).await;
-        assert!(op(&old)["ready_scope"].is_null());
-        assert_eq!(
-            router.api(json!({"kind":"feedback"})).await["owners"][0]["cache_watermark"],
-            *mark
-        );
-        let mut stale_mark = mark.clone();
-        stale_mark["version"] = old_mark["version"].clone();
-        engine.state().residency_override = Some(stale_mark);
-        let stale = router.operation("query", &task, "a").await;
-        assert!(op(&stale)["ready_scope"].is_null());
-        assert_eq!(op(&stale)["result"], op(&before)["result"]);
-        engine.state().residency_override = None;
-    }
-}
-
-#[tokio::test]
-async fn late_ack_during_shared_residency_preserves_the_live_terminal_receipt() {
-    let engine = Engine::start().await;
-    let router = router_with(&[&engine], false, gated_config()).await;
-    let finished = task("finished");
-    let live = task("live");
-    for task in [&finished, &live] {
-        router.event(task, "task_started", 0).await;
-        let command = prefetch(task, READ, prefix(&TOKENS), &engine);
-        router.api(command).await;
-    }
-    let receipt = router.ready(&finished, READ).await;
-    let shared = router.ready(&live, READ).await;
-    assert_eq!(op(&receipt)["child_id"], op(&shared)["child_id"]);
-    assert_eq!(op(&receipt)["result"]["update"]["status"], "completed");
-    router.event(&finished, "task_finished", 1).await;
+    let mut command = pin(&task, prefix(&TOKENS), 5);
+    router.api(command.clone()).await;
+    router.completed(&task, PIN).await;
+    let mut extra = pin(&task, prefix(&TOKENS), 5);
+    extra["message_id"] = json!("new-pin");
+    extra["claim_id"] = json!("independent-pin");
     assert_eq!(
-        router.operation("query", &finished, READ).await["quiescent"],
+        router.control(extra.clone()).send().await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    command["message_id"] = json!("renew");
+    command["mode"] = json!("renew");
+    command["revision"] = json!(2);
+    router.api(command.clone()).await;
+    router.completed(&task, "renew").await;
+    command["message_id"] = json!("release");
+    command["mode"] = json!("release");
+    command["revision"] = json!(3);
+    command.as_object_mut().unwrap().remove("priority");
+    router.api(command).await;
+    router.completed(&task, "release").await;
+    assert_eq!(
+        router.operation("query", &task, PIN).await["released"],
         true
     );
-
-    let delay = Arc::new(Delay::default());
-    let before = {
-        let mut state = engine.state();
-        state.delayed_residency = Some(delay.clone());
-        state.commands.len()
-    };
-    let ack = async {
-        delay.entered().await;
-        router.ack(&finished, READ).await;
-        delay.unblock();
-    };
-    let (view, ()) = tokio::join!(router.operation("query", &live, READ), ack);
-    assert_eq!(op(&view)["ready_scope"]["end_token"], 4);
-    assert_eq!(op(&view)["result"], op(&receipt)["result"]);
-    let state = engine.state();
     assert_eq!(
-        state.commands[before..]
-            .iter()
-            .map(|c| c["kind"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["residency"]
+        router.operation("query", &task, "renew").await["released"],
+        true
     );
+    {
+        let state = engine.state();
+        assert_eq!(state.claims.len(), 1);
+        assert_eq!(state.claims.values().next().unwrap()["revision"], 3);
+        assert_eq!(state.claims.values().next().unwrap()["state"], "released");
+    }
+    router.api(extra).await;
+    router.completed(&task, "new-pin").await;
 }
 
 #[tokio::test]
-async fn pin_query_batches_claim_and_falls_back_only_if_omitted() {
-    for batched in [false, true] {
-        let engine = Engine::start().await;
+async fn only_confirmed_epoch_replacement_marks_owner_lost() {
+    let engine = Engine::start().await;
+    engine.state().running = true;
+    let router = router(&engine).await;
+    let task = task("owner");
+    router.event(&task, "task_started", 0).await;
+    router
+        .api(prefetch(&task, READ, prefix(&TOKENS), &engine))
+        .await;
+    let running = poll(async || {
+        let view = router.operation("query", &task, READ).await;
+        (op(&view)["result"]["update"]["status"] == "running").then_some(view)
+    })
+    .await;
+    {
+        let mut state = engine.state();
+        state.fail_capabilities = true;
+        state.epoch = "epoch-2".into();
+    }
+    poll(async || {
+        let view = router.operation("query", &task, READ).await;
+        assert_eq!(op(&view)["owner_lost"], false);
+        assert_eq!(view["quiescent"], false);
+        op(&view)["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("stale_epoch"))
+            .then_some(())
+    })
+    .await;
+    let owners = router.api(json!({"kind":"feedback"})).await;
+    assert_eq!(owners["owners"][0]["engine_epoch"], "epoch-1");
+    engine.state().fail_capabilities = false;
+    let lost = poll(async || {
+        let view = router.operation("query", &task, READ).await;
+        (op(&view)["owner_lost"] == true).then_some(view)
+    })
+    .await;
+    assert_eq!(lost["quiescent"], true);
+    assert_eq!(op(&lost)["result"], op(&running)["result"]);
+}
+
+#[tokio::test]
+async fn changed_route_cancels_only_obsolete_prefetch_on_the_old_worker() {
+    for legacy_paths in [false, true] {
+        let old = Engine::start().await;
+        let new = Engine::start().await;
         {
-            let mut state = engine.state();
+            let mut state = old.state();
             state.running = true;
-            state.include_claim = batched;
+            state.legacy_paths = legacy_paths;
         }
-        let router = router_with(&[&engine], false, scoped_config()).await;
-        let task = task("batch");
+        let router = router_with(&[&old, &new], false, orchestration()).await;
+        let task = task("moving");
         router.event(&task, "task_started", 0).await;
-        router.api(pin(&task, prefix(&TOKENS), 0)).await;
-        router.operation("query", &task, PIN).await;
-        let before = engine.state().commands.len();
+        let blocks = compute_block_hashes(&TOKENS, 1);
+        let old_id = KvWorkerId::new(old.url.clone(), 0);
+        router.tree.insert(&old_id, None, &blocks);
+        inference_ok(router.generate(&task, 1, &TOKENS)).await;
+        router
+            .api(prefetch(&task, READ, prefix(&TOKENS), &old))
+            .await;
+        poll(async || {
+            let view = router.operation("query", &task, READ).await;
+            (op(&view)["result"]["update"]["status"] == "running").then_some(())
+        })
+        .await;
+        router.tree.remove(&old_id, &blocks);
+        router
+            .tree
+            .insert(&KvWorkerId::new(new.url.clone(), 0), None, &blocks);
+        inference_ok(router.generate(&task, 2, &TOKENS)).await;
+        router.drained(&task, READ).await;
+        let view = router.operation("query", &task, READ).await;
+        assert_eq!(op(&view)["cancel_requested"], true);
+        assert_eq!(op(&view)["result"]["update"]["status"], "cancelled");
         assert_eq!(
-            op(&router.operation("query", &task, PIN).await)["claim"]["active"],
-            true
+            old.state()
+                .commands
+                .iter()
+                .filter(|c| c["kind"] == "cancel")
+                .count(),
+            1
         );
-        let state = engine.state();
-        let calls = &state.commands[before..];
-        assert_eq!(calls.len(), if batched { 1 } else { 2 });
-        assert_eq!(calls[0]["kind"], "query");
-        assert!(calls[0]["include_claim_id"].is_string());
-        if !batched {
-            assert_eq!(calls[1]["kind"], "claim");
-        }
+        assert_eq!(new.state().inference.len(), 1);
+        assert!(new.state().commands.is_empty());
     }
 }
 
 #[tokio::test]
-async fn slow_discovery_and_saturated_residency_do_not_block_healthy_worker() {
+async fn slow_discovery_and_control_rpcs_do_not_block_a_healthy_worker() {
     for reorg in [false, true] {
         let slow = Engine::start().await;
         let fast = Engine::start().await;
         let discovery = Arc::new(Delay::default());
-        slow.state().delayed_capabilities = Some(discovery.clone());
-        let router = router_with(
-            &[&slow, &fast],
-            reorg,
-            OrchestrationConfig {
-                queue_capacity: 2,
-                ..gated_config()
-            },
-        )
-        .await;
+        let submit = Arc::new(Delay::default());
+        {
+            let mut state = slow.state();
+            state.delayed_capabilities = Some(discovery.clone());
+            state.delayed_submit = Some(submit.clone());
+        }
+        let router = router_with(&[&slow, &fast], reorg, gated_config()).await;
         let slow_task = task("slow");
+        let fast_task = task("fast");
         router.event(&slow_task, "task_started", 0).await;
+        router.event(&fast_task, "task_started", 0).await;
         router.tree.insert(
             &KvWorkerId::new(fast.url.clone(), 0),
             None,
             &compute_block_hashes(&TOKENS, 1),
         );
-        let healthy = async |id: &str| {
-            let task = task(id);
-            router.event(&task, "task_started", 0).await;
-            let command = prefetch(&task, READ, prefix(&TOKENS), &fast);
-            router.api(command).await;
-            assert_eq!(op(&router.ready(&task, READ).await)["worker_url"], fast.url);
-        };
-        let healthy_inference = async || {
-            let response =
-                inference_ok(router.post("/generate", json!({"input_ids":TOKENS}))).await;
-            assert_eq!(response.headers()["x-sgl-worker-url"], fast.url);
+        let healthy = async |id| {
+            router
+                .api(prefetch(&fast_task, id, prefix(&TOKENS), &fast))
+                .await;
+            assert_eq!(
+                op(&router.completed(&fast_task, id).await)["worker_url"],
+                fast.url
+            );
+            inference_ok(router.post("/generate", json!({"input_ids":TOKENS}))).await;
         };
         let during_discovery = async {
             discovery.entered().await;
-            within(healthy("discovery")).await;
-            healthy_inference().await;
+            healthy("during-discovery").await;
             discovery.unblock();
         };
-        let (submitted, ()) = tokio::join!(
-            router.api(prefetch(&slow_task, READ, prefix(&TOKENS), &slow)),
-            during_discovery
-        );
-        assert_eq!(op(&submitted)["worker_url"], slow.url);
-
-        let residency = Arc::new(Delay::default());
-        slow.state().delayed_residency = Some(residency.clone());
-        let during_residency = async {
-            residency.entered().await;
-            within(healthy("residency")).await;
-            let mut competing = tokio::task::JoinSet::new();
-            for _ in 0..4 {
-                let req = router.control(operation("query", &slow_task, READ));
-                competing.spawn(async move { req.send().await.unwrap().status() });
-            }
-            assert_eq!(within(competing.join_next()).await.unwrap().unwrap(), 429);
-            healthy_inference().await;
-            residency.unblock();
-        };
         let (view, ()) = tokio::join!(
-            router.operation("query", &slow_task, READ),
-            during_residency
+            router.api(prefetch(&slow_task, READ, prefix(&TOKENS), &slow)),
+            during_discovery,
         );
-        assert_eq!(op(&view)["ready_scope"]["end_token"], 4);
+        assert_eq!(op(&view)["worker_url"], slow.url);
+        submit.entered().await;
+        healthy("during-submit").await;
+        submit.unblock();
+        router.completed(&slow_task, READ).await;
+        assert_eq!(fast.state().inference.len(), 2);
     }
+}
+
+#[tokio::test]
+async fn terminal_intents_expire_automatically_and_capacity_stays_bounded() {
+    let engine = Engine::start().await;
+    let cfg = OrchestrationConfig {
+        max_operations: 2,
+        operation_ttl_ms: 600,
+        ..orchestration()
+    };
+    let router = router_with(&[&engine], false, cfg).await;
+    let task = task("bounded");
+    router.event(&task, "task_started", 0).await;
+    let first = prefetch(&task, "first", prefix(&TOKENS), &engine);
+    let second = prefetch(&task, "second", prefix(&TOKENS), &engine);
+    router.api(first.clone()).await;
+    router.api(second).await;
+    let first_receipt = router.completed(&task, "first").await;
+    let second_receipt = router.completed(&task, "second").await;
+    assert_ne!(
+        op(&first_receipt)["child_id"],
+        op(&second_receipt)["child_id"]
+    );
+    assert_eq!(
+        op(&first_receipt)["result"]["public_result"]["ready_scope"][0]["coverage"]["end_token"],
+        4
+    );
+    assert_eq!(router.api(first.clone()).await, first_receipt);
+    let mut conflict = first;
+    conflict["ttl_ms"] = json!(100);
+    assert_eq!(
+        json_reply(router.control(conflict)).await["error"]["code"],
+        "conflict"
+    );
+
+    let third = prefetch(&task, "third", prefix(&TOKENS), &engine);
+    assert_eq!(
+        router.control(third.clone()).send().await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    poll(async || {
+        let view = json_reply(router.control(operation("query", &task, "first"))).await;
+        (view["error"]["reason"] == "unknown intent").then_some(())
+    })
+    .await;
+    poll(async || {
+        let reply = json_reply(router.control(third.clone())).await;
+        (reply["success"] == true).then_some(())
+    })
+    .await;
+    router.completed(&task, "third").await;
+}
+
+#[tokio::test]
+async fn completed_request_prefetch_makes_room_at_admission() {
+    let engine = Engine::start().await;
+    let router = router_with(
+        &[&engine],
+        false,
+        OrchestrationConfig {
+            max_operations: 1,
+            ..orchestration()
+        },
+    )
+    .await;
+    let task = task("opportunistic");
+    router.event(&task, "task_started", 0).await;
+    inference_ok(
+        router
+            .generate(&task, 1, &TOKENS)
+            .header("x-kv-control-authorization", "Bearer test-control"),
+    )
+    .await;
+    poll(async || (!engine.state().operations.is_empty()).then_some(())).await;
+    let submit = prefetch(&task, "explicit", prefix(&TOKENS), &engine);
+    poll(async || {
+        let reply = json_reply(router.control(submit.clone())).await;
+        (reply["success"] == true).then_some(())
+    })
+    .await;
+    router.completed(&task, "explicit").await;
 }
