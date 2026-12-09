@@ -59,8 +59,11 @@ class ProtectionLeases:
             self.retired.popitem(last=False)
 
     def progress(self):
+        deadline = self.next_deadline
+        if deadline is None:
+            return
         now = self.clock()
-        if self.next_deadline is None or now < self.next_deadline:
+        if now < deadline:
             return
         for key, lease in tuple(self.active.items()):
             if lease.deadline <= now:

@@ -1170,7 +1170,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def match_full_device_prefix(self, key: RadixKey) -> tuple[int, NodeId, int]:
         """Read-only FULL-device match, independent of auxiliary components; the
-        third result counts the whole deepest node (a partial match pins it all)."""
+        third result counts the whole deepest node, even for a partial match."""
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
         key = key.page_aligned(self.page_size)
         node = self.root_node

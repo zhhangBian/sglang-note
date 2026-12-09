@@ -15,7 +15,6 @@ from sglang.srt.managers.kv_control.service import (
     dispatch,
     parse_config,
     scheduler_control_handler,
-    sleep_on_idle,
 )
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
@@ -59,7 +58,7 @@ class TestKVControlService(KVCacheTestCase):
         self.submit(service.control, "pin", pin_payload(ttl_seconds=0.25))
         sleeper = Mock()
         with patch("sglang.srt.managers.kv_control.service.time.monotonic", self.clock):
-            sleep_on_idle(sleeper, service)
+            service.sleep_on_idle(sleeper)
         sleeper.maybe_sleep.assert_called_once_with(timeout_ms=250)
 
     def test_tp_receiver_uses_ingress_clock_on_all_ranks(self):

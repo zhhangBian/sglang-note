@@ -285,7 +285,7 @@ class KVControlService:
         )
         if self.namespace_keys:
             executor.cache_salt_transform = self.cache_salt
-        executor.protection = ProtectionLeases(
+        executor.protection = self._protection = ProtectionLeases(
             clock=self.control._clock,
             unpin=self.cache.session_refs.unpin,
             max_claims=self.config.protection_limits.max_claims,
@@ -300,6 +300,14 @@ class KVControlService:
 
     def cache_salt(self, original):
         return encode_cache_salt(self.key_namespace, original)
+
+    def namespace_cache_salt(self, req):
+        if not self.namespace_keys:
+            return
+        try:
+            req.cache_salt = self.cache_salt(req.cache_salt)
+        except ControlError as error:
+            req.set_finish_with_abort(str(error), status_code=400)
 
     def capabilities(self):
         from sglang.srt.managers.kv_control.public import public_capabilities
@@ -332,16 +340,32 @@ class KVControlService:
 
     @property
     def has_background_work(self):
-        return self.has_pending or self.next_deadline is not None
+        return self._protection.next_deadline is not None or self.control.has_pending
 
     @property
     def next_deadline(self):
-        return self.control.executor.protection.next_deadline
+        return self._protection.next_deadline
 
     def progress(self):
-        self.control.executor.protection.progress()
-        if self.has_pending:
-            self.control.progress()
+        protection = self._protection
+        control = self.control
+        if protection.next_deadline is not None:
+            protection.progress()
+        if control.has_pending:
+            control.progress()
+
+    def sleep_on_idle(self, sleeper):
+        if self.control.has_pending:
+            sleeper.maybe_sleep(timeout_ms=1)
+            return
+        deadline = self._protection.next_deadline
+        if deadline is None:
+            sleeper.maybe_sleep()
+        else:
+            timeout_ms = max(
+                0, min(1000, math.ceil((deadline - time.monotonic()) * 1000))
+            )
+            sleeper.maybe_sleep(timeout_ms=timeout_ms)
 
     def reset_after_cache_flush(self):
         epoch = None
@@ -499,26 +523,6 @@ def scheduler_control_handler(service):
         )
 
     return handle
-
-
-def namespace_cache_salt(service, req):
-    if service is not None and service.namespace_keys:
-        try:
-            req.cache_salt = service.cache_salt(req.cache_salt)
-        except ControlError as error:
-            req.set_finish_with_abort(str(error), status_code=400)
-
-
-def sleep_on_idle(sleeper, service):
-    if service is not None and service.has_pending:
-        sleeper.maybe_sleep(timeout_ms=1)
-        return
-    deadline = service.next_deadline if service is not None else None
-    if deadline is None:
-        sleeper.maybe_sleep()
-    else:
-        timeout_ms = max(0, min(1000, math.ceil((deadline - time.monotonic()) * 1000)))
-        sleeper.maybe_sleep(timeout_ms=timeout_ms)
 
 
 async def send_tokenizer_control(manager, command):

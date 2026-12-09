@@ -410,15 +410,16 @@ class UnifiedCacheExecutor:
 
         def prepare():
             key = self._prefix_key(scope)
-            matched, leaf, _ = self.core.match_full_device_prefix(key)
+            matched, leaf, physical_end = self.core.match_full_device_prefix(key)
             if matched != len(key):
                 raise ControlError("missing", "PIN prefix is not resident on the GPU")
             additional = 0
             node = self.core.node_by_id(leaf)
+            trim = physical_end - matched
             while node is not self.core.root_node:
                 cd = node.component_data[BASE_COMPONENT_TYPE]
                 if not cd.pin_ref:
-                    additional += len(cd.value)
+                    additional += len(cd.value) - (trim if node.id == leaf else 0)
                 node = node.parent
             allocator = self.cache.token_to_kv_pool_allocator
             capacity = getattr(allocator, "size_full", allocator.size)
@@ -426,18 +427,33 @@ class UnifiedCacheExecutor:
                 capacity * self.max_pinned_gpu_ratio
             ):
                 raise ControlError("capacity", "GPU PIN budget exceeded")
-            return leaf, TargetOutcome(
-                coverage=TokenRange(start_token=0, end_token=matched, component="full"),
-                status=Status.COMPLETED,
-                location=Location(tier="gpu", engine_id=self.engine_id),
-                completed_steps=("protection_active",),
+            return (
+                leaf,
+                trim,
+                TargetOutcome(
+                    coverage=TokenRange(
+                        start_token=0, end_token=matched, component="full"
+                    ),
+                    status=Status.COMPLETED,
+                    location=Location(tier="gpu", engine_id=self.engine_id),
+                    completed_steps=("protection_active",),
+                ),
             )
 
+        def prepare_anchor():
+            leaf, trim, outcome = self.prepare_shards(prepare)
+            if trim:
+                node = self.core.node_by_id(leaf)
+                prefix, action = self.core._split_node(
+                    node.key, node, len(node.key) - trim
+                )
+                if action is not None:
+                    self.cache._apply_cache_action(action)
+                leaf = prefix.id
+            return leaf, outcome
+
         return self.protection.apply(
-            ref,
-            payload,
-            lambda: self.prepare_shards(prepare),
-            self.cache.session_refs.pin,
+            ref, payload, prepare_anchor, self.cache.session_refs.pin
         )
 
     def _outcome(self, work, start, end, status, *, steps=(), code=""):
@@ -716,9 +732,8 @@ class UnifiedCacheExecutor:
 
     def cancel(self, ref):
         job = self._jobs.get(ref.operation_id)
-        if isinstance(job, _Hint):
-            job.future.cancel()
-        elif job is not None:
+        # Hint jobs can share a worker future; let it drain for other callers.
+        if isinstance(job, _Demotion):
             job.cancelled = True
         return self.poll(ref)
 

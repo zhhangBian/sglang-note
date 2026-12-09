@@ -402,6 +402,51 @@ class TestKVControlTransfers(KVCacheTestCase):
         coverage = receipt.hinted_scope[0].coverage
         self.assertEqual((coverage.start_token, coverage.end_token), (2, 4))
 
+    def test_compressed_prefix_hint_hashes_off_owner_and_coalesces(self):
+        cache, _, store = self.make_linked()
+        insert(cache, (1, 2, 9, 10))
+        tokens = (1, 2, 3, 4, 5, 6)
+        expected = get_storage_hash_str(RadixKey(array("q", tokens)), page_size=2)[1:]
+        owner = threading.get_ident()
+        worker_ids, probes = [], []
+        entered, release = threading.Event(), threading.Event()
+
+        def hash_on_worker(*args, **kwargs):
+            worker_ids.append(threading.get_ident())
+            return get_storage_hash_str(*args, **kwargs)
+
+        def hint(transfers):
+            probes.append(transfers[0].keys)
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return [1, 2]
+
+        def submit():
+            return cache.linker.prefetch_to_storage_memory(RadixKey(array("q", tokens)))
+
+        with (
+            patch.object(store, "supports_storage_memory_prefetch", return_value=True),
+            patch.object(store, "prefetch_to_storage_memory", side_effect=hint),
+            patch(
+                "sglang.srt.mem_cache.unified_cache.unified_cache_linker.get_storage_hash_str",
+                side_effect=hash_on_worker,
+            ),
+        ):
+            try:
+                start, first = submit()
+                self.assertTrue(entered.wait(5))
+                duplicate_start, duplicate = submit()
+            finally:
+                release.set()
+            self.assertEqual((start, duplicate_start), (2, 2))
+            self.assertEqual(first.result(timeout=5), [1, 2])
+            self.assertEqual(duplicate.result(timeout=5), [1, 2])
+            self.assertEqual(submit()[1].result(timeout=5), [1, 2])
+            self.assertEqual(probes, [expected])
+            self.assertEqual(len(worker_ids), 1)
+            self.assertNotEqual(worker_ids[0], owner)
+
     def test_mooncake_hint_probes_expanded_keys_with_official_options(self):
         try:
             from mooncake.store import ExistOptions

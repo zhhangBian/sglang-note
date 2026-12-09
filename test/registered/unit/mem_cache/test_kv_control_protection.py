@@ -32,6 +32,17 @@ class TestKVControlProtection(KVCacheTestCase):
     def make_owner(self, **kwargs):
         return self.make(service_config=ServiceConfig(namespace="ns"), **kwargs)
 
+    def test_pin_inside_compressed_node_charges_only_the_prefix(self):
+        cache, service = self.make_owner(page_size=2)
+        tokens = tuple(range(1, 21))
+        insert(cache, tokens)
+        prefix = tokens[:8]
+        result = self.submit(service.control, "pin", pin_payload(prefix))
+        self.assertEqual(result.status, Status.COMPLETED)
+        self.assertEqual(service.control.executor.protected_tokens, len(prefix))
+        self.assertEqual(cache.evict(EvictParams(num_tokens=64)).num_tokens_evicted, 12)
+        self.assertEqual(match_len(cache, tokens), len(prefix))
+
     def test_overlapping_claims_survive_split_and_session_close_until_expiry(self):
         cache, service = self.make_owner(page_size=2)
         full = ComponentType.FULL

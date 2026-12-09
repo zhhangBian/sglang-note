@@ -3718,11 +3718,8 @@ class Scheduler(
             self.kv_event_lora_names.register(req, lora_name)
 
     def _maybe_namespace_kv_control(self, req: Req) -> None:
-        if self.kv_control_service is None:
-            return
-        from sglang.srt.managers.kv_control.service import namespace_cache_salt
-
-        namespace_cache_salt(self.kv_control_service, req)
+        if self.kv_control_service is not None:
+            self.kv_control_service.namespace_cache_salt(req)
 
     def _maybe_namespace_elastic_radix_cache(self, req: Req) -> None:
         if (
@@ -7904,10 +7901,7 @@ class Scheduler(
         if self.kv_control_service is None:
             self.idle_sleeper.maybe_sleep()
             return
-
-        from sglang.srt.managers.kv_control.service import sleep_on_idle
-
-        sleep_on_idle(self.idle_sleeper, self.kv_control_service)
+        self.kv_control_service.sleep_on_idle(self.idle_sleeper)
 
     def handle_freeze_gc(self, recv_req: FreezeGCReq):
         """Handle freeze_gc request: freeze scheduler's GC and forward to detokenizer."""
