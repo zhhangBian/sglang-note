@@ -1,24 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 import threading
 import unittest
 from array import array
+from itertools import accumulate, product
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import msgspec
+import torch
 from sglang.srt.managers.kv_control.contracts import Status
 from sglang.srt.managers.kv_control.service import ServiceConfig
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
-from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.storage.mooncake_store import mooncake_direct_linker
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import TransferReady
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import published_topology
 from test_kv_control_cache import KVCacheTestCase, insert, match_len, target
 from test_kv_control_protection import pin_payload
 from test_unified_cache_linker import _FakeLinker
@@ -33,6 +41,206 @@ def transfer_payload(tokens, source, destination, **kwargs):
         destination={"tier": destination},
         **kwargs,
     )
+
+
+class _CpuMooncakeClient:
+    """Exercise the real Mooncake adapter against an in-memory object store."""
+
+    def __init__(self):
+        self.buffers = []
+        self.objects = {}
+        self.hinted_keys = []
+
+    def register_buffer(self, ptr, size):
+        self.buffers.append((ptr, ptr + size))
+        return 0
+
+    def _check_range(self, ptr, size):
+        assert any(start <= ptr < ptr + size <= end for start, end in self.buffers)
+
+    def batch_is_exist(self, keys, *, options=None):
+        if options is not None and options.prefetch_to_memory:
+            self.hinted_keys.extend(keys)
+        return [int(key in self.objects) for key in keys]
+
+    def batch_put_from_multi_buffers(self, keys, ptrs, sizes, config):
+        for key, addresses, lengths in zip(keys, ptrs, sizes, strict=True):
+            chunks = []
+            for ptr, size in zip(addresses, lengths, strict=True):
+                self._check_range(ptr, size)
+                chunks.append(ctypes.string_at(ptr, size))
+            self.objects[key] = b"".join(chunks)
+        return [0] * len(keys)
+
+    def batch_get_session_start(self, keys):
+        return [0] * len(keys)
+
+    def batch_get_session_end(self, keys):
+        return [0] * len(keys)
+
+    def batch_get_into_multi_buffers(self, keys, ptrs, sizes):
+        offsets = [list(accumulate(s[:-1], initial=0)) for s in sizes]
+        return self.batch_get_into_multi_buffer_ranges(keys, ptrs, sizes, offsets)
+
+    def batch_get_into_multi_buffer_ranges(self, keys, ptrs, sizes, offsets):
+        for key, addresses, lengths, starts in zip(
+            keys, ptrs, sizes, offsets, strict=True
+        ):
+            for ptr, size, offset in zip(addresses, lengths, starts, strict=True):
+                self._check_range(ptr, size)
+                data = self.objects[key][offset : offset + size]
+                assert len(data) == size
+                ctypes.memmove(ptr, data, size)
+        return [sum(s) for s in sizes]
+
+
+class TestMHADirectLinkerKVControl(KVCacheTestCase):
+    def test_mha_offload_hint_and_restore(self):
+        for mode, (tp_size, tp_rank) in product(
+            ("layer_wise", "prefetch"), ((1, 0), (2, 1))
+        ):
+            config = {"load_mode": mode, "linker_load_layer_group": 2}
+            with (
+                self.subTest(mode=mode, tp_size=tp_size, tp_rank=tp_rank),
+                published_topology(
+                    tp_size=tp_size,
+                    enable_unified_cache_external_linker=True,
+                    unified_cache_external_linker_backend="mooncake",
+                    unified_cache_external_linker_config=config,
+                ) as args,
+            ):
+                self._round_trip(args, config, tp_rank)
+
+    def _round_trip(self, args, config, tp_rank):
+        page = 64
+        tp_size = args.tp_size
+        pool = MHATokenToKVPool(
+            size=8 * page,
+            page_size=page,
+            dtype=torch.float16,
+            head_num=2 // tp_size,
+            head_dim=8,
+            layer_num=3,
+            device="cpu",
+            enable_memory_saver=False,
+            enable_alt_stream=False,
+            kv_cache_layout="nhd",
+        )
+        cache, service = self.make(
+            page_size=page, pool=pool, service_config=ServiceConfig(namespace="ns")
+        )
+        allocator = cache.token_to_kv_pool_allocator
+        params = CacheInitParams(False, cache.req_to_token_pool, allocator, page)
+        storage = MooncakeStore.__new__(MooncakeStore)
+        storage.store = client = _CpuMooncakeClient()
+        storage.config_prefix = "test"
+        storage.unified_suffixes = storage.hbm_segment = None
+        storage._has_request_context_support = storage._supports_session_ids = False
+        storage._use_group_semantics = storage.use_probe_key = False
+        storage._replicate_config_cls = SimpleNamespace
+        storage._storage_prefetch_options = SimpleNamespace(prefetch_to_memory=True)
+        with (
+            patch.object(mooncake_direct_linker, "device_module", torch.cpu),
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "get_world_size", return_value=tp_size),
+            patch.object(torch.distributed, "get_rank", return_value=tp_rank),
+        ):
+            linker = MooncakeDirectLinker(
+                args,
+                params,
+                components={ComponentType.FULL},
+                extra_config=config,
+                storage=storage,
+            )
+        try:
+            cache.init_cache_linker(linker)
+            cache.write_through_threshold = 10 * page
+            with (
+                patch.object(
+                    linker, "record_transfer_ready", return_value=TransferReady(Mock())
+                ),
+                patch.object(linker, "freeze_gc_once"),
+            ):
+                self._check_transfers(cache, service, linker, client, pool, tp_rank)
+        finally:
+            (cache.linker or linker).close()
+
+    def _check_transfers(self, cache, service, linker, client, pool, tp_rank):
+        page = pool.page_size
+        tokens = tuple(range(1, 2 * page + 1))
+        allocator = cache.token_to_kv_pool_allocator
+        node = insert(cache, tokens)
+        slots = node.component(ComponentType.FULL).value
+        buffers = pool.k_buffer + pool.v_buffer
+        expected = [
+            torch.arange(len(tokens))[:, None, None].expand_as(buf[slots]).to(buf.dtype)
+            + (index + 1) * 256
+            for index, buf in enumerate(buffers)
+        ]
+        for buf, data in zip(buffers, expected, strict=True):
+            buf[slots] = data
+
+        result = self.submit(service.control, "pin", pin_payload(tokens))
+        self.assertEqual(result.status, Status.COMPLETED)
+        self.assertEqual(service.control.executor.protected_tokens, len(tokens))
+        before = allocator.available_size()
+        lazy = transfer_payload(tokens, "gpu", "storage")
+        result = self.submit(service.control, "demote", lazy)
+        self.assertEqual(result.status, Status.RUNNING)
+        linker.offload_queue.join()
+        service.progress()
+        self.assertEqual(
+            service.control.registry.get(result.ref).status, Status.COMPLETED
+        )
+        self.assertTrue(node.external_cache_stored)
+        self.assertTrue(node.demoted)
+        self.assertEqual(service.control.executor.protected_tokens, 0)
+        self.assertEqual(allocator.available_size(), before)
+        result = self.submit(
+            service.control, "demote", dict(lazy, reclaim_mode="immediate")
+        )
+        self.assertEqual(result.status, Status.COMPLETED)
+        self.assertEqual(allocator.available_size(), before + len(tokens))
+
+        keys = get_storage_hash_str(RadixKey(array("q", tokens)), page_size=page)
+        object_keys = [f"test_{k}_tp{tp_rank}_cp0_pp0_k" for k in keys]
+        self.assertEqual(
+            client.objects,
+            {
+                key: b"".join(
+                    data[start : start + page].numpy().tobytes() for data in expected
+                )
+                for key, start in zip(object_keys, (0, page), strict=True)
+            },
+        )
+        hint = transfer_payload(tokens, "storage_ssd", "storage_dram")
+        result = self.submit(service.control, "prefetch", hint)
+        self.assertEqual(result.status, Status.RUNNING)
+        cache.linker._storage_hint_worker.shutdown()
+        service.progress()
+        receipt = service.control.registry.get(result.ref)
+        self.assertEqual(receipt.status, Status.COMPLETED)
+        self.assertEqual(client.hinted_keys, object_keys)
+        self.assertEqual(allocator.available_size(), before + len(tokens))
+
+        destination = allocator.alloc(len(tokens)).reshape(2, page).flip(0).flatten()
+        for buf in buffers:
+            buf.zero_()
+        transfers = [PoolTransfer(PoolName.KV, keys=keys, device_indices=destination)]
+        self.assertEqual(linker.lookup("restore", transfers), [1, 2])
+        if linker.load_mode == "layer_wise":
+            self.assertTrue(linker.load("restore", transfers))
+            batch = linker.start_layer_wise_loading()
+            self.assertGreaterEqual(batch, 0)
+            linker.load_queue.join()
+            self.assertTrue(linker.finish_layer_wise_loading(batch))
+        else:
+            self.assertTrue(linker.prefetch(transfers).result(timeout=5))
+        for buf, data in zip(buffers, expected, strict=True):
+            want = torch.zeros_like(buf)
+            want[destination] = data
+            torch.testing.assert_close(buf, want, rtol=0, atol=0)
+        allocator.free(destination)
 
 
 class TestKVControlTransfers(KVCacheTestCase):
@@ -218,8 +426,6 @@ class TestKVControlTransfers(KVCacheTestCase):
             1,
         )
         store._tag_keys = lambda keys: [f"ns:{k}" for k in keys]
-        from sglang.srt.mem_cache.hicache_storage import PoolTransfer
-
         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
         linker.storage = store
         linker.pool_group = SimpleNamespace(

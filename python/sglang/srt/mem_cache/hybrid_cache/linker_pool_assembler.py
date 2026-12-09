@@ -466,14 +466,44 @@ def _build_kv_device_pool_group(
     page_size: int,
     mtp_draft_device_pools: tuple[Any, ...] = (),
 ) -> DevicePoolGroup:
-    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MHATokenToKVPool
 
-    if not isinstance(kvcache, DSATokenToKVPool):
+    if isinstance(kvcache, DSATokenToKVPool):
+        return _build_dsa_device_pool_group(kvcache, page_size, mtp_draft_device_pools)
+    if type(kvcache) is not MHATokenToKVPool:
         raise ValueError(
-            "The direct external linker supports only DSA among single KV "
-            f"pools, got {type(kvcache).__name__}."
+            "The direct external linker supports only DSA and plain MHATokenToKVPool "
+            f"among single KV pools, got {type(kvcache).__name__}."
         )
-    return _build_dsa_device_pool_group(kvcache, page_size, mtp_draft_device_pools)
+    if get_parallel().attn_dcp_size > 1:
+        raise ValueError(
+            "The direct external linker does not support MHA with DCP > 1."
+        )
+    if mtp_draft_device_pools:
+        raise ValueError(
+            "The direct external linker does not support MHA with packed draft KV."
+        )
+    if kvcache.is_quantized_kv_cache:
+        raise ValueError(
+            "The direct external linker does not support quantized MHA KV pools."
+        )
+    if kvcache.kv_cache_layout != "nhd":
+        raise ValueError(
+            "The direct external linker requires the NHD layout for plain MHA, "
+            f"got {kvcache.kv_cache_layout!r}."
+        )
+    if kvcache.page_size != page_size:
+        raise ValueError(
+            "MHA KV page size must match the tree page size: "
+            f"{kvcache.page_size} != {page_size}."
+        )
+
+    num_layers = kvcache.layer_num
+    entry = _mha_device_pool_entry(
+        PoolName.KV, kvcache, {layer: layer for layer in range(num_layers)}, page_size
+    )
+    # Each attention TP rank owns its KV heads and writes its own page objects.
+    return DevicePoolGroup([entry], num_layers, page_size)
 
 
 def _build_dsa_device_pool_group(

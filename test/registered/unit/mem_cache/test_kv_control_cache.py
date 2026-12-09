@@ -93,27 +93,29 @@ class KVCacheTestCase(CustomTestCase):
         config=None,
         limits=Limits(),
         service_config=None,
+        pool=None,
     ):
         req = ReqToTokenPool(
             size=8, row_width=128, device="cpu", enable_memory_saver=False
         )
-        pool = MHATokenToKVPool(
-            size=64,
-            page_size=page_size,
-            dtype=torch.float16,
-            head_num=1,
-            head_dim=8,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
-        )
+        if pool is None:
+            pool = MHATokenToKVPool(
+                size=64,
+                page_size=page_size,
+                dtype=torch.float16,
+                head_num=1,
+                head_dim=8,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+            )
         allocator_type = (
             PagedTokenToKVPoolAllocator if page_size > 1 else TokenToKVPoolAllocator
         )
         kwargs = {"page_size": page_size} if page_size > 1 else {}
         allocator = allocator_type(
-            size=64,
-            dtype=torch.float16,
+            size=pool.size,
+            dtype=pool.dtype,
             device="cpu",
             kvcache=pool,
             need_sort=False,
