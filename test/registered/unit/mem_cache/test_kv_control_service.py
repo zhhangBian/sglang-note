@@ -11,6 +11,7 @@ from httpx import ASGITransport, AsyncClient
 from sglang.srt.managers.io_struct import KVControlReqInput
 from sglang.srt.managers.kv_control.http import install_kv_control_routes
 from sglang.srt.managers.kv_control.service import (
+    KVControlService,
     ServiceConfig,
     dispatch,
     parse_config,
@@ -96,6 +97,53 @@ class TestKVControlService(KVCacheTestCase):
             )
         clock.assert_called_once()
         self.assertEqual(service.tp_time, 230.0)
+
+    def test_invalid_prefetch_limits(self):
+        for field, values in (
+            (
+                "max_prefetch_backlog_ratio",
+                (-0.1, 64.1, float("nan"), float("inf"), -float("inf")),
+            ),
+            ("prefetch_lookahead_requests", (-1, 17, 1.5, None)),
+        ):
+            for value in values:
+                with (
+                    self.subTest(field=field, value=value),
+                    self.assertRaises(ValueError),
+                ):
+                    parse_config({"namespace": "ns", "cache_limits": {field: value}})
+
+    def test_live_queue_after_reset_does_not_keep_scheduler_awake(self):
+        cache = Mock()
+        executor = cache.create_kv_control_executor.return_value
+        executor.capabilities.return_value = {"reason": None}
+        queue = []
+        config = parse_config(
+            {
+                "namespace": "ns",
+                "cache_limits": {
+                    "max_prefetch_backlog_ratio": None,
+                    "prefetch_lookahead_requests": 16,
+                },
+            }
+        )
+        service = KVControlService(cache, config, waiting_queue=queue)
+        service.progress()
+        executor.maybe_prefetch_queue_head.assert_not_called()
+        rebound = Mock()
+        cache.create_kv_control_executor.return_value = rebound
+        service.reset_after_cache_flush()
+        queue.append(object())
+        service.progress()
+        rebound.maybe_prefetch_queue_head.assert_called_once_with()
+        self.assertIs(rebound.waiting_queue, queue)
+        self.assertIsNone(rebound.max_prefetch_backlog_ratio)
+        self.assertEqual(rebound.prefetch_lookahead_requests, 16)
+        self.assertFalse(service.has_pending)
+        self.assertFalse(service.has_background_work)
+        sleeper = Mock()
+        service.sleep_on_idle(sleeper)
+        sleeper.maybe_sleep.assert_called_once_with()
 
     def test_ratio_config_has_closed_unit_interval(self):
         self.assertEqual(parse_config({"namespace": "ns"}).max_pinned_gpu_ratio, 0.25)

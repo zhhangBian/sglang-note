@@ -1102,6 +1102,9 @@ class UnifiedCacheLinkerWrapper:
             page_size=page,
         )
 
+    def supports_storage_memory_prefetch(self) -> bool:
+        return self.cache_linker.supports_storage_memory_prefetch()
+
     def prefetch_to_storage_memory(
         self, key: RadixKey
     ) -> tuple[int, Future[list[int] | None] | None]:
@@ -1129,7 +1132,31 @@ class UnifiedCacheLinkerWrapper:
             key.cache_salt,
             key.media_identity,
         )
-        identity = (start, snapshot)
+        return start, self._submit_storage_hint(
+            (start, snapshot),
+            self._run_storage_hint,
+            snapshot,
+            start,
+            hash_start,
+            last_hash,
+            page_size,
+        )
+
+    def prefetch_hit_to_storage_memory(
+        self, rid: str
+    ) -> Future[list[int] | None] | None:
+        """Reuse the lookup hashes without retaining a queued request on the worker."""
+        if not self.cache_linker.supports_storage_memory_prefetch():
+            return None
+        hit = self.hit_markers.get(rid)
+        if hit is None or not hit.tail_hashes:
+            return None
+        tail_hashes = tuple(hit.tail_hashes)
+        return self._submit_storage_hint(
+            ("hit", tail_hashes), self._run_storage_hit_hint, tail_hashes
+        )
+
+    def _submit_storage_hint(self, identity, run, *args) -> Future[list[int] | None]:
         recent = self._recent_storage_hints
         now = time.monotonic()
         if entry := recent.get(identity):
@@ -1141,20 +1168,18 @@ class UnifiedCacheLinkerWrapper:
                 and future.result()
             ):
                 recent.move_to_end(identity)
-                return start, future
+                return future
 
         if self._storage_hint_worker is None:
             self._storage_hint_worker = ThreadPoolExecutor(
                 max_workers=2, thread_name_prefix="kv-storage-hint"
             )
-        future = self._storage_hint_worker.submit(
-            self._run_storage_hint, snapshot, start, hash_start, last_hash, page_size
-        )
+        future = self._storage_hint_worker.submit(run, *args)
         recent[identity] = (now + 2.0, future)
         recent.move_to_end(identity)
         if len(recent) > 256:
             recent.popitem(last=False)
-        return start, future
+        return future
 
     def _run_storage_hint(self, snapshot, start, hash_start, last_hash, page_size):
         raw, extra_key, is_bigram, cache_salt, media_identity = snapshot
@@ -1171,6 +1196,10 @@ class UnifiedCacheLinkerWrapper:
         hashes = get_storage_hash_str(
             key[hash_start:] if hash_start else key, last_hash, page_size=page_size
         )[(start - hash_start) // page_size :]
+        return self._run_storage_hit_hint(hashes)
+
+    def _run_storage_hit_hint(self, tail_hashes: Sequence[str]) -> list[int] | None:
+        hashes = list(tail_hashes)
         transfers = [
             comp.build_external_linker_transfer(
                 LinkerTransferPhase.LOOKUP, None, hashes

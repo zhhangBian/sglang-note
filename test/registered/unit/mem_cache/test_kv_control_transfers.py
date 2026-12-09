@@ -4,6 +4,7 @@ import ctypes
 import threading
 import unittest
 from array import array
+from concurrent.futures import Future
 from itertools import accumulate, product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -23,7 +24,10 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.mem_cache.unified_cache.unified_cache_linker import TransferReady
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    ExternalCacheHitMarker,
+    TransferReady,
+)
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import published_topology
@@ -346,6 +350,172 @@ class TestKVControlTransfers(KVCacheTestCase):
                 self.assertEqual(result.public_result.blocked_scope[0].code, code)
                 self.assertTrue(result.public_result.preserved_scope)
                 self.assertFalse(result.public_result.reclaimed_scope)
+
+    def prefetch(self, service):
+        return self.submit(
+            service.control,
+            "prefetch",
+            transfer_payload((1, 2, 3, 4), "storage_ssd", "storage_dram"),
+        )
+
+    def test_prefetch_queue_pressure(self):
+        cache, service, store = self.make_linked()
+        executor = service.control.executor
+        executor.max_prefetch_backlog_ratio = 0.5
+        queue = [SimpleNamespace(origin_input_ids=range(16)), SimpleNamespace()]
+        executor.waiting_queue = queue
+        future = Future()
+        future.set_result([2])
+        with (
+            patch.object(store, "supports_storage_memory_prefetch", return_value=True),
+            patch.object(
+                cache.linker, "prefetch_to_storage_memory", return_value=(0, future)
+            ) as hint,
+        ):
+            # The fixture has 64 KV slots. Equality is still admissible.
+            queue.append(SimpleNamespace(origin_input_ids=range(16)))
+            accepted = self.prefetch(service)
+            self.assertEqual(accepted.status, Status.RUNNING)
+            hint.assert_called_once()
+            service.progress()
+            self.assertEqual(
+                service.control.registry.get(accepted.ref).status, Status.COMPLETED
+            )
+            queue.append(SimpleNamespace(origin_input_ids=[1]))
+            deferred = self.prefetch(service)
+            self.assertEqual(deferred.status, Status.DEFERRED)
+            self.assertTrue(deferred.update.quiescent)
+            self.assertEqual(deferred.update.code, "queue_pressure")
+            hint.assert_called_once()
+            executor.max_prefetch_backlog_ratio = None
+            self.assertEqual(self.prefetch(service).status, Status.RUNNING)
+            self.assertEqual(hint.call_count, 2)
+
+    def test_one_busy_shard_defers_prefetch_on_every_rank(self):
+        for local, peer in ((65, 1), (1, 65)):
+            with self.subTest(local=local):
+                cache, service, store = self.make_linked()
+                executor = service.control.executor
+                executor.waiting_queue = [
+                    SimpleNamespace(origin_input_ids=range(local))
+                ]
+                with (
+                    patch.object(
+                        store, "supports_storage_memory_prefetch", return_value=True
+                    ),
+                    patch.object(cache.linker, "prefetch_to_storage_memory") as hint,
+                    patch.object(
+                        executor,
+                        "all_shards_ready",
+                        side_effect=lambda ready, peer=peer: ready and peer <= 64,
+                    ) as vote,
+                ):
+                    result = self.prefetch(service)
+                    vote.assert_called_once_with(local <= 64)
+                    self.assertEqual(result.status, Status.DEFERRED)
+                    self.assertEqual(result.update.code, "queue_pressure")
+                    hint.assert_not_called()
+
+    def test_queue_pressure_allows_pin_and_demote(self):
+        cache, service, _ = self.make_linked()
+        service.control.executor.waiting_queue = [
+            SimpleNamespace(origin_input_ids=range(65))
+        ]
+        tokens = (1, 2, 3, 4)
+        node = insert(cache, tokens)
+        node.external_cache_stored = True
+        pin = self.submit(service.control, "pin", pin_payload(tokens))
+        self.assertEqual(pin.status, Status.COMPLETED)
+        self.assertEqual(self.demote(service, tokens).status, Status.COMPLETED)
+        self.assertTrue(node.demoted)
+
+    def test_lookahead_retries_cold_head_without_scanning_past_window(self):
+        cache, service, store = self.make_linked()
+        linker = cache.linker
+        executor = service.control.executor
+        executor.waiting_queue = [
+            SimpleNamespace(rid=rid) for rid in ("cold", "warm", "later")
+        ]
+        linker.hit_markers["warm"] = ExternalCacheHitMarker(["a"], 0)
+        linker.hit_markers["later"] = ExternalCacheHitMarker(["b"], 0)
+        with (
+            patch.object(store, "supports_storage_memory_prefetch", return_value=True),
+            patch.object(store, "prefetch_to_storage_memory", return_value=[1]) as hint,
+            patch.object(
+                linker,
+                "prefetch_hit_to_storage_memory",
+                wraps=linker.prefetch_hit_to_storage_memory,
+            ) as promote,
+        ):
+            self.assertEqual(executor.prefetch_lookahead_requests, 1)
+            service.progress()
+            promote.assert_called_once_with("cold")
+            promote.reset_mock()
+            executor.prefetch_lookahead_requests = 0
+            service.progress()
+            promote.assert_not_called()
+            executor.prefetch_lookahead_requests = 2
+            service.progress()
+            linker.hit_markers["cold"] = ExternalCacheHitMarker(["c"], 0)
+            service.progress()
+            service.progress()
+            linker._storage_hint_worker.shutdown()
+            self.assertEqual(
+                [c.args[0] for c in promote.call_args_list], ["cold", "warm", "cold"]
+            )
+            self.assertCountEqual(
+                [c.args[0][0].keys for c in hint.call_args_list], [["a"], ["c"]]
+            )
+
+    def test_lookahead_shares_hint_budget_and_releases_completed_slots(self):
+        cache, service, store = self.make_linked()
+        executor = service.control.executor
+        executor.max_hints = 2
+        executor.prefetch_lookahead_requests = 3
+        executor.waiting_queue = [SimpleNamespace(rid=rid) for rid in ("bad", "a", "b")]
+        rpc, first, second = Future(), Future(), Future()
+        with (
+            patch.object(store, "supports_storage_memory_prefetch", return_value=True),
+            patch.object(
+                cache.linker, "prefetch_to_storage_memory", return_value=(0, rpc)
+            ),
+            patch.object(
+                cache.linker,
+                "prefetch_hit_to_storage_memory",
+                side_effect=[RuntimeError(), first, second],
+            ) as promote,
+        ):
+            self.assertEqual(self.prefetch(service).status, Status.RUNNING)
+            service.progress()
+            self.assertEqual([c.args[0] for c in promote.call_args_list], ["bad", "a"])
+            executor.waiting_queue.pop(0)
+            service.progress()
+            self.assertEqual(promote.call_count, 2)
+            first.set_result([1])
+            service.progress()
+            promote.assert_called_with("b")
+            rpc.set_result([2])
+            service.progress()
+            self.assertFalse(service.has_background_work)
+            second.set_result([1])
+
+    def test_hit_hint_coalesces_identical_tails_across_requests(self):
+        cache, _, store = self.make_linked()
+        linker = cache.linker
+        linker.hit_markers["empty"] = ExternalCacheHitMarker([], 0)
+        linker.hit_markers["a"] = ExternalCacheHitMarker(["x", "y"], 2)
+        linker.hit_markers["b"] = ExternalCacheHitMarker(["x", "y"], 4)
+        with (
+            patch.object(store, "supports_storage_memory_prefetch", return_value=True),
+            patch.object(store, "prefetch_to_storage_memory", return_value=[2]) as hint,
+        ):
+            self.assertIsNone(linker.prefetch_hit_to_storage_memory("missing"))
+            self.assertIsNone(linker.prefetch_hit_to_storage_memory("empty"))
+            first = linker.prefetch_hit_to_storage_memory("a")
+            self.assertEqual(first.result(timeout=5), [2])
+            self.assertIs(linker.prefetch_hit_to_storage_memory("b"), first)
+            hint.assert_called_once()
+            self.assertEqual(hint.call_args.args[0][0].keys, ["x", "y"])
 
     def test_hint_skips_gpu_prefix_without_allocating_or_locking(self):
         cache, service, store = self.make_linked()

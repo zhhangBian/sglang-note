@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 from array import array
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from concurrent.futures import Future
 from dataclasses import dataclass
+from itertools import islice
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -32,6 +34,8 @@ from sglang.srt.mem_cache.unified_cache.component_type import (
     BASE_COMPONENT_TYPE,
     ComponentType,
 )
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import DecLockRefParams
@@ -129,6 +133,11 @@ class UnifiedCacheExecutor:
         self.protection = None
         self.max_pinned_gpu_ratio = 0.25
         self.max_hints = 4
+        self.waiting_queue = ()
+        self.max_prefetch_backlog_ratio: float | None = 1.0
+        self.prefetch_lookahead_requests: int = 1
+        self._lookahead_hinted: OrderedDict[str, None] = OrderedDict()
+        self._lookahead_inflight: list[Future] = []
         self.prepare_shards = lambda prepare: prepare()
         self.shard_values = lambda value: [value]
         self.all_shards_ready = bool
@@ -403,6 +412,10 @@ class UnifiedCacheExecutor:
             array("q", target.content.token_ids[:end]), cache_salt=compat.cache_salt
         )
 
+    def _gpu_kv_capacity_tokens(self) -> int:
+        allocator = self.cache.token_to_kv_pool_allocator
+        return getattr(allocator, "size_full", allocator.size)
+
     def pin(self, *, ref, payload, scope):
         if self.protection is None:
             raise ControlError("unsupported", "PIN protection is unavailable")
@@ -421,8 +434,7 @@ class UnifiedCacheExecutor:
                 if not cd.pin_ref:
                     additional += len(cd.value) - (trim if node.id == leaf else 0)
                 node = node.parent
-            allocator = self.cache.token_to_kv_pool_allocator
-            capacity = getattr(allocator, "size_full", allocator.size)
+            capacity = self._gpu_kv_capacity_tokens()
             if self.protected_tokens + additional > int(
                 capacity * self.max_pinned_gpu_ratio
             ):
@@ -469,6 +481,54 @@ class UnifiedCacheExecutor:
     def _running():
         return ExecutionUpdate(status=Status.RUNNING, quiescent=False)
 
+    def _prefetch_backpressured(self) -> bool:
+        if self.max_prefetch_backlog_ratio is None or not self.waiting_queue:
+            return False
+        capacity = self._gpu_kv_capacity_tokens()
+        if capacity <= 0:
+            return False
+        limit = capacity * self.max_prefetch_backlog_ratio
+        backlog = 0
+        for req in self.waiting_queue:
+            token_ids = getattr(req, "origin_input_ids", None)
+            if token_ids is not None:
+                backlog += len(token_ids)
+                if backlog > limit:
+                    return True
+        return False
+
+    def _active_hints(self) -> int:
+        return sum(isinstance(job, _Hint) for job in self._jobs.values())
+
+    def maybe_prefetch_queue_head(self) -> None:
+        if self.prefetch_lookahead_requests <= 0 or not self.waiting_queue:
+            return
+        linker = self.cache.linker
+        if linker is None or not linker.supports_storage_memory_prefetch():
+            return
+        self._lookahead_inflight = [
+            future for future in self._lookahead_inflight if not future.done()
+        ]
+        active_rpc = self._active_hints()
+        for req in islice(self.waiting_queue, self.prefetch_lookahead_requests):
+            if active_rpc + len(self._lookahead_inflight) >= self.max_hints:
+                break
+            rid = getattr(req, "rid", None)
+            if not rid or rid in self._lookahead_hinted:
+                continue
+            try:
+                future = linker.prefetch_hit_to_storage_memory(rid)
+            except Exception:
+                logger.debug("Queue head storage hint failed", exc_info=True)
+                continue
+            if future is None:
+                continue
+            self._lookahead_hinted[rid] = None
+            if len(self._lookahead_hinted) > 512:
+                self._lookahead_hinted.popitem(last=False)
+            if not future.done():
+                self._lookahead_inflight.append(future)
+
     def start(self, work: ExecutionRequest) -> ExecutionUpdate:
         try:
             key = self.prepare_shards(
@@ -492,10 +552,11 @@ class UnifiedCacheExecutor:
         if linker is None:
             return ExecutionUpdate(status=Status.UNSUPPORTED, quiescent=True)
         if not isinstance(work.payload, Demote):
-            if (
-                sum(isinstance(job, _Hint) for job in self._jobs.values())
-                >= self.max_hints
-            ):
+            if not self.all_shards_ready(not self._prefetch_backpressured()):
+                return ExecutionUpdate(
+                    status=Status.DEFERRED, quiescent=True, code="queue_pressure"
+                )
+            if self._active_hints() >= self.max_hints:
                 return ExecutionUpdate(
                     status=Status.DEFERRED, quiescent=True, code="capacity"
                 )

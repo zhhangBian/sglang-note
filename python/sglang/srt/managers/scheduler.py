@@ -3079,7 +3079,9 @@ class Scheduler(
     def maybe_init_kv_control(self):
         from sglang.srt.managers.kv_control.service import create_scheduler_service
 
-        self.kv_control_service = create_scheduler_service(self.tree_cache)
+        self.kv_control_service = create_scheduler_service(
+            self.tree_cache, waiting_queue=self.waiting_queue
+        )
 
     def init_request_receiver(self) -> None:
         receiver_factory = SchedulerRequestReceiver

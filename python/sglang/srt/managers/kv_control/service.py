@@ -40,6 +40,10 @@ class CacheLimits(Value):
     max_query_nodes: int = 4096
     max_result_targets: int = 4096
     max_concurrent_storage_hints: Annotated[int, msgspec.Meta(ge=1, le=64)] = 4
+    max_prefetch_backlog_ratio: (
+        Annotated[float, msgspec.Meta(ge=0.0, le=64.0)] | None
+    ) = 1.0
+    prefetch_lookahead_requests: Annotated[int, msgspec.Meta(ge=0, le=16)] = 1
 
 
 class ProtectionLimits(Value):
@@ -69,6 +73,9 @@ def parse_config(value):
     config = validated(value, ServiceConfig)
     if not math.isfinite(config.max_pinned_gpu_ratio):
         raise ValueError("max_pinned_gpu_ratio must be finite")
+    ratio = config.cache_limits.max_prefetch_backlog_ratio
+    if ratio is not None and not math.isfinite(ratio):
+        raise ValueError("max_prefetch_backlog_ratio must be finite")
     config.cache_config()
     return config
 
@@ -182,6 +189,7 @@ class KVControlService:
         clock=time.monotonic,
         namespace_keys=False,
         tp_group=None,
+        waiting_queue=(),
     ):
         if type(namespace_keys) is not bool:
             raise ValueError("namespace_keys must be a bool")
@@ -190,6 +198,7 @@ class KVControlService:
         if config is None:
             raise ValueError("An enabled KV service requires configuration")
         self.cache, self.config = cache, config
+        self.waiting_queue = waiting_queue
         self.tp_group = tp_group
         self.tp_size = 1
         self.tp_time: float | None = None
@@ -292,7 +301,11 @@ class KVControlService:
             max_records=self.config.protection_limits.max_records,
         )
         executor.max_pinned_gpu_ratio = self.config.max_pinned_gpu_ratio
-        executor.max_hints = self.config.cache_limits.max_concurrent_storage_hints
+        limits = self.config.cache_limits
+        executor.max_hints = limits.max_concurrent_storage_hints
+        executor.waiting_queue = self.waiting_queue
+        executor.max_prefetch_backlog_ratio = limits.max_prefetch_backlog_ratio
+        executor.prefetch_lookahead_requests = limits.prefetch_lookahead_requests
         executor.prepare_shards = self.prepare_shards
         executor.shard_values = self.shard_values
         executor.all_shards_ready = self.all_shards_ready
@@ -353,6 +366,9 @@ class KVControlService:
             protection.progress()
         if control.has_pending:
             control.progress()
+        executor = control.executor
+        if executor.prefetch_lookahead_requests and executor.waiting_queue:
+            executor.maybe_prefetch_queue_head()
 
     def sleep_on_idle(self, sleeper):
         if self.control.has_pending:
@@ -502,7 +518,7 @@ def dispatch(service, data):
         }
 
 
-def create_scheduler_service(cache):
+def create_scheduler_service(cache, *, waiting_queue=()):
     from sglang.srt.runtime_context import get_memory, get_parallel
 
     if get_memory().kv_control_config is None:
@@ -512,6 +528,7 @@ def create_scheduler_service(cache):
         cache,
         runtime_config(),
         namespace_keys=True,
+        waiting_queue=waiting_queue,
         tp_group=parallel.tp_group.cpu_group if parallel.tp_size > 1 else None,
     )
 
