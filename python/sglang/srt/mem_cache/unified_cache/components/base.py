@@ -107,7 +107,8 @@ class ComponentData:
     host_value: Optional[torch.Tensor] = None
     host_lock_ref: int = 0
     session_ref: int = 0
-    session_ids: Optional[set[str]] = None
+    session_ids: set[str | tuple[str, str]] | None = None
+    pin_ref = 0
 
 
 class _AbsentComponentData(ComponentData):
@@ -267,7 +268,9 @@ class TreeComponent(ABC):
         self.is_evict_device_ongoing = False
         # Per-session frontier nodes (the deepest registered node per cached
         # path), not physical tree leaves: a frontier node may have children.
-        self._session_leaves: dict[str, set[UnifiedTreeNode]] = defaultdict(set)
+        self._session_leaves: dict[str | tuple[str, str], set[UnifiedTreeNode]] = (
+            defaultdict(set)
+        )
 
     # Subclasses MUST set this as a class attribute (not @property)
     component_type: ComponentType
@@ -319,14 +322,18 @@ class TreeComponent(ABC):
     ) -> Optional[UnifiedTreeNode]:
         return self._find_reusable_session_leaf(last_node)
 
-    def _mark_session_leaf(self, session_id: str, leaf: UnifiedTreeNode) -> None:
+    def _mark_session_leaf(
+        self, session_id: str | tuple[str, str], leaf: UnifiedTreeNode
+    ) -> None:
         self._session_leaves[session_id].add(leaf)
         cd = leaf.component_data[self.component_type]
         if cd.session_ids is None:
             cd.session_ids = set()
         cd.session_ids.add(session_id)
 
-    def _unmark_session_leaf(self, session_id: str, leaf: UnifiedTreeNode) -> None:
+    def _unmark_session_leaf(
+        self, session_id: str | tuple[str, str], leaf: UnifiedTreeNode
+    ) -> None:
         leaves = self._session_leaves.get(session_id)
         assert leaves is not None and leaf in leaves
         leaves.remove(leaf)
@@ -349,14 +356,16 @@ class TreeComponent(ABC):
         return None
 
     @abstractmethod
-    def _dec_session_coverage(self, session_id: str, leaf: UnifiedTreeNode) -> None:
+    def _dec_session_coverage(
+        self, session_id: str | tuple[str, str], leaf: UnifiedTreeNode
+    ) -> None:
         """Remove one session reference from the coverage anchored at `leaf`."""
         ...
 
     @abstractmethod
     def _advance_session_coverage(
         self,
-        session_id: str,
+        session_id: str | tuple[str, str],
         leaf: UnifiedTreeNode,
         old_ancestor: Optional[UnifiedTreeNode],
     ) -> None:
@@ -366,7 +375,7 @@ class TreeComponent(ABC):
     @abstractmethod
     def _recede_session_coverage(
         self,
-        session_id: str,
+        session_id: str | tuple[str, str],
         leaf: UnifiedTreeNode,
         fallback: Optional[UnifiedTreeNode],
     ) -> None:
@@ -374,10 +383,13 @@ class TreeComponent(ABC):
         ...
 
     def register_session_leaf(
-        self, session_id: str, leaf: Optional[UnifiedTreeNode]
+        self, session_id: str | tuple[str, str], leaf: Optional[UnifiedTreeNode]
     ) -> None:
         if (
-            not self.tree_core.enable_session_radix_cache
+            (
+                isinstance(session_id, str)
+                and not self.tree_core.enable_session_radix_cache
+            )
             or leaf is None
             or leaf is self.tree_core.root_node
         ):
@@ -393,7 +405,7 @@ class TreeComponent(ABC):
         if old_ancestor is not None:
             self._unmark_session_leaf(session_id, old_ancestor)
 
-    def release_session(self, session_id: str) -> int:
+    def release_session(self, session_id: str | tuple[str, str]) -> int:
         leaves = tuple(self._session_leaves.get(session_id, ()))
         for leaf in leaves:
             self._dec_session_coverage(session_id, leaf)
@@ -614,6 +626,8 @@ class TreeComponent(ABC):
         parent_cd.lock_ref = child_cd.lock_ref
         parent_cd.host_lock_ref = child_cd.host_lock_ref
         parent_cd.session_ref = child_cd.session_ref
+        if child_cd.pin_ref:
+            parent_cd.pin_ref = child_cd.pin_ref
         split_len = len(new_parent.key)
         if child_cd.value is not None:
             parent_cd.value = child_cd.value[:split_len].clone()

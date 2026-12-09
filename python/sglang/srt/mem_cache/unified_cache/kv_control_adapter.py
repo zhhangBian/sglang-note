@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Persistent-host cache control on Python radix copies."""
+"""Owner-thread control of the GPU radix cache and its external linker."""
 
 from __future__ import annotations
 
 import hashlib
 import threading
 from array import array
+from collections import defaultdict
+from concurrent.futures import Future
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import msgspec
 from sglang.srt.managers.kv_control.contracts import (
     ContentSpan,
     ControlError,
+    Demote,
     ExecutionUpdate,
     Location,
     ResolvedTarget,
@@ -24,8 +28,39 @@ from sglang.srt.managers.kv_control.contracts import (
 )
 from sglang.srt.managers.kv_control.controller import ExecutionRequest
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.mem_cache.unified_cache.control_state import CopySelection
+from sglang.srt.mem_cache.unified_cache.component_type import (
+    BASE_COMPONENT_TYPE,
+    ComponentType,
+)
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.base_prefix_cache import DecLockRefParams
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
+
+
+@dataclass(frozen=True)
+class CopySelection:
+    node: UnifiedTreeNode
+    component: ComponentType
+    start: int
+    end: int
+
+
+@dataclass
+class _Hint:
+    work: ExecutionRequest
+    start: int
+    future: Future[list[int] | None]
+
+
+@dataclass
+class _Demotion:
+    work: ExecutionRequest
+    anchor: int
+    lock: DecLockRefParams
+    end: int
+    submission_failed: bool = False
+    cancelled: bool = False
 
 
 class ResidencyEntry(Value):
@@ -91,108 +126,18 @@ class UnifiedCacheExecutor:
         self.generation = self.control_state.generation
         self._thread = threading.get_ident()
         self.cache_salt_transform = None
-        self.storage = None
-        self.storage_adapter = None
-        self.storage_reason = "Storage is not attached"
-        self.storage_reads = None
         self.protection = None
-        self.host_control = (
-            self.core.enable_hicache and not self._transfer_unsupported_reason()
-        )
-        if self.host_control:
-            self._refresh_storage_adapter()
+        self.max_pinned_gpu_ratio = 0.25
+        self.max_hints = 4
+        self.prepare_shards = lambda prepare: prepare()
+        self.shard_values = lambda value: [value]
+        self.all_shards_ready = bool
+        self._jobs: dict[str, _Hint | _Demotion] = {}
 
-    def _storage_prefix(self, work):
-        self._check(work.target)
-        scope = work.target
-        end = scope.requested.end_token
-        if scope.requested.start_token or end % self.core.page_size:
-            raise ControlError(
-                "unsupported", "Storage control requires a page-aligned whole prefix"
-            )
-        if end // self.core.page_size > self.config.max_query_nodes:
-            raise ControlError(
-                "capacity", "Transfer scope exceeds its page traversal budget"
-            )
-        return scope.content.token_ids[:end], self._compatibility(scope.content)
-
-    def _load_pending(self, node):
-        if node.load_back_pending_id is not None:
-            return True
-        # Write-through loads may only be tracked by their in-flight anchor.
-        for anchor in self.cache.ongoing_load_back:
-            current = self.core.node_by_id(anchor)
-            while current is not None and current is not self.core.root_node:
-                if current is node:
-                    return True
-                current = current.parent
-        return False
-
-    def _hold_host(self, holds, nodes):
-        known = {node_id for node_id, _ in holds}
-        for node in nodes:
-            if (
-                node.id not in known
-                and node.component_data[ComponentType.FULL].host_value is not None
-            ):
-                receipt = self.cache.inc_host_lock_ref(node.id).to_dec_params()
-                holds.append((node.id, receipt))
-
-    def _release_host(self, holds):
-        for node_id, receipt in reversed(holds):
-            self.cache.dec_host_lock_ref(node_id, receipt)
-        holds.clear()
-
-    def _refresh_storage_adapter(self):
-        from sglang.srt.mem_cache.unified_cache.storage_execution import (
-            storage_execution_adapter,
-        )
-
-        adapter, reason = (None, "Storage is not attached")
-        if self.host_control and self.cache.enable_storage:
-            adapter, reason = storage_execution_adapter(self.cache)
-        previous = self.storage_adapter
-        if (
-            previous is not None
-            and (
-                adapter is None
-                or adapter.store is not previous.store
-                or adapter.backend_namespace != previous.backend_namespace
-            )
-            and (
-                self.storage.jobs
-                or self.storage.interests
-                or self.storage_reads.jobs
-                or self.storage_reads.interests
-                or self.storage_reads.demands
-            )
-        ):
-            raise ControlError(
-                "busy", "Storage control must drain before replacing its adapter"
-            )
-        self.storage_adapter, self.storage_reason = adapter, reason
-        if adapter is None:
-            self.storage = self.storage_reads = None
-        elif self.storage is None:
-            from sglang.srt.mem_cache.unified_cache.control_storage import (
-                StorageCacheTransfers,
-            )
-            from sglang.srt.mem_cache.unified_cache.control_storage_reads import (
-                StorageCacheReads,
-            )
-
-            self.storage = StorageCacheTransfers(self)
-            self.storage_reads = StorageCacheReads(self)
-
-    def _transfer_unsupported_reason(self):
-        if self.core.component_types != (ComponentType.FULL,):
-            return "Host control transfers require the built-in FULL component"
-        if (
-            getattr(self.cache, "buffer_pipeline", None) is not None
-            or self.cache.sidecar_pool_specs
-        ):
-            return "Buffer/draft/sidecar transfers are not integrated"
-        return ""
+    def _reason(self):
+        if self.control_state.generation != self.generation:
+            return "Cache generation changed; construct a new epoch-bound executor"
+        return self.cache._kv_control_unsupported_reason
 
     def _check(self, target):
         if threading.get_ident() != self._thread:
@@ -206,76 +151,35 @@ class UnifiedCacheExecutor:
             raise ControlError("stale_epoch", "Cache control generation changed")
         if target.namespace != self.config.namespace:
             raise ControlError("incompatible_namespace", "Cache namespace differs")
-        reason = self.cache._kv_control_unsupported_reason
-        if self.core.enable_hicache:
-            reason = reason or self._transfer_unsupported_reason()
-        if reason or self.core.enable_external_cache_linker:
-            raise ControlError(
-                "unsupported",
-                reason or "Direct linker control is not integrated",
-            )
+        if reason := self._reason():
+            raise ControlError("unsupported", reason)
 
     def capabilities(self):
-        self._refresh_storage_adapter()
-        reason = self.cache._kv_control_unsupported_reason
-        if self.core.enable_hicache:
-            reason = reason or self._transfer_unsupported_reason()
-        if self.control_state.generation != self.generation:
-            reason = "Cache generation changed; construct a new epoch-bound executor"
-        supported = not reason and not self.core.enable_external_cache_linker
+        reason = self._reason()
+        linker = (
+            self.cache.linker.cache_linker if self.cache.linker and not reason else None
+        )
         return {
             "namespace": self.config.namespace,
-            "pin_protections": tuple(
-                {
-                    "tier": "host",
-                    "condition": condition,
-                    "owner": "engine",
-                    "scope": "complete_full_prefix_at_existing_boundary",
-                }
-                for condition in ("eviction_exclusion", "eviction_priority")
-            )
-            if supported and self.protection is not None
-            else (),
+            "pin_protections": (
+                ({"tier": "gpu", "condition": "eviction_exclusion"},)
+                if not reason and self.protection is not None
+                else ()
+            ),
             "engine_epoch": self.engine_epoch,
             "cache_generation": self.generation,
             "tree_core": "python",
             "layout_id": self.layout_id,
-            "actions": ("sglang.prefetch", "sglang.demote")
-            if supported and self.host_control
-            else (),
-            "components": tuple(ct.name.lower() for ct in self.core.component_types)
-            if supported
-            else (),
-            "tier": "gpu",
-            "directions": (
-                {
-                    "prefetch": self.storage_adapter.prefetch_paths
-                    if self.storage_adapter
-                    else (),
-                    "demote": self.storage_adapter.demote_paths
-                    if self.storage_adapter
-                    else (),
-                    "storage_backend": self.storage_adapter.backend
-                    if self.storage_adapter
-                    else None,
-                    "backend_namespace": self.storage_adapter.backend_namespace
-                    if self.storage_adapter
-                    else None,
-                    "storage_profile": self.storage_adapter.profile
-                    if self.storage_adapter
-                    else None,
-                    "storage_adapter_reason": self.storage_reason,
-                    "storage_scope": "single_complete_token_prefix"
-                    if self.storage is not None
-                    else None,
-                    "granularity": "whole_token_prefix_at_existing_radix_boundary",
-                    "page_alignment": self.core.page_size,
-                    "max_scope_pages": self.config.max_query_nodes,
-                }
-                if supported and self.host_control
-                else {}
-            ),
-            "reason": reason or ("" if supported else "Linker is unsupported"),
+            "components": tuple(ct.name.lower() for ct in self.core.component_types),
+            "directions": {
+                "prefetch": (("storage_ssd", "storage_dram"),)
+                if linker and linker.supports_storage_memory_prefetch()
+                else (),
+                "demote": (("gpu", "storage"),) if linker else (),
+                "storage_backend": linker.storage_backend if linker else None,
+                "page_alignment": self.core.page_size,
+            },
+            "reason": reason,
         }
 
     def _compatibility(self, content):
@@ -344,8 +248,6 @@ class UnifiedCacheExecutor:
         start,
         end,
         components,
-        *,
-        tier="gpu",
     ):
         rows, missing = [], []
         path = self._walk(prefix[:end], compatibility)
@@ -403,16 +305,13 @@ class UnifiedCacheExecutor:
                 if (
                     node.load_back_pending_id is not None
                     or node.write_through_pending_id is not None
-                    or (
-                        tier == "gpu" and self.host_control and self._load_pending(node)
-                    )
                 ):
                     raise ControlError(
                         "unsupported",
                         "In-flight cache copies need transfer integration",
                     )
                 cd = node.component_data[component]
-                value = cd.value if tier == "gpu" else cd.host_value
+                value = cd.value
                 if value is not None:
                     if len(value) != len(node.key):
                         raise ControlError(
@@ -436,7 +335,7 @@ class UnifiedCacheExecutor:
                 missing.append(self._gap(branch, component, cursor, end))
         return rows, missing
 
-    def _resolve(self, target, limit, *, tier="gpu"):
+    def _resolve(self, target, limit):
         self._check(target)
         if type(limit) is not int or not 1 <= limit <= self.config.max_result_targets:
             raise ControlError("capacity", "Invalid cache result budget")
@@ -467,7 +366,6 @@ class UnifiedCacheExecutor:
                 left,
                 right,
                 self.core.component_types,
-                tier=tier,
             )
             missing.extend(gaps)
         if len(rows) + len(missing) > limit:
@@ -487,79 +385,342 @@ class UnifiedCacheExecutor:
             window_size=row.window,
         )
 
+    @property
+    def protected_tokens(self):
+        return self.core.components_by_type[BASE_COMPONENT_TYPE].pinned_tokens
+
+    def _prefix_key(self, target, *, clip=False):
+        self._check(target)
+        end = target.requested.end_token
+        if target.requested.start_token:
+            raise ControlError(
+                "unsupported", "Control actions require a complete prefix"
+            )
+        if end % self.core.page_size and not clip:
+            raise ControlError("unaligned", "Target prefix is not page aligned")
+        compat = self._compatibility(target.content)
+        return RadixKey(
+            array("q", target.content.token_ids[:end]), cache_salt=compat.cache_salt
+        )
+
     def pin(self, *, ref, payload, scope):
-        if threading.get_ident() != self._thread:
-            raise ControlError("wrong_owner", "PIN must run on its cache owner")
-        if (
-            ref.context.engine_id != self.engine_id
-            or ref.context.engine_epoch != self.engine_epoch
-        ):
-            raise ControlError("stale_epoch", "PIN owner identity differs")
         if self.protection is None:
-            raise ControlError("unsupported", "L2 protection is not installed")
-        return self.protection.start(ref=ref, payload=payload, scope=scope)
+            raise ControlError("unsupported", "PIN protection is unavailable")
+        self.protection.progress()
+
+        def prepare():
+            key = self._prefix_key(scope)
+            matched, leaf, _ = self.core.match_full_device_prefix(key)
+            if matched != len(key):
+                raise ControlError("missing", "PIN prefix is not resident on the GPU")
+            additional = 0
+            node = self.core.node_by_id(leaf)
+            while node is not self.core.root_node:
+                cd = node.component_data[BASE_COMPONENT_TYPE]
+                if not cd.pin_ref:
+                    additional += len(cd.value)
+                node = node.parent
+            allocator = self.cache.token_to_kv_pool_allocator
+            capacity = getattr(allocator, "size_full", allocator.size)
+            if self.protected_tokens + additional > int(
+                capacity * self.max_pinned_gpu_ratio
+            ):
+                raise ControlError("capacity", "GPU PIN budget exceeded")
+            return leaf, TargetOutcome(
+                coverage=TokenRange(start_token=0, end_token=matched, component="full"),
+                status=Status.COMPLETED,
+                location=Location(tier="gpu", engine_id=self.engine_id),
+                completed_steps=("protection_active",),
+            )
+
+        return self.protection.apply(
+            ref,
+            payload,
+            lambda: self.prepare_shards(prepare),
+            self.cache.session_refs.pin,
+        )
+
+    def _outcome(self, work, start, end, status, *, steps=(), code=""):
+        return TargetOutcome(
+            coverage=TokenRange(start_token=start, end_token=end, component="full"),
+            location=validated(work.payload.destination, Location),
+            completed_steps=steps,
+            status=status,
+            code=code,
+        )
+
+    @staticmethod
+    def _running():
+        return ExecutionUpdate(status=Status.RUNNING, quiescent=False)
 
     def start(self, work: ExecutionRequest) -> ExecutionUpdate:
         try:
-            self._refresh_storage_adapter()
-            payload = work.payload
-            for location in (payload.source, payload.destination):
-                if location.backend_namespace is not None and (
-                    location.tier != "storage"
-                    or self.storage_adapter is None
-                    or location.backend_namespace
-                    != self.storage_adapter.backend_namespace
-                ):
-                    raise ControlError(
-                        "incompatible_namespace", "Storage backend namespace differs"
-                    )
-            if (
-                work.ref.context.engine_id != self.engine_id
-                or work.ref.context.engine_epoch != self.engine_epoch
-            ):
-                raise ControlError("stale_epoch", "Executor owner identity differs")
-            if not self.host_control:
-                raise ControlError("unsupported", "Cache movement requires HiCache")
-            if payload.destination.tier == "storage" and self.storage is not None:
-                return self.storage.start(work)
-            if payload.source.tier == "storage" and self.storage_reads is not None:
-                return self.storage_reads.start(work)
-            raise ControlError("unsupported", "Only L2 to/from storage is supported")
-        except ControlError as error:
-            status = {
-                "unsupported": Status.UNSUPPORTED,
-                "missing": Status.MISSING,
-                "unavailable": Status.DEFERRED,
-            }.get(error.code, Status.REJECTED)
-            return ExecutionUpdate(
-                status=status, quiescent=True, code=error.code, reason=str(error)
+            key = self.prepare_shards(
+                lambda: self._prefix_key(
+                    work.target,
+                    clip=work.target.allow_clip and work.payload.allow_partial,
+                )
             )
+        except ControlError as error:
+            return ExecutionUpdate(
+                status=(
+                    Status.UNSUPPORTED
+                    if error.code in ("unsupported", "unaligned")
+                    else Status.REJECTED
+                ),
+                quiescent=True,
+                code=error.code,
+                reason=str(error),
+            )
+        linker = self.cache.linker
+        if linker is None:
+            return ExecutionUpdate(status=Status.UNSUPPORTED, quiescent=True)
+        if not isinstance(work.payload, Demote):
+            if (
+                sum(isinstance(job, _Hint) for job in self._jobs.values())
+                >= self.max_hints
+            ):
+                return ExecutionUpdate(
+                    status=Status.DEFERRED, quiescent=True, code="capacity"
+                )
+            try:
+                start, future = linker.prefetch_to_storage_memory(key)
+            except Exception as exc:
+                start, future = 0, Future()
+                future.set_exception(exc)
+            if self.all_shards_ready(future is None):
+                return ExecutionUpdate(
+                    status=Status.MISSING,
+                    quiescent=True,
+                    code="no_uncached_storage_suffix",
+                )
+            if future is None:
+                # Keep every rank in the same completion collective.
+                future = Future()
+                future.set_result([])
+            self._jobs[work.ref.operation_id] = _Hint(work, start, future)
+            return self._running()
 
-    def _transfer_owner(self, ref):
-        return next(
+        matched, anchor, _ = self.core.match_full_device_prefix(key)
+        if not self.all_shards_ready(
+            bool(matched) and (matched == len(key) or work.payload.allow_partial)
+        ):
+            return ExecutionUpdate(
+                status=Status.MISSING, quiescent=True, code="gpu_prefix_missing"
+            )
+        rows = self._demote_rows(anchor, matched)
+        if not self.all_shards_ready(
+            len(rows) + (matched < work.target.requested.end_token)
+            <= work.max_result_targets
+        ):
+            return ExecutionUpdate(
+                status=Status.DEFERRED, quiescent=True, code="capacity"
+            )
+        missing = [
+            node.id
+            for node, _, _ in reversed(rows)
+            if not node.external_cache_stored and node.write_through_pending_id is None
+        ]
+        # Native linkers commit ACKs in queue order across TP ranks.
+        plan = tuple(
             (
-                owner
-                for owner in (self.storage_reads, self.storage)
-                if owner is not None and ref.operation_id in owner.interests
-            ),
-            None,
+                start,
+                end,
+                node.external_cache_stored,
+                node.write_through_pending_id is not None,
+            )
+            for node, start, end in rows
+        )
+        if any(peer != plan for peer in self.shard_values(plan)):
+            return ExecutionUpdate(
+                status=Status.DEFERRED, quiescent=True, code="shard_prefix_mismatch"
+            )
+        if not missing and not any(row[-1] for row in plan):
+            return self._reclaim(work, rows)
+        lock = self.cache.inc_lock_ref(anchor).to_dec_params()
+        job = _Demotion(work, anchor, lock, matched)
+        self._jobs[work.ref.operation_id] = job
+        try:
+            linker.offload_nodes(missing)
+        except Exception:
+            # Writes already accepted by the linker retain their native holds.
+            job.submission_failed = True
+        return self._running()
+
+    def _demote_rows(self, anchor, end):
+        node = self.core.node_by_id(anchor)
+        path = []
+        while node is not self.core.root_node:
+            path.append(node)
+            node = node.parent
+        offset = 0
+        rows = []
+        for node in reversed(path):
+            stop = offset + len(node.key)
+            rows.append((node, offset, min(stop, end)))
+            offset = stop
+        return list(reversed(rows))
+
+    def _reclaim(self, work, rows):
+        immediate = work.payload.reclaim_mode == "immediate"
+        if self.protection is not None:
+            self.protection.progress()
+            if not immediate:
+                self.protection.release_caller(
+                    work.ref.context.caller_id,
+                    {
+                        node.id
+                        for node, start, end in rows
+                        if end - start == len(node.key)
+                    },
+                )
+        codes = []
+        reclaimable = set()
+        for node, start, end in rows:
+            if any(cd.lock_ref for cd in node.component_data):
+                code = "active_lock"
+            elif node.component_data[BASE_COMPONENT_TYPE].pin_ref:
+                code = "pinned"
+            elif end - start < len(node.key) or (
+                immediate
+                and any(
+                    not child.evicted and child.id not in reclaimable
+                    for child in node.children.values()
+                )
+            ):
+                code = "structural_dependency"
+            else:
+                code = ""
+                reclaimable.add(node.id)
+            codes.append(code)
+
+        verdicts = self.shard_values(codes)
+        outcomes, steps_seen = [], {}
+        tracker = defaultdict(int)
+        for i, (node, start, end) in enumerate(rows):
+            code = next((codes[i] for codes in verdicts if codes[i]), "")
+            steps = ("destination_ready",)
+            if not code:
+                if immediate:
+                    if not self.core._is_device_leaf(node):
+                        code = "structural_dependency"
+                    else:
+                        self.cache._evict_device_leaf(node.id, tracker)
+                        steps += ("source_reclaimed",)
+                else:
+                    node.demoted_at = node.last_access_time
+                    steps += ("source_demoted",)
+            outcomes.append(
+                self._outcome(
+                    work,
+                    start,
+                    end,
+                    Status.PARTIAL if code else Status.COMPLETED,
+                    steps=steps,
+                    code=code,
+                )
+            )
+            steps_seen.update(dict.fromkeys(steps))
+        covered_end = rows[0][2]
+        requested_end = work.target.requested.end_token
+        if covered_end < requested_end:
+            outcomes.append(
+                self._outcome(
+                    work,
+                    covered_end,
+                    requested_end,
+                    Status.MISSING,
+                    code="gpu_prefix_missing",
+                )
+            )
+        complete = all(outcome.status == Status.COMPLETED for outcome in outcomes)
+        return ExecutionUpdate(
+            status=Status.COMPLETED if complete else Status.PARTIAL,
+            quiescent=True,
+            target_outcomes=tuple(outcomes),
+            completed_steps=tuple(steps_seen),
         )
 
-    def poll(self, ref):
-        owner = self._transfer_owner(ref)
-        return owner.poll(ref) if owner is not None else None
+    def begin_poll(self, *, limit):
+        if any(isinstance(job, _Demotion) for job in self._jobs.values()):
+            if self.cache.linker.pending_offloads:
+                self.cache._commit_linker_offloads()
 
-    def begin_poll(self, *, limit=64):
-        if self.storage is not None:
-            self.storage.begin_poll(limit=limit)
-        if self.storage_reads is not None:
-            self.storage_reads.begin_poll(limit=limit)
+    def poll(self, ref):
+        job = self._jobs.get(ref.operation_id)
+        if job is None:
+            return ExecutionUpdate(status=Status.CANCELLED, quiescent=True)
+        if isinstance(job, _Hint):
+            if not self.all_shards_ready(job.future.done()):
+                return None
+            del self._jobs[ref.operation_id]
+            try:
+                boundaries = self.prepare_shards(
+                    lambda: [] if job.future.cancelled() else job.future.result() or []
+                )
+            except Exception:
+                return ExecutionUpdate(
+                    status=Status.FAILED, quiescent=True, code="storage_hint_failed"
+                )
+            shards = self.shard_values((job.start, boundaries))
+            if any(start != job.start for start, _ in shards):
+                return ExecutionUpdate(
+                    status=Status.DEFERRED, quiescent=True, code="shard_prefix_mismatch"
+                )
+            common = set(boundaries).intersection(*(pages for _, pages in shards))
+            end = min(
+                job.start + max(common, default=0) * self.core.page_size,
+                job.work.target.requested.end_token,
+            )
+            if end <= job.start:
+                return ExecutionUpdate(
+                    status=Status.MISSING, quiescent=True, code="storage_prefix_missing"
+                )
+            complete = job.start == 0 and end == job.work.target.requested.end_token
+            steps = ("storage_hint_submitted",)
+            return ExecutionUpdate(
+                status=Status.COMPLETED if complete else Status.PARTIAL,
+                quiescent=True,
+                target_outcomes=(
+                    self._outcome(
+                        job.work, job.start, end, Status.COMPLETED, steps=steps
+                    ),
+                ),
+                completed_steps=steps,
+            )
+
+        end = job.work.target.requested.end_token
+        rows = self._demote_rows(job.anchor, job.end)
+        if not self.all_shards_ready(
+            not any(node.write_through_pending_id is not None for node, _, _ in rows)
+        ):
+            return None
+        del self._jobs[ref.operation_id]
+        self.cache.dec_lock_ref(job.anchor, job.lock)
+        if job.cancelled:
+            return ExecutionUpdate(status=Status.CANCELLED, quiescent=True)
+        if not self.all_shards_ready(
+            not job.submission_failed
+            and all(node.external_cache_stored for node, _, _ in rows)
+        ):
+            return ExecutionUpdate(
+                status=Status.FAILED, quiescent=True, code="offload_failed"
+            )
+        if not self.all_shards_ready(
+            len(rows) + (rows[0][2] < end) <= job.work.max_result_targets
+        ):
+            return ExecutionUpdate(
+                status=Status.DEFERRED, quiescent=True, code="capacity"
+            )
+        return self._reclaim(job.work, rows)
 
     def cancel(self, ref):
-        owner = self._transfer_owner(ref)
-        if owner is not None:
-            return owner.cancel(ref)
-        return ExecutionUpdate(status=Status.CANCELLED, quiescent=True)
+        job = self._jobs.get(ref.operation_id)
+        if isinstance(job, _Hint):
+            job.future.cancel()
+        elif job is not None:
+            job.cancelled = True
+        return self.poll(ref)
 
     def residency(
         self,
@@ -572,17 +733,14 @@ class UnifiedCacheExecutor:
         if (
             location.engine_id not in (None, self.engine_id)
             or location.backend is not None
-            or location.tier not in ("gpu", "host")
+            or location.backend_namespace is not None
+            or location.tier != "gpu"
         ):
             raise ControlError(
-                "unsupported", "Residency inspection supports local GPU/host tiers"
-            )
-        if location.tier == "host" and not self.host_control:
-            raise ControlError(
-                "unsupported", "Host residency inspection is not configured"
+                "unsupported", "Residency inspection supports the local GPU tier"
             )
         location = msgspec.structs.replace(location, engine_id=self.engine_id)
-        rows, missing = self._resolve(target, limit, tier=location.tier)
+        rows, missing = self._resolve(target, limit)
         return ResidencySnapshot(
             namespace=self.config.namespace,
             engine_epoch=self.engine_epoch,
@@ -594,10 +752,9 @@ class UnifiedCacheExecutor:
                     descriptor=self._descriptor(row),
                     coverage_kind=row.kind,
                     window_size=row.window,
-                    lock_ref=getattr(
-                        row.selection.node.component_data[row.selection.component],
-                        "lock_ref" if location.tier == "gpu" else "host_lock_ref",
-                    ),
+                    lock_ref=row.selection.node.component_data[
+                        row.selection.component
+                    ].lock_ref,
                     location=location,
                 )
                 for row in rows

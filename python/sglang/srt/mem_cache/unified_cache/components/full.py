@@ -60,6 +60,8 @@ class FullComponent(TreeComponent):
             if cache.enable_session_radix_cache
             else None
         )
+        self.pinned_tokens = 0
+        self._control_enabled = params.kv_control_config is not None
         # Kept across one eviction walk; without session refs no priority changes mid-walk.
         self._host_eviction_heap: Optional[list] = None
 
@@ -69,7 +71,30 @@ class FullComponent(TreeComponent):
                 self.tree_core.eviction_strategy.get_priority
             )
 
+    def reset_session_state(self):
+        super().reset_session_state()
+        self.pinned_tokens = 0
+
+    def _change_pin_coverage(self, node, stop, delta):
+        ct = self.component_type
+        while node is not stop:
+            cd = node.component_data[ct]
+            was_pinned = cd.pin_ref > 0
+            cd.pin_ref += delta
+            assert cd.pin_ref >= 0
+            if was_pinned != (cd.pin_ref > 0) and cd.value is not None:
+                self.pinned_tokens += delta * len(cd.value)
+                if cd.lock_ref == 0:
+                    change = delta * self.reclaimable_value_len(node)
+                    self.tree_core.component_evictable_size_[ct] -= change
+                    self.tree_core.component_protected_size_[ct] += change
+                self.tree_core._update_evictable_leaf_sets(node)
+            node = node.parent
+
     def _dec_session_coverage(self, session_id: str, leaf: UnifiedTreeNode) -> None:
+        if isinstance(session_id, tuple):
+            self._change_pin_coverage(leaf, self.tree_core.root_node, -1)
+            return
         node = leaf
         while node is not None and node is not self.tree_core.root_node:
             cd = node.component_data[self.component_type]
@@ -84,6 +109,9 @@ class FullComponent(TreeComponent):
         old_ancestor: Optional[UnifiedTreeNode],
     ) -> None:
         stop = old_ancestor if old_ancestor is not None else self.tree_core.root_node
+        if isinstance(session_id, tuple):
+            self._change_pin_coverage(leaf, stop, 1)
+            return
         node = leaf
         while (
             node is not None
@@ -100,6 +128,9 @@ class FullComponent(TreeComponent):
         fallback: Optional[UnifiedTreeNode],
     ) -> None:
         stop = fallback if fallback is not None else self.tree_core.root_node
+        if isinstance(session_id, tuple):
+            self._change_pin_coverage(leaf, stop, -1)
+            return
         node = leaf
         while (
             node is not None
@@ -185,12 +216,22 @@ class FullComponent(TreeComponent):
         ref = self.session_ref(node)
         return ref > 0, ref, self.tree_core.eviction_strategy.get_priority(node)
 
+    def _control_eviction_strategy(self, node: UnifiedTreeNode):
+        if node.demoted:
+            return False, node.last_access_time
+        return True, self.session_ref_eviction_strategy(node)
+
     def _evict_device_start(self, request_cnt: int) -> None:
         self._ensure_eviction_strategy()
+        self._device_priority = (
+            self._control_eviction_strategy
+            if self._control_enabled
+            else self.session_ref_eviction_strategy
+        )
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
         self._evict_device_heap = [
-            (self.session_ref_eviction_strategy(n), n)
+            (self._device_priority(n), n)
             for n in self.tree_core.evictable_device_leaves
         ]
         heapq.heapify(self._evict_device_heap)
@@ -211,7 +252,7 @@ class FullComponent(TreeComponent):
         ):
             heapq.heappush(
                 self._evict_device_heap,
-                (self.session_ref_eviction_strategy(lv.parent), lv.parent),
+                (self._device_priority(lv.parent), lv.parent),
             )
         self._evict_device_last_node = None
         while tracker[ct] < self._evict_device_request_cnt and self._evict_device_heap:
@@ -243,17 +284,6 @@ class FullComponent(TreeComponent):
         cache_actions: list[CacheAction | ComponentAction],
     ) -> None:
         """Evict host leaves to free KV host pool space."""
-        state = self.tree_core.control_state
-        if state is not None and state.host_priorities:
-            from sglang.srt.mem_cache.unified_cache.control_protection import (
-                evict_by_host_priority,
-            )
-
-            self._ensure_eviction_strategy()
-            evict_by_host_priority(
-                self, num_tokens, tracker, device_frees, host_frees, cache_actions
-            )
-            return
         self._ensure_eviction_strategy()
         if tracker[self.component_type] >= num_tokens:
             return
@@ -318,7 +348,7 @@ class FullComponent(TreeComponent):
             assert cd.value is not None, (
                 f"FULL invariant broken: evicted ancestor {cur.id} above device-on segment"
             )
-            if cd.lock_ref == 0:
+            if cd.lock_ref == 0 and not cd.pin_ref:
                 key_len = self.reclaimable_value_len(cur)
                 self.tree_core.component_evictable_size_[ct] -= key_len
                 self.tree_core.component_protected_size_[ct] += key_len
@@ -367,7 +397,7 @@ class FullComponent(TreeComponent):
             assert cd.lock_ref > 0, (
                 f"FULL segment release hit lock_ref=0 on node {cur.id}"
             )
-            if cd.lock_ref == 1 and cd.value is not None:
+            if cd.lock_ref == 1 and not cd.pin_ref and cd.value is not None:
                 key_len = self.reclaimable_value_len(cur)
                 self.tree_core.component_evictable_size_[ct] += key_len
                 self.tree_core.component_protected_size_[ct] -= key_len

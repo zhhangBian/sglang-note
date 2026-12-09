@@ -382,10 +382,10 @@ class TestPublicKVProtocol(CustomTestCase):
                 dict(prefetch, target=dict(prefix, token_ids=[1] * 3)),
                 "invalid_payload",
             ),
-            ("demote", dict(demote, source={"tier": "gpu"}), "unsupported"),
+            ("demote", dict(demote, source={"tier": "gpu"}), Demote),
             (
                 "prefetch",
-                dict(prefetch, source={"tier": "storage", "engine_id": "e"}),
+                dict(prefetch, source={"tier": "storage_ssd", "engine_id": "e"}),
                 "invalid_payload",
             ),
         )

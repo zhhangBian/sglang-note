@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Real CPU KV pools: copy priorities, eviction, splits and hybrid state."""
+"""CPU radix cache fixture for standalone control."""
 
 import unittest
 from array import array
@@ -13,6 +13,7 @@ from sglang.srt.managers.kv_control.contracts import (
     Status,
     TokensTarget,
 )
+from sglang.srt.managers.kv_control.service import KVControlService
 from sglang.srt.managers.kv_hints import KvHintAction, KvHintsEnvelope
 from sglang.srt.mem_cache.allocator import (
     PagedTokenToKVPoolAllocator,
@@ -60,6 +61,8 @@ def insert(cache, tokens, *, salt=None, extra_key=None):
             value=slots.to(torch.int64),
         )
     )
+    if result.prefix_len:
+        allocator.free(slots[: result.prefix_len])
     return cache.tree_core.node_by_id(result.last_device_node)
 
 
@@ -89,9 +92,10 @@ class KVCacheTestCase(CustomTestCase):
         backend="python",
         config=None,
         limits=Limits(),
+        service_config=None,
     ):
         req = ReqToTokenPool(
-            size=8, max_context_len=128, device="cpu", enable_memory_saver=False
+            size=8, row_width=128, device="cpu", enable_memory_saver=False
         )
         pool = MHATokenToKVPool(
             size=64,
@@ -132,6 +136,9 @@ class KVCacheTestCase(CustomTestCase):
         control = KVControl(
             "engine", "ns", enabled=True, clock=self.clock, limits=limits
         )
+        if service_config is not None:
+            service = KVControlService(cache, service_config, clock=self.clock)
+            return cache, service
         if enabled:
             cache.tree_core.control_state.clock = self.clock
             control.executor = cache.create_kv_control_executor(
@@ -164,7 +171,7 @@ class TestKVControlCache(KVCacheTestCase):
             disabled.create_kv_control_executor(engine_id="engine", engine_epoch="e")
         cache, control = self.make(backend="rust", session=False, page_size=4)
         self.assertEqual(cache._tree_core_backend, "python")
-        self.assertEqual(control.executor.capabilities()["actions"], ())
+        self.assertFalse(control.executor.capabilities()["directions"]["demote"])
         result = self.submit(
             control,
             "copy_to",

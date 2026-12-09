@@ -29,7 +29,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -236,6 +236,17 @@ class UnifiedCacheLinker(ABC):
             self.layer_done_counter, min(self.pools[PoolName.DRAFT].layer_mapping)
         )
 
+    storage_backend: str | None = None
+
+    def supports_storage_memory_prefetch(self) -> bool:
+        return False
+
+    def prefetch_to_storage_memory(
+        self, transfers: list[PoolTransfer]
+    ) -> list[int] | None:
+        """Return prefix page boundaries covered by a best-effort store hint."""
+        return None
+
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
         """Read all layers; the future completes after all device writes stop."""
         return None
@@ -438,6 +449,7 @@ class UnifiedCacheLinkerWrapper:
         self.rejected_pp_loads: set[str] = set()
         # Offloads in flight, each holding a lock on its node until it lands.
         self.pending_offloads: list[_PendingOffload] = []
+        self._storage_hint_worker: ThreadPoolExecutor | None = None
         # PP: ACKs popped from the backend but not yet committed, oldest first.
         self.acked_offloads: list[bool] = []
         self.next_offload_seq = 0
@@ -510,7 +522,7 @@ class UnifiedCacheLinkerWrapper:
             if store_start is None or device_hit_len < store_start:
                 return result
 
-        tail_hashes = self._tail_hashes(key, result, device_hit_len)
+        tail_hashes = self._tail_hashes(key, result.last_device_node, device_hit_len)
         if not tail_hashes:
             return result
 
@@ -1067,12 +1079,12 @@ class UnifiedCacheLinkerWrapper:
         return pages in self.cache_linker.lookup(rid=rid, transfers=lookups)
 
     def _tail_hashes(
-        self, key: RadixKey, result: MatchResult, device_hit_len: int
+        self, key: RadixKey, anchor: NodeId, device_hit_len: int
     ) -> list[str]:
         """Per-page storage hashes for the device-uncached tail of the prefix."""
         last_hash = None
         if device_hit_len > 0:
-            last_hash = self.cache.get_last_hash_value(result.last_device_node)
+            last_hash = self.cache.get_last_hash_value(anchor)
             if last_hash is None:
                 # Without the anchor the tail would hash as if it started at the
                 # sequence head, yielding keys that can never match.
@@ -1085,6 +1097,41 @@ class UnifiedCacheLinkerWrapper:
             key[device_hit_len : device_hit_len + tail_len],
             last_hash,
             page_size=page,
+        )
+
+    def prefetch_to_storage_memory(
+        self, key: RadixKey
+    ) -> tuple[int, Future[list[int] | None] | None]:
+        """Snapshot lookup keys on the owner thread and submit a metadata-only hint."""
+        if not self.cache_linker.supports_storage_memory_prefetch():
+            return 0, None
+        key = key.page_aligned(self.cache.page_size)
+        start, anchor, physical_end = self.cache.tree_core.match_full_device_prefix(key)
+        if start == len(key):
+            return start, None
+        if start == physical_end:
+            hashes = self._tail_hashes(key, anchor, start)
+        else:
+            # The match ended inside a compressed node. Its final hash includes
+            # tokens outside the matched prefix.
+            hashes = get_storage_hash_str(key, page_size=self.cache.page_size)
+            hashes = hashes[start // self.cache.page_size :]
+        if not hashes:
+            return start, None
+        transfers = [
+            comp.build_external_linker_transfer(
+                LinkerTransferPhase.LOOKUP, None, hashes
+            )
+            for comp in self._components
+        ]
+        if any(transfer is None for transfer in transfers):
+            return start, None
+        if self._storage_hint_worker is None:
+            self._storage_hint_worker = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="kv-storage-hint"
+            )
+        return start, self._storage_hint_worker.submit(
+            self.cache_linker.prefetch_to_storage_memory, transfers
         )
 
     # ---- init_load_back: remote -> request-private device slots ----
@@ -1537,6 +1584,9 @@ class UnifiedCacheLinkerWrapper:
             self.private_load_indices.pop(rid, None)
 
     def close(self) -> None:
+        if self._storage_hint_worker is not None:
+            self._storage_hint_worker.shutdown(cancel_futures=True)
+            self._storage_hint_worker = None
         self.cache_linker.close()
         self._clear_state()
         self.cache.tree_core.enable_external_cache_linker = False

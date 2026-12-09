@@ -31,19 +31,20 @@ from sglang.srt.managers.kv_control.key_namespace import (
     SALT_ENCODING,
     encode_cache_salt,
 )
+from sglang.srt.managers.kv_control.protection import ProtectionLeases
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
-from sglang.srt.mem_cache.unified_cache.control_protection import (
-    HostCacheProtection,
-    ProtectionLimits,
-)
 from sglang.srt.mem_cache.unified_cache.control_state import CacheControlConfig
 
 
 class CacheLimits(Value):
     max_query_nodes: int = 4096
     max_result_targets: int = 4096
-    max_prepared_prefixes: int = 128
-    max_concurrent_storage_reads: Annotated[int, msgspec.Meta(ge=1, le=64)] = 4
+    max_concurrent_storage_hints: Annotated[int, msgspec.Meta(ge=1, le=64)] = 4
+
+
+class ProtectionLimits(Value):
+    max_claims: Annotated[int, msgspec.Meta(ge=1, le=4096)] = 1024
+    max_records: Annotated[int, msgspec.Meta(ge=1, le=1 << 20)] = 8192
 
 
 class ServiceConfig(Value):
@@ -51,11 +52,14 @@ class ServiceConfig(Value):
     engine_id: Identifier | None = None
     limits: Limits = Limits()
     cache_limits: CacheLimits = CacheLimits()
+    max_pinned_gpu_ratio: Annotated[float, msgspec.Meta(ge=0, le=1)] = 0.25
     protection_limits: ProtectionLimits = ProtectionLimits()
 
     def cache_config(self):
         return CacheControlConfig(
-            namespace=self.namespace, **msgspec.to_builtins(self.cache_limits)
+            namespace=self.namespace,
+            max_query_nodes=self.cache_limits.max_query_nodes,
+            max_result_targets=self.cache_limits.max_result_targets,
         )
 
 
@@ -63,6 +67,8 @@ def parse_config(value):
     if value is None:
         return None
     config = validated(value, ServiceConfig)
+    if not math.isfinite(config.max_pinned_gpu_ratio):
+        raise ValueError("max_pinned_gpu_ratio must be finite")
     config.cache_config()
     return config
 
@@ -224,7 +230,6 @@ class KVControlService:
             raise ValueError(
                 "KV control cache is unsupported: " + capabilities["reason"]
             )
-        cache.kv_control_service = self
         self.control.registry.cache_watermark = self.cache_watermark
 
     def _tp_clock(self):
@@ -234,19 +239,24 @@ class KVControlService:
         """Collect every rank's preparation verdict before committing ownership."""
         if self.tp_group is None:
             return prepare()
-        import torch.distributed as dist
-
         result, error = None, None
         try:
             result = prepare()
         except Exception as exc:
             error = (getattr(exc, "code", "shard_admission_failed"), str(exc)[:512])
-        verdicts = [None] * self.tp_size
-        dist.all_gather_object(verdicts, error, group=self.tp_group)
-        for failed in verdicts:
+        for failed in self.shard_values(error):
             if failed is not None:
                 raise ControlError(*failed)
         return result
+
+    def shard_values(self, value):
+        if self.tp_group is None:
+            return [value]
+        import torch.distributed as dist
+
+        results = [None] * self.tp_size
+        dist.all_gather_object(results, value, group=self.tp_group)
+        return results
 
     def all_shards_ready(self, ready: bool) -> bool:
         if self.tp_group is None:
@@ -275,16 +285,17 @@ class KVControlService:
         )
         if self.namespace_keys:
             executor.cache_salt_transform = self.cache_salt
-        if executor.host_control:
-            executor.protection = HostCacheProtection(
-                executor,
-                limits=self.config.protection_limits,
-                clock=self.control._clock,
-                max_result_targets=self.config.limits.max_scope_spans,
-                prepare_shards=self.prepare_shards
-                if self.tp_group is not None
-                else None,
-            )
+        executor.protection = ProtectionLeases(
+            clock=self.control._clock,
+            unpin=self.cache.session_refs.unpin,
+            max_claims=self.config.protection_limits.max_claims,
+            max_records=self.config.protection_limits.max_records,
+        )
+        executor.max_pinned_gpu_ratio = self.config.max_pinned_gpu_ratio
+        executor.max_hints = self.config.cache_limits.max_concurrent_storage_hints
+        executor.prepare_shards = self.prepare_shards
+        executor.shard_values = self.shard_values
+        executor.all_shards_ready = self.all_shards_ready
         return executor
 
     def cache_salt(self, original):
@@ -317,42 +328,20 @@ class KVControlService:
 
     @property
     def has_pending(self):
-        reads = self.control.executor.storage_reads
-        return self.control.registry.capacity()["active"] != 0 or (
-            reads is not None and bool(reads.jobs or reads.demands)
-        )
+        return self.control.has_pending
 
     @property
     def has_background_work(self):
-        protection = self.control.executor.protection
-        return self.has_pending or (
-            protection is not None and protection.has_background_work
-        )
+        return self.has_pending or self.next_deadline is not None
 
     @property
     def next_deadline(self):
-        protection = self.control.executor.protection
-        return protection.next_deadline if protection is not None else None
-
-    def invalidate_protection(self, *, reason):
-        protection = self.control.executor.protection
-        if protection is not None:
-            protection.invalidate(reason=reason)
-
-    def progress_protection(self, *, limit=64):
-        protection = self.control.executor.protection
-        if protection is not None:
-            protection.progress(limit=limit)
-
-    def host_protection_evicted(self, values):
-        protection = self.control.executor.protection
-        if protection is not None and protection.registry.priorities:
-            protection.host_evicted(values)
+        return self.control.executor.protection.next_deadline
 
     def progress(self):
+        self.control.executor.protection.progress()
         if self.has_pending:
-            self.control.progress(background=True)
-        self.progress_protection()
+            self.control.progress()
 
     def reset_after_cache_flush(self):
         epoch = None
@@ -369,24 +358,18 @@ class KVControlService:
             if self.namespace_keys:
                 encode_cache_salt(key_namespace, None)
 
-        self.invalidate_protection(reason="weight_version_change")
+        self.control.executor.protection.invalidate()
         self.control.cancel_pending()
-        # Storage workers keep the old host slots until their acknowledgements.
+        # Drain control I/O before rotating the epoch.
         while self.control.registry.capacity()["active"]:
-            self.control.progress()
+            self.progress()
             if self.control.registry.capacity()["active"]:
                 time.sleep(0.001)
 
         if new_version:
             self.key_namespace = key_namespace
-        # Keep demand and admission receipts held by ordinary requests until
-        # they finish. The weight updater still owns the physical cache flush.
-        reads = self.control.executor.storage_reads
         self.cache.tree_core.control_state.reset()
         self.reset_after_cache_flush()
-        if reads is not None:
-            reads.executor = self.control.executor
-            self.control.executor.storage_reads = reads
 
     def _claim_view(self, caller_id, claim_id):
         claim = self.control.executor.protection.get(
@@ -407,6 +390,7 @@ class KVControlService:
                 "wrong_owner", "Control commands must run on the cache owner"
             )
         control, registry = self.control, self.control.registry
+        control.executor.protection.progress()
         if isinstance(command, Capabilities):
             return self.capabilities()
         context = (
@@ -444,7 +428,7 @@ class KVControlService:
         if isinstance(command, Claim):
             protection = control.executor.protection
             if protection is None:
-                raise ControlError("unsupported", "L2 protection is unavailable")
+                raise ControlError("unsupported", "PIN protection is unavailable")
             if context.binding_id is not None:
                 raise ControlError(
                     "invalid_payload",
@@ -464,12 +448,9 @@ class KVControlService:
             }
         return {
             "operations": registry.capacity(),
-            "storage_reads": self.cache.prefetch_outcome_stats_snapshot()
-            if control.executor.storage_reads is not None
-            else None,
             "protection": {
-                "active_claims": control.executor.protection.registry.active_claims,
-                "protected_tokens": control.executor.protection.registry.protected_tokens,
+                "active_claims": len(control.executor.protection.active),
+                "protected_tokens": control.executor.protected_tokens,
             }
             if control.executor.protection is not None
             else None,
@@ -529,6 +510,9 @@ def namespace_cache_salt(service, req):
 
 
 def sleep_on_idle(sleeper, service):
+    if service is not None and service.has_pending:
+        sleeper.maybe_sleep(timeout_ms=1)
+        return
     deadline = service.next_deadline if service is not None else None
     if deadline is None:
         sleeper.maybe_sleep()

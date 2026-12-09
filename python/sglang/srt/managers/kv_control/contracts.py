@@ -142,8 +142,12 @@ def resolve_prefix(target, context, limits):
     )
 
 
+Tier: TypeAlias = Literal["gpu", "host", "storage", "storage_dram", "storage_ssd"]
+STORAGE_TIERS = frozenset(("storage", "storage_dram", "storage_ssd"))
+
+
 class Location(Value, omit_defaults=True):
-    tier: Literal["gpu", "host", "storage"]
+    tier: Tier
     engine_id: Identifier | None = None
     backend: Identifier | None = None
     backend_namespace: Identifier | None = None
@@ -183,11 +187,8 @@ class PrefixTarget(Value, tag="prefix", tag_field="kind"):
         return self.compatibility.namespace
 
 
-class PublicLocation(Value):
-    tier: Literal["gpu", "host", "storage"]
-    engine_id: Identifier | None = None
-    backend: Identifier | None = None
-    backend_namespace: Identifier | None = None
+class PublicLocation(Location, omit_defaults=False):
+    pass
 
 
 PublicTarget: TypeAlias = TokensTarget | PrefixTarget
@@ -206,7 +207,7 @@ class Prefetch(TransferPayload):
 
 
 class Demote(TransferPayload):
-    pass
+    reclaim_mode: Literal["lazy", "immediate"] = "lazy"
 
 
 class Pin(Value):
@@ -314,6 +315,7 @@ class PublicResult(Value, kw_only=True):
     accepted_scope: tuple[TargetOutcome, ...] = ()
     ready_scope: tuple[TargetOutcome, ...] = ()
     ready_location: PublicLocation | None = None
+    hinted_scope: tuple[TargetOutcome, ...] = ()
     preserved_scope: tuple[TargetOutcome, ...] = ()
     reclaimed_scope: tuple[TargetOutcome, ...] = ()
     missing_scope: tuple[TargetOutcome, ...] = ()
@@ -405,8 +407,6 @@ def validate_prefix(target: PrefixTarget) -> None:
 
 def validate_public(payload):
     if isinstance(payload, Pin):
-        if payload.location.tier != "host":
-            raise ControlError("unsupported", "PIN requires a host location")
         if (payload.mode == "release") != (
             payload.ttl_seconds is None and payload.priority is None
         ):
@@ -419,18 +419,8 @@ def validate_public(payload):
         locations = (payload.location,)
     else:
         locations = (payload.source, payload.destination)
-        path = (payload.source.tier, payload.destination.tier)
-        expected = (
-            ("host", "storage") if isinstance(payload, Demote) else ("storage", "host")
-        )
-        if "gpu" in path:
-            raise ControlError(
-                "unsupported", "Explicit transfers require host and storage"
-            )
-        if path != expected:
-            raise ControlError("invalid_payload", "Invalid public transfer direction")
     for location in locations:
-        if location.tier == "storage":
+        if location.tier in STORAGE_TIERS:
             if location.engine_id is not None:
                 raise ControlError(
                     "invalid_payload", "Storage locations cannot name an engine"

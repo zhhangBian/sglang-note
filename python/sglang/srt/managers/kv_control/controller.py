@@ -53,8 +53,8 @@ class Executor(Protocol):
     are cumulative. Terminal updates certify quiescence of this caller's resource
     obligations; shared jobs keep their own holds until all worker access stops.
 
-    PREFETCH requires destination publication after every required component/rank;
-    DEMOTE reports destination publication and source reclamation separately.
+    Transfer receipts distinguish confirmed destination coverage from storage
+    hints. DEMOTE reports preservation and source reclamation separately.
     Cancelling work drains outstanding backend access before releasing holds.
     """
 
@@ -305,11 +305,19 @@ class KVControl:
     def _validate_execution(pending, update):
         payload = pending.payload
         location = payload.destination
-        required = (
-            ("destination_ready", "source_reclaimed")
-            if isinstance(payload, Demote)
-            else ("destination_ready",)
-        )
+        if isinstance(payload, Demote):
+            required = (
+                "destination_ready",
+                "source_reclaimed"
+                if payload.reclaim_mode == "immediate"
+                else "source_demoted",
+            )
+        else:
+            required = (
+                ("storage_hint_submitted",)
+                if "storage_hint_submitted" in update.completed_steps
+                else ("destination_ready",)
+            )
 
         def invalid_reclamation(steps):
             return "source_reclaimed" in steps and (
@@ -456,14 +464,17 @@ class KVControl:
             self._executor_error(pending, error)
         return self.registry.get(ref)
 
-    def progress(
-        self, *, limit: int = 64, background: bool = False
-    ) -> tuple[OperationResult, ...]:
+    @property
+    def has_pending(self) -> bool:
+        return bool(self._pending)
+
+    def progress(self, *, limit: int = 64) -> tuple[OperationResult, ...]:
         if type(limit) is not int or not 1 <= limit <= 4096:
             raise ControlError("invalid_payload", "Progress batch exceeds limit")
-        if (self._pending or background) and (
-            begin_poll := getattr(self.executor, "begin_poll", None)
-        ) is not None:
+        if (
+            self._pending
+            and (begin_poll := getattr(self.executor, "begin_poll", None)) is not None
+        ):
             try:
                 begin_poll(limit=limit)
             except Exception as error:

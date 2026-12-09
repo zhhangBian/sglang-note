@@ -7,6 +7,7 @@ from sglang.srt.managers.kv_control.contracts import (
     HASH_SCHEME,
     PROTOCOL_VERSION,
     PUBLIC_ACTIONS,
+    STORAGE_TIERS,
     ControlError,
     Demote,
     Pin,
@@ -22,17 +23,10 @@ from sglang.srt.managers.kv_control.contracts import (
 def public_capabilities(caps):
     directions = caps.get("directions", {})
     paths = {
-        "sglang." + action: (path,)
-        if caps.get("available", True)
-        and "sglang." + action in caps.get("actions", ())
-        and path in directions.get(action, ())
-        else ()
-        for action, path in (
-            ("prefetch", ("storage", "host")),
-            ("demote", ("host", "storage")),
-        )
+        f"sglang.{action}": tuple(directions.get(action, ()))
+        for action in ("prefetch", "demote")
     }
-    pins = caps.get("pin_protections", ()) if caps.get("available", True) else ()
+    pins = caps.get("pin_protections", ())
     actions = {name: (ACTION_VERSION,) for name, values in paths.items() if values}
     if pins:
         actions["sglang.pin"] = (ACTION_VERSION,)
@@ -65,12 +59,11 @@ def public_capabilities(caps):
 def normalize_public(payload, caps):
     capability = public_capabilities(caps)
     if isinstance(payload, Pin):
-        protections = (
-            capability["pin_protections"]
-            if payload.mode == "acquire"
-            else caps.get("pin_protections", ())
-        )
-        conditions = {p["condition"] for p in protections if p["tier"] == "host"}
+        conditions = {
+            p["condition"]
+            for p in capability["pin_protections"]
+            if p["tier"] == payload.location.tier
+        }
         requested = {
             condition
             for condition, enabled in (
@@ -82,7 +75,6 @@ def normalize_public(payload, caps):
         required = payload.required_protection
         if (
             not conditions
-            or payload.location.tier != "host"
             or not requested <= conditions
             or required is not None
             and (
@@ -91,9 +83,7 @@ def normalize_public(payload, caps):
                 and required not in requested
             )
         ):
-            raise ControlError(
-                "unsupported", "Requested local host protection is unavailable"
-            )
+            raise ControlError("unsupported", "Requested PIN protection is unavailable")
         locations = (payload.location,)
     else:
         name = "sglang.demote" if isinstance(payload, Demote) else "sglang.prefetch"
@@ -109,7 +99,7 @@ def normalize_public(payload, caps):
             raise ControlError(
                 "incompatible_namespace", "Storage backend namespace differs"
             )
-        if location.tier == "storage" and location.backend not in (
+        if location.tier in STORAGE_TIERS and location.backend not in (
             None,
             capability["storage_backend"],
         ):
@@ -161,6 +151,11 @@ def project_result(current, update, sequence):
     ready = tuple(
         o for o in update.target_outcomes if "destination_ready" in o.completed_steps
     )
+    hinted = tuple(
+        o
+        for o in update.target_outcomes
+        if "storage_hint_submitted" in o.completed_steps
+    )
     reclaimed = tuple(
         o for o in update.target_outcomes if "source_reclaimed" in o.completed_steps
     )
@@ -205,6 +200,7 @@ def project_result(current, update, sequence):
         ready_location=PublicLocation(**msgspec.to_builtins(ready[0].location))
         if ready
         else None,
+        hinted_scope=hinted,
         preserved_scope=ready if demote else (),
         reclaimed_scope=reclaimed if demote else (),
         missing_scope=missing,

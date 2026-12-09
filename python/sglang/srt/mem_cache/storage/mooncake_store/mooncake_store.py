@@ -171,6 +171,7 @@ class MooncakeStoreConfig:
     standalone_storage: bool
     client_server_address: str
     enable_ssd_offload: bool = False
+    enable_ssd_prefetch: bool = False
     ssd_offload_path: Optional[str] = None
     tenant_id: str = DEFAULT_TENANT_ID
     # TCP and other staged GPU transports need space for in-flight transfers.
@@ -266,6 +267,9 @@ class MooncakeStoreConfig:
             client_server_address=config.get(
                 "client_server_address", envs.MOONCAKE_CLIENT.default
             ),
+            enable_ssd_prefetch=config.get(
+                "enable_ssd_prefetch", envs.MOONCAKE_ENABLE_SSD_PREFETCH.get()
+            ),
             enable_ssd_offload=config.get(
                 "enable_ssd_offload", envs.MOONCAKE_ENABLE_SSD_OFFLOAD.default
             ),
@@ -323,6 +327,7 @@ class MooncakeStoreConfig:
             standalone_storage=envs.MOONCAKE_STANDALONE_STORAGE.get(),
             client_server_address=envs.MOONCAKE_CLIENT.get(),
             enable_ssd_offload=envs.MOONCAKE_ENABLE_SSD_OFFLOAD.get(),
+            enable_ssd_prefetch=envs.MOONCAKE_ENABLE_SSD_PREFETCH.get(),
             ssd_offload_path=envs.MOONCAKE_OFFLOAD_FILE_STORAGE_PATH.get(),
             tenant_id=_normalize_tenant_id(envs.MOONCAKE_TENANT_ID.get()),
             hbm_segment_size=parse_hbm_segment_size(
@@ -372,6 +377,9 @@ class MooncakeStoreConfig:
             ),
             client_server_address=extra_config.get(
                 "client_server_address", envs.MOONCAKE_CLIENT.default
+            ),
+            enable_ssd_prefetch=extra_config.get(
+                "enable_ssd_prefetch", envs.MOONCAKE_ENABLE_SSD_PREFETCH.get()
             ),
             enable_ssd_offload=extra_config.get(
                 "enable_ssd_offload", envs.MOONCAKE_ENABLE_SSD_OFFLOAD.default
@@ -709,6 +717,18 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 self.config_prefix = "_".join(config_prefix_parts)
                 logger.info(f"Using Mooncake config prefix: {self.config_prefix}")
 
+            self._storage_prefetch_options = None
+            if self.config.enable_ssd_prefetch and not self.config.standalone_storage:
+                try:
+                    from mooncake.store import ExistOptions
+                except ImportError:
+                    logger.warning(
+                        "Installed Mooncake does not support SSD prefetch hints."
+                    )
+                else:
+                    self._storage_prefetch_options = ExistOptions()
+                    self._storage_prefetch_options.prefetch_to_memory = True
+
             # Check server status
             if self.config.check_server:
                 self.check_server()
@@ -791,8 +811,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
 
-                if self.config.enable_egm_store_pool:
-                    ret_code = self._setup_egm_store_pool(
+                if self._storage_prefetch_options is not None:
+                    setup_kwargs["enable_ssd_prefetch"] = True
+                if (
+                    self.config.enable_egm_store_pool
+                    or self._storage_prefetch_options is not None
+                ):
+                    ret_code = self._setup_from_dict(
                         local_hostname=client_hostname,
                         device_name=device_name,
                         global_segment_size=per_rank_global_segment_size,
@@ -936,7 +961,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "Please upgrade Mooncake to 0.3.14 or later."
             )
 
-    def _setup_egm_store_pool(
+    def _setup_from_dict(
         self,
         *,
         local_hostname: str,
@@ -954,19 +979,23 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             "protocol": self.config.protocol,
             "rdma_devices": device_name,
             "master_server_addr": self.config.master_server_address,
-            "enable_egm_store_pool": "true",
-            "egm_numa_nodes": _resolve_egm_numa_nodes(self.config.egm_numa_nodes),
         }
+        if self.config.enable_egm_store_pool:
+            setup_config.update(
+                enable_egm_store_pool="true",
+                egm_numa_nodes=_resolve_egm_numa_nodes(self.config.egm_numa_nodes),
+            )
         for key, value in setup_kwargs.items():
             setup_config[key] = (
                 str(value).lower() if isinstance(value, bool) else str(value)
             )
-        logger.info(
-            "Setting up Mooncake store with an EGM-backed pool of %d bytes on "
-            "NUMA node(s) %s.",
-            global_segment_size,
-            setup_config["egm_numa_nodes"],
-        )
+        if self.config.enable_egm_store_pool:
+            logger.info(
+                "Setting up Mooncake store with an EGM-backed pool of %d bytes on "
+                "NUMA node(s) %s.",
+                global_segment_size,
+                setup_config["egm_numa_nodes"],
+            )
         return self.store.setup(setup_config)
 
     @staticmethod
@@ -1386,6 +1415,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
         probe: bool = True,
+        *,
+        exist_options=None,
     ) -> PoolTransferResult:
         probe = probe and self.use_probe_key
         if self.mem_pool_host.kv_buffer is None:
@@ -1417,8 +1448,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             prepared.append((transfer, key_multiplier, start, len(all_component_keys)))
 
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
-            all_exists = self._batch_exist_pool_pages(
-                all_component_keys, prepared, kv_pages, probe
+            all_exists = (
+                self._batch_exist(all_component_keys, exist_options=exist_options)
+                if exist_options is not None and all_component_keys
+                else self._batch_exist_pool_pages(
+                    all_component_keys, prepared, kv_pages, probe
+                )
             )
         for transfer, key_multiplier, start, end in prepared:
             if not restorable:
@@ -1711,13 +1746,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             for i in range(0, len(element_size_list), nbuf)
         ]
 
-    @staticmethod
-    def mha_page_keys(keys, shard):
-        return [f"{key}_{shard}_{part}" for key in keys for part in ("k", "v")]
-
     def _get_mha_buffer_meta(self, keys, indices):
         ptr_list, element_size_list = self.mem_pool_host.get_page_buffer_meta(indices)
-        key_list = self.mha_page_keys(keys, self.mha_suffix)
+        key_list = []
+        for key_ in keys:
+            key_list.append(f"{key_}_{self.mha_suffix}_k")
+            key_list.append(f"{key_}_{self.mha_suffix}_v")
         if len(key_list) != len(ptr_list):
             raise RuntimeError(
                 "Mooncake layer_first multi-buffer is only supported for MLA "
@@ -2037,29 +2071,6 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         exist_result = self._batch_exist([key])
         return exist_result[0] == 1
 
-    def verify_backup_prefix(self, keys, host_indices, extra_info):
-        """Certify each physical object before the worker releases its L2 source."""
-        if not keys:
-            return 0
-        tagged = self._tag_keys(keys)
-        objects, _, sizes = self._batch_preprocess(tagged, host_indices)
-        per_page = len(objects) // len(keys)
-        get_size = getattr(self.store, "get_size", None)
-        with self.request_context(**self._request_context_from_extra_info(extra_info)):
-            for i, (key, size) in enumerate(zip(objects, sizes, strict=True)):
-                expected = sum(size) if isinstance(size, Sequence) else size
-                # Older bindings can verify the object through a regular GET.
-                if get_size is None:
-                    value = self.store.get(key)
-                    actual = len(value) if value is not None else 0
-                else:
-                    actual = get_size(key)
-                # The GET buffer must fit the entire object, and a short
-                # object leaves part of that buffer uninitialized.
-                if actual != expected:
-                    return i // per_page
-        return len(keys)
-
     def batch_exists(
         self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
@@ -2167,7 +2178,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             )
         return self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
 
-    def _batch_exist(self, key_strs: List[str]) -> List[int]:
+    def storage_memory_prefetch_options(self):
+        return self._storage_prefetch_options
+
+    def _batch_exist(self, key_strs: List[str], *, exist_options=None) -> List[int]:
+        if exist_options is not None:
+            return self.store.batch_is_exist(key_strs, options=exist_options)
         return self.store.batch_is_exist(key_strs)
 
     def _batch_exist_pool_pages(

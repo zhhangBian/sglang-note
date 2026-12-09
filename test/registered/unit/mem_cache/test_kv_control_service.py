@@ -1,261 +1,182 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Serving control, request completion and model namespaces."""
 
+import asyncio
 import unittest
-from array import array
-from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-import kv_control_test_utils as transfer_fixtures
 import msgspec
-import pytest
-import test_kv_control_cache as cache_fixtures
-from sglang.srt.managers.io_struct import UpdateWeightFromDiskReqInput
-from sglang.srt.managers.kv_control.contracts import (
-    ControlError,
-    Limits,
-    Status,
-    validated,
-)
-from sglang.srt.managers.kv_control.key_namespace import encode_cache_salt
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from sglang.srt.managers.io_struct import KVControlReqInput
+from sglang.srt.managers.kv_control.http import install_kv_control_routes
 from sglang.srt.managers.kv_control.service import (
-    KVControlService,
     ServiceConfig,
     dispatch,
-    runtime_config,
+    parse_config,
+    scheduler_control_handler,
+    sleep_on_idle,
 )
-from sglang.srt.managers.schedule_batch import Req
-from sglang.srt.managers.scheduler_components.weight_updater import (
-    SchedulerWeightUpdaterManager,
+from sglang.srt.managers.scheduler_components.request_receiver import (
+    SchedulerRequestReceiver,
 )
-from sglang.srt.runtime_context import get_context, get_parallel
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.utils.auth import add_api_key_middleware
 from sglang.test.ci.ci_register import register_cpu_ci
-from test_kv_control_protection import query_claim, run_pin
+from test_kv_control_cache import KVCacheTestCase, insert
+from test_kv_control_protection import pin_payload
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
-
-
-@contextmanager
-def service_owner(case, *, namespace_keys=False):
-    cache, _ = case.make(session=False)
-    cache.reset()
-    service = KVControlService(
-        cache,
-        ServiceConfig(namespace="ns", engine_id="engine"),
-        clock=case.clock,
-        namespace_keys=namespace_keys,
-    )
-    yield (cache, service)
-    assert not service.has_pending
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-class TestKVControlService(cache_fixtures.KVCacheTestCase):
-    def test_owner_watermark_orders_real_ready_remove_and_scoped_reconciliation(self):
-        with transfer_fixtures.hicache(self, storage=True) as owner:
-            _, cache, service, dma = owner
-            self.assertFalse(cache.tree_core.kv_events.enabled)
-            before = service.cache_watermark()
-            node = transfer_fixtures.seed(cache)
-            self.assertGreater(service.cache_watermark().version, before.version)
-            transfer_fixtures.persist_prefix(cache, service, dma, node)
-            self.assertEqual(cache.evict_host(4), 4)
-            result = transfer_fixtures.transfer(service)
-            complete = transfer_fixtures.wait(service, result)
-            node = transfer_fixtures.prefix_path(cache, service)[-1][0]
-            self.assertEqual(complete.status, Status.COMPLETED)
-            ready = complete.cache_watermark
-            self.assertEqual(ready, service.cache_watermark())
-            self.assertEqual(cache.evict_host(100), 4)
-            self.assertIsNone(
-                node.component_data[cache_fixtures.ComponentType.FULL].host_value
-            )
-            self.assertGreater(service.cache_watermark().version, ready.version)
-            scoped = dispatch(
-                service,
-                {
-                    "kind": "residency",
-                    "context": msgspec.to_builtins(service.control.context("A")),
-                    "target": msgspec.json.decode(
-                        msgspec.json.encode(cache_fixtures.target())
-                    ),
-                    "location": {"tier": "host"},
-                },
-            )["data"]
-            self.assertFalse(scoped["items"])
-            self.assertTrue(scoped["missing"])
-            self.assertEqual(scoped["coverage_semantics"], "requested_scope_only")
-            self.assertGreater(scoped["cache_watermark"]["version"], ready.version)
-            # The historical result is unchanged even when its replica is gone.
-            self.assertEqual(service.control.registry.get(result.ref), complete)
-            self.assertEqual(cache.take_events(), [])
-            cache.sanity_check()
+class TestKVControlService(KVCacheTestCase):
+    def make_owner(self):
+        return self.make(service_config=ServiceConfig(namespace="ns"))
 
-    def test_cache_reset_advances_generation_and_fences_old_control_context(self):
-        with service_owner(self) as (cache, service):
-            before = service.cache_watermark()
-            context = service.control.context("router")
-            cache.reset()
-            service.reset_after_cache_flush()
-            current = service.capabilities()["cache_watermark"]
-            self.assertGreater(current.generation, before.generation)
-            self.assertEqual(current.source_epoch, before.source_epoch)
-            reply = dispatch(service, {"kind": "capacity", "context": context})
-            self.assertEqual(reply["error"]["code"], "stale_epoch")
-
-    def test_hicache_runtime_profile_accepts_both_scheduler_modes(self):
-        for disabled, tp_size in ((False, 1), (True, 1), (False, 2), (True, 4)):
-            with self.subTest(disable_overlap_schedule=disabled, tp_size=tp_size):
-                with get_context().override_server_args(
-                    kv_control_config={"namespace": "ns"},
-                    enable_hierarchical_cache=True,
-                    disable_overlap_schedule=disabled,
-                    tp_size=tp_size,
-                ):
-                    self.assertEqual(runtime_config().namespace, "ns")
-
-    def test_runtime_profile_rejects_unsupported_config(self):
-        for fields in [
-            {"pp_size": 2},
-            {"disable_radix_cache": True},
-            {"enable_lmcache": True},
-        ]:
-            with self.subTest(fields=fields):
-                with get_context().override_server_args(
-                    kv_control_config={"namespace": "ns"},
-                    enable_hierarchical_cache=True,
-                    disable_overlap_schedule=False,
-                    **fields,
-                ):
-                    with pytest.raises(ValueError):
-                        runtime_config()
-
-    def test_request_and_independent_residency_use_the_same_cache_salt(self):
-        from sglang.srt.managers.scheduler import Scheduler
-
-        with service_owner(self, namespace_keys=True) as (cache, service):
-            salt = "tenant-a"
-            scheduler = Scheduler.__new__(Scheduler)
-            scheduler.kv_control_service = service
-            req = Req(
-                rid="r",
-                origin_input_text=None,
-                origin_input_ids=array("q", [1, 2, 3, 4]),
-                sampling_params=SamplingParams(max_new_tokens=1),
-                vocab_size=128,
-                cache_salt=salt,
-            )
-            scheduler._maybe_namespace_kv_control(req)
-            assert req.cache_salt == encode_cache_salt("ns", salt)
-            cache_fixtures.insert(cache, req.origin_input_ids, salt=req.cache_salt)
-
-            def residency(logical_salt):
-                return dispatch(
-                    service,
-                    dict(
-                        kind="residency",
-                        context=service.control.context("test"),
-                        target=cache_fixtures.target(cache_salt=logical_salt),
-                    ),
-                )["data"]
-
-            hit = residency(salt)
-            assert hit["items"] and not hit["missing"]
-            miss = residency(req.cache_salt)
-            assert not miss["items"] and miss["missing"]
-
-
-    def test_limits_validate_direct_and_nested_inputs(self):
+    def test_reset_rotates_epoch_and_clears_gpu_claims(self):
+        cache, service = self.make_owner()
+        insert(cache, (1, 2, 3, 4))
+        before = service.capabilities()
+        context = service.control.context("router")
+        self.submit(service.control, "pin", pin_payload())
+        cache.reset()
+        service.reset_after_cache_flush()
+        after = service.capabilities()
+        self.assertNotEqual(before["engine_epoch"], after["engine_epoch"])
+        self.assertGreater(
+            after["cache_watermark"].generation, before["cache_watermark"].generation
+        )
+        self.assertEqual(service.control.executor.protected_tokens, 0)
         self.assertEqual(
-            validated(ServiceConfig(namespace="ns"), ServiceConfig).limits, Limits()
+            dispatch(
+                service, {"kind": "capacity", "context": msgspec.to_builtins(context)}
+            )["error"]["code"],
+            "stale_epoch",
         )
-        for field in ("max_actions", "retention_seconds"):
-            for value in (0, -1, True, float("nan"), float("inf")):
-                with self.subTest(field=field, value=value):
-                    values = {field: value}
-                    with pytest.raises(ValueError):
-                        Limits(**values)
-                    with pytest.raises(ControlError):
-                        validated({"namespace": "ns", "limits": values}, ServiceConfig)
 
+    def test_idle_wait_stops_at_lease_deadline(self):
+        cache, service = self.make_owner()
+        insert(cache, (1, 2, 3, 4))
+        self.submit(service.control, "pin", pin_payload(ttl_seconds=0.25))
+        sleeper = Mock()
+        with patch("sglang.srt.managers.kv_control.service.time.monotonic", self.clock):
+            sleep_on_idle(sleeper, service)
+        sleeper.maybe_sleep.assert_called_once_with(timeout_ms=250)
 
-class TestKVControlWeights(cache_fixtures.KVCacheTestCase):
-    def test_runtime_profile_rejects_memory_saver(self):
-        with get_context().override_server_args(
-            kv_control_config={"namespace": "ns"},
-            enable_memory_saver=True,
+    def test_tp_receiver_uses_ingress_clock_on_all_ranks(self):
+        service = SimpleNamespace(has_background_work=True, tp_time=None)
+        wire = []
+        ranks = SimpleNamespace(tp_rank=0, pp_rank=0)
+
+        def broadcast(requests, local):
+            if ranks.tp_rank == 0:
+                wire[:] = requests
+            return list(wire)
+
+        receiver = SimpleNamespace(
+            _pull_raw_reqs=lambda: [],
+            rust_server_mode=False,
+            input_blocker=None,
+            mm_receiver=None,
+            kv_control=service,
+            _broadcast_reqs_across_ranks=broadcast,
+            unwrap_pickle_wrapper=lambda requests: None,
+            _apply_mm_receiver=lambda requests: requests,
+        )
+        path = SchedulerRequestReceiver.__module__
+        with (
+            patch(f"{path}.get_parallel", return_value=ranks),
+            patch(f"{path}.time.monotonic", return_value=230.0) as clock,
         ):
-            with pytest.raises(
-                ValueError, match="does not support --enable-memory-saver"
-            ):
-                runtime_config()
-
-    def test_weight_version_retires_operations_and_claims(self):
-        with transfer_fixtures.hicache(self, namespace_keys=True) as owner:
-            _, cache, service, dma = owner
-            node = transfer_fixtures.seed(cache)
-            transfer_fixtures.backup_prefix(cache, dma, node, evict=True)
-            pin = run_pin(service, ttl=10, priority=3)
-            self.assertEqual(pin["public_result"]["claim"]["state"], "active")
-
-            tokens = (5, 6, 7, 8)
-            demote_node = transfer_fixtures.seed(cache, tokens)
-            transfer_fixtures.backup_prefix(cache, dma, demote_node, evict=True)
-            operation = transfer_fixtures.public_transfer(
-                service, "demote", "host", "storage", "prior-demote", tokens=tokens
-            )
-            self.assertFalse(operation.status.terminal, operation)
-            old_registry = service.control.registry
-            old_salt = service.cache_salt(None)
-
-            service.on_weight_version_change("v2")
-
-            capabilities = service.capabilities()
-            self.assertEqual(capabilities["weight_updates"], "reset_on_version_change")
-            self.assertEqual(capabilities["cache_salt_namespace"], "ns:wv=v2")
-            self.assertEqual(service.cache_salt(None), encode_cache_salt("ns:wv=v2", None))
-            self.assertNotEqual(service.cache_salt(None), old_salt)
-            self.assertNotEqual(capabilities["engine_epoch"], old_registry.engine_epoch)
-            self.assertEqual(old_registry.get(operation.ref).status, Status.CANCELLED)
-            self.assertFalse(service.has_pending)
-            self.assertEqual(query_claim(service)["error"]["code"], "missing")
-            self.assertEqual(node.component_data[transfer_fixtures.FULL].host_lock_ref, 0)
             self.assertEqual(
-                dispatch(service, {"kind": "cancel", "ref": operation.ref})["error"][
-                    "code"
-                ],
-                "stale_epoch",
+                SchedulerRequestReceiver._recv_and_broadcast(receiver, None), []
             )
-            self.assertFalse(cache.ongoing_backup)
-            self.assertFalse(cache._native_storage_write_results)
-            cache.sanity_check()
+            ranks.tp_rank = 1
+            service.tp_time = None
+            self.assertEqual(
+                SchedulerRequestReceiver._recv_and_broadcast(receiver, None), []
+            )
+        clock.assert_called_once()
+        self.assertEqual(service.tp_time, 230.0)
 
-    def test_disk_update_uses_normal_runner_when_control_disabled(self):
-        worker = Mock()
-        runner = Mock()
-        runner.weight_updater.update_weights_from_disk.return_value = (True, "ok")
-        worker.weight_update_runners.return_value = [("target", runner)]
-        scheduler = Mock(kv_control_service=None)
-        flush = Mock(return_value=True)
-        with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
-            manager = SchedulerWeightUpdaterManager(
-                tp_worker=worker,
-                draft_worker=None,
-                memory_saver_adapter=None,
-                flush_cache=flush,
-                is_fully_idle=lambda: True,
-                scheduler=scheduler,
-            )
-        result = manager.update_weights_from_disk(
-            UpdateWeightFromDiskReqInput(model_path="local", weight_version="v2")
-        )
-        self.assertTrue(result.success)
-        runner.weight_updater.update_weights_from_disk.assert_called_once_with(
-            "local", None, recapture_cuda_graph=False
-        )
-        scheduler.record_weight_version_change.assert_called_once_with(new_version="v2")
-        flush.assert_called_once()
+    def test_ratio_config_has_closed_unit_interval(self):
+        self.assertEqual(parse_config({"namespace": "ns"}).max_pinned_gpu_ratio, 0.25)
+        for value in (-0.1, 1.1, float("nan"), float("inf")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_config({"namespace": "ns", "max_pinned_gpu_ratio": value})
+
+    def test_http_capabilities_submit_query_and_conflict(self):
+        cache, service = self.make_owner()
+        insert(cache, (1, 2, 3, 4))
+        handler = scheduler_control_handler(service)
+
+        async def control(command):
+            return handler(KVControlReqInput(request_id="http", command=command)).result
+
+        app = FastAPI()
+        install_kv_control_routes(app, lambda: SimpleNamespace(kv_control=control))
+        add_api_key_middleware(app, get_keys=lambda: ("user-key", "admin-key"))
+
+        async def request():
+            async with AsyncClient(
+                transport=ASGITransport(app), base_url="http://engine"
+            ) as client:
+                client.headers["Authorization"] = "Bearer user-key"
+                denied = await client.get("/v1/kv/capabilities")
+                self.assertEqual(denied.status_code, 401)
+                denied = await client.post(
+                    "/v1/kv/control", json={"kind": "capabilities"}
+                )
+                self.assertEqual(denied.status_code, 401)
+                client.headers["Authorization"] = "Bearer admin-key"
+                response = await client.get("/v1/kv/capabilities")
+                self.assertEqual(response.status_code, 200)
+                caps = response.json()["data"]["public_protocol"]
+                self.assertEqual(
+                    caps["pin_protections"],
+                    [{"tier": "gpu", "condition": "eviction_exclusion"}],
+                )
+                self.assertNotIn("sglang.prefetch", caps["actions"])
+                context = msgspec.to_builtins(service.control.context("router"))
+                command = {
+                    "kind": "submit",
+                    "context": context,
+                    "envelope": {
+                        "protocol_version": "0.1",
+                        "message_id": "pin-message",
+                        "actions": [
+                            {
+                                "action_type": "sglang.pin",
+                                "action_id": "pin",
+                                "action_version": "1.0",
+                                "payload": pin_payload(),
+                            }
+                        ],
+                    },
+                }
+                response = await client.post("/v1/kv/control", json=command)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    response.json()["data"]["results"][0]["update"]["status"],
+                    "completed",
+                )
+                replay = await client.post("/v1/kv/control", json=command)
+                self.assertTrue(replay.json()["data"]["replayed"])
+                self.clock.now += 4
+                queried = await client.post(
+                    "/v1/kv/control",
+                    json={
+                        "kind": "query",
+                        "context": context,
+                        "message_id": "pin-message",
+                        "include_claim_id": "pin",
+                    },
+                )
+                self.assertEqual(queried.json()["data"]["claim"]["state"], "expired")
+                command["envelope"]["actions"][0]["payload"]["ttl_seconds"] = 10
+                conflict = await client.post("/v1/kv/control", json=command)
+                self.assertEqual(conflict.status_code, 409)
+
+        asyncio.run(request())
 
 
 if __name__ == "__main__":

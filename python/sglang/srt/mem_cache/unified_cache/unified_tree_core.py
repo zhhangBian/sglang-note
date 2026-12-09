@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, Sequence
 
 import msgspec
 import torch
+
 from sglang.srt.disaggregation.kv_events import StorageMedium
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -116,6 +117,7 @@ class StorageBackupSpec(NamedTuple):
 
 class UnifiedTreeNode:
     counter = 0
+    demoted_at: float | None = None
 
     def __init__(self, tree_components: tuple[ComponentType, ...], priority: int = 0):
         # Plain dict (not defaultdict): a missing-key read must raise, never
@@ -180,6 +182,10 @@ class UnifiedTreeNode:
             self.parent is not None
             and self.component_data[BASE_COMPONENT_TYPE].value is None
         )
+
+    @property
+    def demoted(self) -> bool:
+        return self.demoted_at == self.last_access_time and self.external_cache_stored
 
     def __lt__(self, other: UnifiedTreeNode):
         return self.last_access_time < other.last_access_time
@@ -1889,6 +1895,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if component_type == BASE_COMPONENT_TYPE
             else self.joint_lru.swa_access_time[node.id]
         )
+        if self.control_state is not None:
+            time = (not (component_type == BASE_COMPONENT_TYPE and node.demoted), time)
         return time, int(component_type), rank, node
 
     def next_joint_eviction_victim(self) -> Optional[tuple[ComponentType, NodeId]]:
@@ -2260,7 +2268,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 not envs.SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM.get()
                 and self.is_write_back
                 and component_type == BASE_COMPONENT_TYPE
-                and not (self.control_state and self.control_state.host_priorities)
             ):
                 self._reclaim_full_host_duplicates(
                     num_tokens,
@@ -2299,8 +2306,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
         cache_actions: list[CacheAction | ComponentAction],
-        *,
-        host_priorities: dict[int, int] | None = None,
     ) -> None:
         """Reclaim Full host duplicates until num_tokens are freed; pass 1
         spares evictable D-leaves (imminent free demotes), pass 2 takes them."""
@@ -2315,8 +2320,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 # Queued victims count as demoted.
                 if cd.value is None or cd.host_value is None or node.write_back_queued:
                     swept_ids.append(node.id)  # stale entry
-                    continue
-                if host_priorities and int(cd.host_value[0]) in host_priorities:
                     continue
                 if spare_imminent_demotes and self._is_device_walk_candidate(node):
                     continue
@@ -2375,8 +2378,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
         cache_actions: list[CacheAction | ComponentAction],
-        *,
-        prune_ancestors: bool = True,
     ) -> None:
         """Atomically evict all components on a host leaf.
 
@@ -2397,29 +2398,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             tracker[comp.component_type] += hf
         self.evictable_host_leaves.discard(node)
         self._remove_leaf_from_parent(node)
-        if prune_ancestors:
-            self._iteratively_delete_tombstone_leaf(
-                node, tracker, device_frees, host_frees, cache_actions=cache_actions
-            )
-        else:
-            self._update_evictable_leaf_sets(node.parent)
-
-    def evict_host_leaf(self, node_id: NodeId) -> DriveHostEvictionResult:
-        """Evict exactly one H-leaf without reclaiming any ancestor's data.
-
-        The owner must first confirm preservation and release its own holds.
-        Callers may walk a selected suffix backwards, rechecking each node.
-        """
-        result = DriveHostEvictionResult()
-        self._evict_host_leaf(
-            self.node_by_id(node_id),
-            result.tracker,
-            result.device_frees,
-            result.host_frees,
-            result.cache_actions,
-            prune_ancestors=False,
+        self._iteratively_delete_tombstone_leaf(
+            node, tracker, device_frees, host_frees, cache_actions=cache_actions
         )
-        return result
 
     def demote(self, node_id: NodeId) -> DemoteResult:
         """Release a node's device KV once its host copy exists; the node stays in the
@@ -2546,6 +2527,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return False
 
         cd = node.component_data[comp.component_type]
+        if cd.pin_ref and EvictLayer.DEVICE in target:
+            return False
         # A comp whose TRUE internal priority outranks the trigger is only a
         # candidate because leaf-collapse flattened priorities; a lock on it is
         # a legitimate pin and must be spared. A lock on a strictly-lower-
@@ -2719,7 +2702,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         ct = BASE_COMPONENT_TYPE
         if node is self.root_node or node.evicted:
             return False
-        if any(cd.lock_ref > 0 for cd in node.component_data):
+        if node.component_data[ct].pin_ref or any(
+            cd.lock_ref > 0 for cd in node.component_data
+        ):
             return False
         if any(
             child.component_data[ct].value is not None
@@ -2742,6 +2727,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node is self.root_node
             or node.evicted
             or node.write_back_queued
+            or node.component_data[ct].pin_ref
             or any(cd.lock_ref > 0 for cd in node.component_data)
             or (
                 node.write_through_pending_id is not None
@@ -3666,7 +3652,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 cd = n.component_data[ct]
                 if cd.value is not None:
                     toks = self.components_by_type[ct].reclaimable_value_len(n)
-                    if cd.lock_ref > 0:
+                    if cd.lock_ref > 0 or cd.pin_ref:
                         protected += toks
                     else:
                         evictable += toks
