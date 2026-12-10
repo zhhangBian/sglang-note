@@ -148,6 +148,20 @@ class TestKVControlCache(CustomTestCase):
         assert self.control.executor.protected_tokens == 0
         assert self.submit("pin", tokens, **renew).update.code == "stale_revision"
 
+    def test_queue_pressure_defers_pin_but_allows_release(self):
+        self.insert()
+        assert self.submit("pin").status == "completed"
+        executor = self.control.executor
+        executor.waiting_queue = [
+            SimpleNamespace(origin_input_ids=range(self.alloc.size + 1))
+        ]
+        deferred = self.submit("pin", claim_id="other")
+        assert deferred.status == "deferred"
+        assert deferred.update.code == "queue_pressure"
+        released = self.submit("pin", mode="release", revision=2, ttl_seconds=None)
+        assert released.status == "completed"
+        assert executor.protected_tokens == 0
+
     def test_prefetch_backpressure_votes_and_hint(self):
         store = self.link()
         executor = self.control.executor
@@ -177,19 +191,28 @@ class TestKVControlCache(CustomTestCase):
 
     def test_lookahead_caps_whole_pages(self):
         store = self.link()
-        linker, owner = self.cache.linker, self.control.executor
-        for rid, ratio in (("a", 0.08), ("b", 0.01), ("c", None)):
+        linker = self.cache.linker
+        owner = self.cache.create_kv_control_executor(
+            engine_id=self.control.registry.engine_id,
+            engine_epoch=self.control.registry.engine_epoch,
+        )
+        for rid, ratio, pages in (("a", None, None), ("b", 0.08, 2), ("c", 0.01, 1)):
             keys = [rid + str(i) for i in range(3)]
             linker.hit_markers[rid] = ucl.ExternalCacheHitMarker(keys, 0)
             hint = linker.prefetch_hit_to_storage_memory
             assert all(hint(rid, max_pages=n) is None for n in (0, -1))
-            owner.max_prefetch_lookahead_ratio = ratio
+            if ratio is not None:
+                owner.max_prefetch_lookahead_ratio = ratio
             owner.waiting_queue = [SimpleNamespace(rid=rid)]
-            owner.maybe_prefetch_queue_head()
+            with patch.object(
+                linker, "prefetch_hit_to_storage_memory", wraps=hint
+            ) as submit:
+                owner.maybe_prefetch_queue_head()
+            submit.assert_called_once_with(rid, max_pages=pages)
         linker._storage_hint_worker.shutdown()
         calls = store.prefetch_to_storage_memory.call_args_list
         tails = sorted(c.args[0][0].keys for c in calls)
-        assert tails == [["a0", "a1"], ["b0"], ["c0", "c1", "c2"]]
+        assert tails == [["a0", "a1", "a2"], ["b0", "b1"], ["c0"]]
 
     def test_mooncake_hint_options(self):
         config = mooncake._make_storage_config()

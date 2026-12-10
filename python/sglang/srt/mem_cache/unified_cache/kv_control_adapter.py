@@ -78,7 +78,7 @@ class UnifiedCacheExecutor:
         self.max_hints = 4
         self.waiting_queue = ()
         self.max_prefetch_backlog_ratio: float | None = 1.0
-        self.max_prefetch_lookahead_ratio: float | None = 0.0625
+        self.max_prefetch_lookahead_ratio: float | None = None
         self.prefetch_lookahead_requests: int = 1
         self._lookahead_hinted: OrderedDict[str, None] = OrderedDict()
         self._lookahead_inflight: list[Future] = []
@@ -176,6 +176,15 @@ class UnifiedCacheExecutor:
         if self.protection is None:
             raise ControlError("unsupported", "PIN protection is unavailable")
         self.protection.progress()
+        if getattr(payload, "mode", None) != "release" and not self.all_shards_ready(
+            not self._queue_overloaded()
+        ):
+            return (
+                ExecutionUpdate(
+                    status=Status.DEFERRED, quiescent=True, code="queue_pressure"
+                ),
+                None,
+            )
 
         def prepare():
             key = self._prefix_key(scope)
@@ -224,7 +233,7 @@ class UnifiedCacheExecutor:
             ref, payload, prepare_anchor, self.cache.session_refs.pin
         )
 
-    def _prefetch_backpressured(self) -> bool:
+    def _queue_overloaded(self) -> bool:
         if self.max_prefetch_backlog_ratio is None or not self.waiting_queue:
             return False
         capacity = self._gpu_kv_capacity_tokens()
@@ -302,7 +311,7 @@ class UnifiedCacheExecutor:
         linker = self.cache.linker
         if linker is None:
             return ExecutionUpdate(status=Status.UNSUPPORTED, quiescent=True)
-        if not self.all_shards_ready(not self._prefetch_backpressured()):
+        if not self.all_shards_ready(not self._queue_overloaded()):
             return ExecutionUpdate(
                 status=Status.DEFERRED, quiescent=True, code="queue_pressure"
             )
