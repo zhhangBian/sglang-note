@@ -166,10 +166,11 @@ class TestKVControlService(KVCacheTestCase):
     def test_http_capabilities_submit_query_and_conflict(self):
         cache, service = self.make_owner()
         insert(cache, (1, 2, 3, 4))
-        handler = scheduler_control_handler(service)
 
         async def control(command):
-            return handler(KVControlReqInput(request_id="http", command=command)).result
+            return scheduler_control_handler(
+                service, KVControlReqInput(request_id="http", command=command)
+            ).result
 
         app = FastAPI()
         install_kv_control_routes(app, lambda: SimpleNamespace(kv_control=control))

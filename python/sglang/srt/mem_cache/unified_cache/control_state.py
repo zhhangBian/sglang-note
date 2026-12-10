@@ -5,8 +5,12 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from threading import get_ident
 
 from sglang.srt.managers.kv_control.contracts import ControlError, Identifier, validated
+from sglang.srt.mem_cache.allocator.page_interleave import (
+    page_interleave_shard_size,
+)
 
 
 @dataclass(frozen=True)
@@ -50,12 +54,6 @@ class CacheControlState:
 
 
 def control_owner(params):
-    from threading import get_ident
-
-    from sglang.srt.mem_cache.allocator.page_interleave import (
-        page_interleave_shard_size,
-    )
-
     reason = ""
     owner = get_ident() if params.kv_control_config is not None else None
     if params.kv_control_config is not None:

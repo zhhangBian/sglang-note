@@ -102,6 +102,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqOutput,
     unwrap_from_pickle,
 )
+from sglang.srt.managers.kv_control.service import send_tokenizer_control
 from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
@@ -1226,6 +1227,4 @@ class TokenizerControlMixin:
             )
 
     async def kv_control(self: TokenizerManager, command: Dict[str, Any]):
-        from sglang.srt.managers.kv_control.service import send_tokenizer_control
-
         return await send_tokenizer_control(self, command)

@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
 )
+from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MHATokenToKVPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_memory, get_parallel
 
@@ -466,8 +467,6 @@ def _build_kv_device_pool_group(
     page_size: int,
     mtp_draft_device_pools: tuple[Any, ...] = (),
 ) -> DevicePoolGroup:
-    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MHATokenToKVPool
-
     if isinstance(kvcache, DSATokenToKVPool):
         return _build_dsa_device_pool_group(kvcache, page_size, mtp_draft_device_pools)
     if type(kvcache) is not MHATokenToKVPool:
@@ -637,7 +636,6 @@ def _split_sidecar_draft_pools(
     """Split hybrid-SWA sidecar drafts into the sub-pools that follow target KV
     indices and those that follow target SWA indices; None if any is unsupported."""
     from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
-    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 
     kv_drafts, swa_drafts = [], []
     for draft in draft_pools:
@@ -782,7 +780,6 @@ def _build_mamba_device_pool_group(
         _stage_local_layer_mapping,
     )
     from sglang.srt.mem_cache.memory_pool import (
-        DSATokenToKVPool,
         HybridLinearKVPool,
         MLATokenToKVPool,
     )

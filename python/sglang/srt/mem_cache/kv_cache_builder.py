@@ -37,6 +37,7 @@ from sglang.srt.configs.hybrid_arch import (
 )
 from sglang.srt.configs.model_config import ModelImpl, is_deepseek_dsa
 from sglang.srt.environ import envs
+from sglang.srt.managers.kv_control.service import runtime_config
 from sglang.srt.managers.mm_schedule import init_mm_embedding_cache
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -510,8 +511,6 @@ def build_kv_cache(
     effective_chunked_prefill_size = get_schedule().chunked_prefill_size
     if model_config.is_multimodal and uses_transformers_backend:
         effective_chunked_prefill_size = None
-
-    from sglang.srt.managers.kv_control.service import runtime_config
 
     kv_control_config = runtime_config()
     params = CacheInitParams(

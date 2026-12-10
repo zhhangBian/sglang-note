@@ -12,6 +12,8 @@ import uuid
 from typing import Annotated
 
 import msgspec
+import torch
+import torch.distributed as dist
 from sglang.srt.managers.io_struct import KVControlReqInput, KVControlReqOutput
 from sglang.srt.managers.kv_control.contracts import (
     CacheWatermark,
@@ -32,8 +34,16 @@ from sglang.srt.managers.kv_control.key_namespace import (
     encode_cache_salt,
 )
 from sglang.srt.managers.kv_control.protection import ProtectionLeases
+from sglang.srt.managers.kv_control.public import public_capabilities
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
 from sglang.srt.mem_cache.unified_cache.control_state import CacheControlConfig
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_memory,
+    get_parallel,
+    get_spec,
+)
 
 
 class CacheLimits(Value):
@@ -87,14 +97,6 @@ def parse_config(value):
 
 
 def runtime_config():
-    from sglang.srt.runtime_context import (
-        get_disagg,
-        get_exec,
-        get_memory,
-        get_parallel,
-        get_spec,
-    )
-
     config = parse_config(get_memory().kv_control_config)
     if config is None:
         return None
@@ -211,8 +213,6 @@ class KVControlService:
         engine_id, epoch = config.engine_id or uuid.uuid4().hex, None
         self.key_namespace = config.namespace
         if tp_group is not None:
-            import torch.distributed as dist
-
             self.tp_size = dist.get_world_size(tp_group)
             rank = dist.get_rank(tp_group)
             identity = (
@@ -267,8 +267,6 @@ class KVControlService:
     def shard_values(self, value):
         if self.tp_group is None:
             return [value]
-        import torch.distributed as dist
-
         results = [None] * self.tp_size
         dist.all_gather_object(results, value, group=self.tp_group)
         return results
@@ -276,9 +274,6 @@ class KVControlService:
     def all_shards_ready(self, ready: bool) -> bool:
         if self.tp_group is None:
             return ready
-        import torch
-        import torch.distributed as dist
-
         vote = torch.tensor(int(ready), dtype=torch.int32, device="cpu")
         dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.tp_group)
         return bool(vote.item())
@@ -330,8 +325,6 @@ class KVControlService:
             req.set_finish_with_abort(str(error), status_code=400)
 
     def capabilities(self):
-        from sglang.srt.managers.kv_control.public import public_capabilities
-
         registry = self.control.registry
         executor = self.control.executor.capabilities()
         public = public_capabilities(executor)
@@ -526,8 +519,6 @@ def dispatch(service, data):
 
 
 def create_scheduler_service(cache, *, waiting_queue=()):
-    from sglang.srt.runtime_context import get_memory, get_parallel
-
     if get_memory().kv_control_config is None:
         return None
     parallel = get_parallel()
@@ -540,18 +531,13 @@ def create_scheduler_service(cache, *, waiting_queue=()):
     )
 
 
-def scheduler_control_handler(service):
-    def handle(request):
-        return KVControlReqOutput(
-            request_id=request.request_id, result=dispatch(service, request.command)
-        )
-
-    return handle
+def scheduler_control_handler(service, request):
+    return KVControlReqOutput(
+        request_id=request.request_id, result=dispatch(service, request.command)
+    )
 
 
 async def send_tokenizer_control(manager, command):
-    from sglang.srt.runtime_context import get_parallel
-
     manager.auto_create_handle_loop()
     parallel = get_parallel()
     if parallel.num_dp_ranks != 1 or parallel.pp_size != 1:

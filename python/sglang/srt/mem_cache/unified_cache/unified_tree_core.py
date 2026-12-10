@@ -71,6 +71,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     node_component_records,
     windows_stand_alone,
 )
+from sglang.srt.mem_cache.unified_cache.control_state import CacheControlState
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupSnapshot,
     BufferBackupState,
@@ -513,13 +514,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.mamba_path_cap_counts_host = False
         self.has_swa_host_pool = False
         self.enable_session_radix_cache = params.enable_session_radix_cache
-        self.control_state = None
-        if params.kv_control_config is not None:
-            from sglang.srt.mem_cache.unified_cache.control_state import (
-                CacheControlState,
-            )
-
-            self.control_state = CacheControlState(params.kv_control_config)
         self.eviction_strategy = get_eviction_strategy(
             params.eviction_policy.lower(), params.eviction_policy_config
         )
@@ -559,6 +553,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             lora_names=params.kv_event_lora_names,
         )
 
+        self.control_state = (
+            CacheControlState(params.kv_control_config)
+            if params.kv_control_config is not None
+            else None
+        )
         self.reset()
 
     # ==== Tree API ====
@@ -1170,7 +1169,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def match_full_device_prefix(self, key: RadixKey) -> tuple[int, NodeId, int]:
         """Read-only FULL-device match, independent of auxiliary components; the
-        third result counts the whole deepest node, even for a partial match."""
+        third result counts the whole deepest node (a partial match pins it all)."""
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
         key = key.page_aligned(self.page_size)
         node = self.root_node

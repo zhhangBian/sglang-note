@@ -197,6 +197,7 @@ from sglang.srt.managers.io_struct import (
     InitWeightsSendGroupForRemoteInstanceReqInput,
     InitWeightsSendGroupForRemoteInstanceReqOutput,
     InitWeightsUpdateGroupReqInput,
+    KVControlReqInput,
     ListExternalCorporaReqInput,
     ListExternalCorporaReqOutput,
     LoadLoRAAdapterFromTensorsReqInput,
@@ -238,6 +239,10 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqInput,
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
+)
+from sglang.srt.managers.kv_control.service import (
+    create_scheduler_service,
+    scheduler_control_handler,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
 from sglang.srt.managers.min_free_slots_delayer import (
@@ -822,8 +827,6 @@ class Scheduler(
         self.init_weight_updater()
         self.init_checkpoint_manager()
 
-        self.maybe_init_kv_control()
-
         # Init request dispatcher
         self.init_request_dispatcher()
 
@@ -856,6 +859,7 @@ class Scheduler(
 
         self.init_deferred_responses()
 
+        self.maybe_init_kv_control()
         self.init_request_receiver()
 
         self.maybe_init_decode_offload_manager()
@@ -2194,9 +2198,6 @@ class Scheduler(
         )
 
     def init_request_dispatcher(self):
-        from sglang.srt.managers.io_struct import KVControlReqInput
-        from sglang.srt.managers.kv_control.service import scheduler_control_handler
-
         self._request_dispatcher = TypeBasedDispatcher(
             [
                 (TokenizedGenerateReqInput, self.handle_generate_request),
@@ -2310,7 +2311,7 @@ class Scheduler(
                     ListExternalCorporaReqInput,
                     self.list_external_corpora,
                 ),
-                (KVControlReqInput, scheduler_control_handler(self.kv_control_service)),
+                (KVControlReqInput, self.handle_kv_control_request),
             ]
         )
 
@@ -3077,11 +3078,12 @@ class Scheduler(
         self.resolve_forward_inputs = self.uocr_runtime.resolve_forward_inputs
 
     def maybe_init_kv_control(self):
-        from sglang.srt.managers.kv_control.service import create_scheduler_service
-
         self.kv_control_service = create_scheduler_service(
             self.tree_cache, waiting_queue=self.waiting_queue
         )
+
+    def handle_kv_control_request(self, recv_req: KVControlReqInput):
+        return scheduler_control_handler(self.kv_control_service, recv_req)
 
     def init_request_receiver(self) -> None:
         receiver_factory = SchedulerRequestReceiver

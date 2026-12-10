@@ -111,6 +111,10 @@ from sglang.srt.mem_cache.unified_cache.components import (
     SWAComponent,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.control_state import control_owner
+from sglang.srt.mem_cache.unified_cache.kv_control_adapter import (
+    UnifiedCacheExecutor,
+)
 from sglang.srt.mem_cache.unified_cache.linker_attachment import LinkerAttachment
 from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
     UnifiedSessionRefTracker,
@@ -278,8 +282,6 @@ class UnifiedRadixCache(BasePrefixCache):
         if is_cp_sharded_padded():
             self.logical_page_size *= get_cp_strategy().cp_size
         self.disable = params.disable
-        from sglang.srt.mem_cache.unified_cache.control_state import control_owner
-
         self._kv_control_owner_thread, self._kv_control_unsupported_reason = (
             control_owner(params)
         )
@@ -342,7 +344,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.decoder_swa_bounded_replay = params.decoder_swa_bounded_replay
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
         # evictable leaves) and drives the components' tree-level hooks.
-        # Standalone control uses the Python tree's session anchors and leaves.
+        # Standalone control uses the Python tree's pin tracking.
         self._tree_core_backend = (
             "python"
             if params.kv_control_config is not None
@@ -560,10 +562,6 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def create_kv_control_executor(self, *, engine_id: str, engine_epoch: str):
         """Bind native control to this opted-in cache on the scheduler owner."""
-        from sglang.srt.mem_cache.unified_cache.kv_control_adapter import (
-            UnifiedCacheExecutor,
-        )
-
         return UnifiedCacheExecutor(
             self, engine_id=engine_id, engine_epoch=engine_epoch
         )

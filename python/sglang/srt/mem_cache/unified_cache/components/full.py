@@ -60,6 +60,7 @@ class FullComponent(TreeComponent):
             if cache.enable_session_radix_cache
             else None
         )
+        self._pin_leaves: dict[tuple[str, str], UnifiedTreeNode] = {}
         self.pinned_tokens = 0
         self._control_enabled = params.kv_control_config is not None
         # Kept across one eviction walk; without session refs no priority changes mid-walk.
@@ -73,11 +74,29 @@ class FullComponent(TreeComponent):
 
     def reset_session_state(self):
         super().reset_session_state()
+        self._pin_leaves.clear()
         self.pinned_tokens = 0
 
-    def _change_pin_coverage(self, node, stop, delta):
+    def pin_leaf(
+        self, handle: tuple[str, str], leaf: Optional[UnifiedTreeNode]
+    ) -> None:
+        if leaf is None or leaf is self.tree_core.root_node:
+            self.unpin_leaf(handle)
+            return
+        if self._pin_leaves.get(handle) is leaf:
+            return
+        self._change_pin_coverage(leaf, 1)
+        self.unpin_leaf(handle)
+        self._pin_leaves[handle] = leaf
+
+    def unpin_leaf(self, handle: tuple[str, str]) -> None:
+        leaf = self._pin_leaves.pop(handle, None)
+        if leaf is not None:
+            self._change_pin_coverage(leaf, -1)
+
+    def _change_pin_coverage(self, node: UnifiedTreeNode, delta: int) -> None:
         ct = self.component_type
-        while node is not stop:
+        while node is not self.tree_core.root_node:
             cd = node.component_data[ct]
             was_pinned = cd.pin_ref > 0
             cd.pin_ref += delta
@@ -92,9 +111,6 @@ class FullComponent(TreeComponent):
             node = node.parent
 
     def _dec_session_coverage(self, session_id: str, leaf: UnifiedTreeNode) -> None:
-        if isinstance(session_id, tuple):
-            self._change_pin_coverage(leaf, self.tree_core.root_node, -1)
-            return
         node = leaf
         while node is not None and node is not self.tree_core.root_node:
             cd = node.component_data[self.component_type]
@@ -109,9 +125,6 @@ class FullComponent(TreeComponent):
         old_ancestor: Optional[UnifiedTreeNode],
     ) -> None:
         stop = old_ancestor if old_ancestor is not None else self.tree_core.root_node
-        if isinstance(session_id, tuple):
-            self._change_pin_coverage(leaf, stop, 1)
-            return
         node = leaf
         while (
             node is not None
@@ -128,9 +141,6 @@ class FullComponent(TreeComponent):
         fallback: Optional[UnifiedTreeNode],
     ) -> None:
         stop = fallback if fallback is not None else self.tree_core.root_node
-        if isinstance(session_id, tuple):
-            self._change_pin_coverage(leaf, stop, -1)
-            return
         node = leaf
         while (
             node is not None

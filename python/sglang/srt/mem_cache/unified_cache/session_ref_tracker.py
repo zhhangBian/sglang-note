@@ -49,13 +49,12 @@ class UnifiedSessionRefTracker:
             component.reset_session_state()
 
     def pin(self, handle: tuple[str, str], leaf: NodeId) -> None:
-        # Public session IDs are strings; claim handles occupy a disjoint key space.
-        self.tree_core.components_by_type[BASE_COMPONENT_TYPE].register_session_leaf(
+        self.tree_core.components_by_type[BASE_COMPONENT_TYPE].pin_leaf(
             handle, self.tree_core.node_by_id(leaf)
         )
 
     def unpin(self, handle: tuple[str, str]) -> None:
-        self.tree_core.components_by_type[BASE_COMPONENT_TYPE].release_session(handle)
+        self.tree_core.components_by_type[BASE_COMPONENT_TYPE].unpin_leaf(handle)
 
     def session_id_for_req(self, req: Req) -> Optional[str]:
         session_id = req.session_id
