@@ -35,7 +35,6 @@ TOKENS = (1, 2, 3, 4)
 GPU = {"tier": "gpu"}
 LEASE = {"mode": "acquire", "claim_id": "pin", "revision": 1, "ttl_seconds": 4}
 PIN = {"location": GPU, **LEASE}
-DEMOTE = {"source": GPU, "destination": {"tier": "storage"}}
 PREFETCH = {"source": {"tier": "storage_ssd"}, "destination": {"tier": "storage_dram"}}
 
 
@@ -76,7 +75,7 @@ class TestKVControlCache(CustomTestCase):
         return self.cache.tree_core.node_by_id(result.last_device_node)
 
     def submit(self, kind, tokens=TOKENS, *, caller="router", message=None, **changes):
-        payload = {"pin": PIN, "demote": DEMOTE, "prefetch": PREFETCH}[kind] | changes
+        payload = {"pin": PIN, "prefetch": PREFETCH}[kind] | changes
         ids = list(tokens)
         payload["target"] = {"kind": "tokens", "namespace": "ns", "token_ids": ids}
         fields = {"action_id": "a", "action_version": "1.0", "payload": payload}
@@ -148,56 +147,6 @@ class TestKVControlCache(CustomTestCase):
         self.submit("pin", tokens, mode="release", revision=3, ttl_seconds=None)
         assert self.control.executor.protected_tokens == 0
         assert self.submit("pin", tokens, **renew).update.code == "stale_revision"
-
-    def test_lazy_demote(self):
-        self.link()
-        self.insert((9, 10, 11, 12))
-        node = self.insert()
-        node.external_cache_stored = True
-        queued = SimpleNamespace(origin_input_ids=range(65))
-        self.control.executor.waiting_queue = [queued]
-        assert self.submit("pin").status == "completed"
-        assert self.submit("demote").status == "completed" and node.demoted
-        assert match_prefix(self.cache, TOKENS).device_prefix_len == 4
-        assert not node.demoted
-        self.submit("demote")
-        self.cache.evict(EvictParams(num_tokens=4))
-        assert match_prefix(self.cache, TOKENS).device_prefix_len == 0
-
-    def test_immediate_demote_ack(self):
-        store = self.link()
-        for success, tokens in ((False, TOKENS), (True, (5, 6, 7, 8))):
-            self.insert(tokens)
-            before = self.alloc.available_size()
-            result = self.submit("demote", tokens, reclaim_mode="immediate")
-            assert result.status == "running"
-            self.service.progress()
-            assert self.alloc.available_size() == before
-            store.completed_offloads.append(success)
-            self.service.progress()
-            done = self.control.registry.get(result.ref)
-            if success:
-                assert done.status == "completed" and done.public_result.reclaimed_scope
-                assert self.alloc.available_size() == before + 4
-            else:
-                assert done.update.code == "offload_failed"
-                assert match_prefix(self.cache, tokens).device_prefix_len == 4
-
-    def test_immediate_demote_blocked_reasons(self):
-        self.link()
-        for i, code in enumerate(("active_lock", "pinned", "structural_dependency")):
-            tokens = (i, i)
-            node = self.insert(tokens)
-            node.external_cache_stored = True
-            if code == "active_lock":
-                self.cache.inc_lock_ref(node.id)
-            elif code == "pinned":
-                self.submit("pin", tokens, caller="peer")
-            else:
-                self.insert((*tokens, 9, 9))
-            result = self.submit("demote", tokens, reclaim_mode="immediate")
-            assert result.status == "partial"
-            assert result.public_result.blocked_scope[0].code == code
 
     def test_prefetch_backpressure_votes_and_hint(self):
         store = self.link()

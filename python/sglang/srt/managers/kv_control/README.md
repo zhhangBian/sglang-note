@@ -10,10 +10,9 @@ worker can use one tensor parallel group on one node.
 | --- | --- |
 | `sglang.pin` | Holds an existing GPU prefix out of eviction for a TTL. The cap defaults to 25% of the GPU token pool and counts overlapping claims once. Session close does not release control claims. |
 | `sglang.prefetch` | Asks a compatible linker to promote SSD objects to its DRAM on a best-effort basis. `hinted_scope` reports the suffix covered by the hint. |
-| `sglang.demote` | Ensures the GPU prefix has an external copy. The default `reclaim_mode: "lazy"` releases covered claims owned by the caller and makes eligible nodes the first eviction candidates until the next access. `"immediate"` frees eligible device leaves and reports preserved, reclaimed, and blocked ranges. |
 
-Enable the external linker with `--enable-unified-cache-external-linker` to
-use DEMOTE. The Mooncake linker advertises PREFETCH when its SDK exposes
+Enable the external linker with `--enable-unified-cache-external-linker` for
+PREFETCH. The Mooncake linker advertises this action when its SDK exposes
 `ExistOptions` and its configuration enables `enable_ssd_prefetch`. Set the
 option in `--unified-cache-external-linker-config` or use
 `MOONCAKE_ENABLE_SSD_PREFETCH=1`. A hint allocates no GPU slots and returns

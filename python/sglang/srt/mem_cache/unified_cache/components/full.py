@@ -62,7 +62,6 @@ class FullComponent(TreeComponent):
         )
         self._pin_leaves: dict[tuple[str, str], UnifiedTreeNode] = {}
         self.pinned_tokens = 0
-        self._control_enabled = params.kv_control_config is not None
         # Kept across one eviction walk; without session refs no priority changes mid-walk.
         self._host_eviction_heap: Optional[list] = None
 
@@ -226,22 +225,12 @@ class FullComponent(TreeComponent):
         ref = self.session_ref(node)
         return ref > 0, ref, self.tree_core.eviction_strategy.get_priority(node)
 
-    def _control_eviction_strategy(self, node: UnifiedTreeNode):
-        if node.demoted:
-            return False, node.last_access_time
-        return True, self.session_ref_eviction_strategy(node)
-
     def _evict_device_start(self, request_cnt: int) -> None:
         self._ensure_eviction_strategy()
-        self._device_priority = (
-            self._control_eviction_strategy
-            if self._control_enabled
-            else self.session_ref_eviction_strategy
-        )
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
         self._evict_device_heap = [
-            (self._device_priority(n), n)
+            (self.session_ref_eviction_strategy(n), n)
             for n in self.tree_core.evictable_device_leaves
         ]
         heapq.heapify(self._evict_device_heap)
@@ -262,7 +251,7 @@ class FullComponent(TreeComponent):
         ):
             heapq.heappush(
                 self._evict_device_heap,
-                (self._device_priority(lv.parent), lv.parent),
+                (self.session_ref_eviction_strategy(lv.parent), lv.parent),
             )
         self._evict_device_last_node = None
         while tracker[ct] < self._evict_device_request_cnt and self._evict_device_heap:

@@ -13,16 +13,15 @@ from sglang.srt.managers.kv_control.contracts import (
     PROTOCOL_VERSION,
     ControlContext,
     ControlError,
-    Demote,
     ExecutionUpdate,
     Limits,
     OperationRef,
     OperationResult,
     Pin,
+    Prefetch,
     ResolvedTarget,
     Status,
     Submission,
-    TransferPayload,
     Value,
     parse_action,
     resolve_prefix,
@@ -38,9 +37,8 @@ from sglang.srt.managers.kv_hints import KvHintsEnvelope
 
 class ExecutionRequest(Value):
     ref: OperationRef
-    payload: TransferPayload
+    payload: Prefetch
     target: ResolvedTarget
-    max_result_targets: int = 4096
 
 
 class Executor(Protocol):
@@ -54,7 +52,7 @@ class Executor(Protocol):
     obligations; shared jobs keep their own holds until all worker access stops.
 
     Transfer receipts distinguish confirmed destination coverage from storage
-    hints. DEMOTE reports preservation and source reclamation separately.
+    hints.
     Cancelling work drains outstanding backend access before releasing holds.
     """
 
@@ -70,7 +68,7 @@ class Executor(Protocol):
 @dataclass
 class _Pending:
     ref: OperationRef
-    payload: TransferPayload
+    payload: Prefetch
     target: ResolvedTarget
     started: bool = False
     cancel_sent: bool = False
@@ -167,7 +165,7 @@ class KVControl:
         for result, item in zip(submission.results, prepared):
             if not isinstance(item, ControlError):
                 payload, scope = item
-                if isinstance(payload, TransferPayload):
+                if isinstance(payload, Prefetch):
                     self._pending[result.ref.operation_id] = _Pending(
                         result.ref,
                         payload,
@@ -220,7 +218,6 @@ class KVControl:
                     ref=pending.ref,
                     payload=pending.payload,
                     target=pending.target,
-                    max_result_targets=self.limits.max_scope_spans,
                 )
             )
             self._execution_update(pending, update)
@@ -303,35 +300,14 @@ class KVControl:
 
     @staticmethod
     def _validate_execution(pending, update):
-        payload = pending.payload
-        location = payload.destination
-        if isinstance(payload, Demote):
-            required = (
-                "destination_ready",
-                "source_reclaimed"
-                if payload.reclaim_mode == "immediate"
-                else "source_demoted",
-            )
-        else:
-            required = (
-                ("storage_hint_submitted",)
-                if "storage_hint_submitted" in update.completed_steps
-                else ("destination_ready",)
-            )
-
-        def invalid_reclamation(steps):
-            return "source_reclaimed" in steps and (
-                not isinstance(payload, Demote)
-                or "destination_ready" not in steps
-                or steps.index("source_reclaimed") < steps.index("destination_ready")
-            )
+        location = pending.payload.destination
+        required = (
+            "storage_hint_submitted"
+            if "storage_hint_submitted" in update.completed_steps
+            else "destination_ready"
+        )
 
         successful = []
-        if invalid_reclamation(update.completed_steps):
-            raise ControlError(
-                "invalid_completion",
-                "Only DEMOTE can reclaim a source, after destination publication",
-            )
         for outcome in update.target_outcomes:
             if outcome.branch_index != 0:
                 raise ControlError(
@@ -339,11 +315,6 @@ class KVControl:
                 )
             if not outcome.completed_steps:
                 continue
-            if invalid_reclamation(outcome.completed_steps):
-                raise ControlError(
-                    "invalid_completion",
-                    "Source reclamation requires destination publication",
-                )
             coverage = outcome.coverage
             actual = outcome.location
             if (
@@ -374,7 +345,7 @@ class KVControl:
             successful.append(outcome)
         if update.status != Status.COMPLETED:
             return
-        if not successful or not set(required).issubset(update.completed_steps):
+        if not successful or required not in update.completed_steps:
             raise ControlError(
                 "invalid_completion",
                 "Completed primitive needs actual coverage and completed stages",
@@ -383,7 +354,7 @@ class KVControl:
             (o.coverage.start_token, o.coverage.end_token)
             for o in successful
             if o.status == Status.COMPLETED
-            and set(required).issubset(o.completed_steps)
+            and required in o.completed_steps
             and o.coverage.component == "full"
         )
         bounds = pending.target.requested
@@ -471,16 +442,6 @@ class KVControl:
     def progress(self, *, limit: int = 64) -> tuple[OperationResult, ...]:
         if type(limit) is not int or not 1 <= limit <= 4096:
             raise ControlError("invalid_payload", "Progress batch exceeds limit")
-        if (
-            self._pending
-            and (begin_poll := getattr(self.executor, "begin_poll", None)) is not None
-        ):
-            try:
-                begin_poll(limit=limit)
-            except Exception as error:
-                for pending in tuple(self._pending.values()):
-                    if pending.started:
-                        self._executor_error(pending, error)
         results = []
         # Rotate polled entries for bounded fair progress, including idle serving.
         for operation_id in tuple(self._pending):

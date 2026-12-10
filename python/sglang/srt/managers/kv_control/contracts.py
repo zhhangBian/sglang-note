@@ -194,20 +194,12 @@ class PublicLocation(Location, omit_defaults=False):
 PublicTarget: TypeAlias = TokensTarget | PrefixTarget
 
 
-class TransferPayload(Value):
+class Prefetch(Value):
     target: PublicTarget
     source: PublicLocation
     destination: PublicLocation
     allow_partial: bool = False
     timeout_ms: Annotated[int, msgspec.Meta(ge=1, le=86400000)] | None = None
-
-
-class Prefetch(TransferPayload):
-    pass
-
-
-class Demote(TransferPayload):
-    reclaim_mode: Literal["lazy", "immediate"] = "lazy"
 
 
 class Pin(Value):
@@ -244,7 +236,7 @@ class ClaimState(Value):
     location: PublicLocation | None = None
 
 
-Payload: TypeAlias = Prefetch | Demote | Pin
+Payload: TypeAlias = Prefetch | Pin
 
 
 class Status(str, Enum):
@@ -316,8 +308,6 @@ class PublicResult(Value, kw_only=True):
     ready_scope: tuple[TargetOutcome, ...] = ()
     ready_location: PublicLocation | None = None
     hinted_scope: tuple[TargetOutcome, ...] = ()
-    preserved_scope: tuple[TargetOutcome, ...] = ()
-    reclaimed_scope: tuple[TargetOutcome, ...] = ()
     missing_scope: tuple[TargetOutcome, ...] = ()
     blocked_scope: tuple[TargetOutcome, ...] = ()
     owner_epoch: Identifier
@@ -431,7 +421,6 @@ def validate_public(payload):
 
 _ACTION_SCHEMAS = {
     "sglang.prefetch": Prefetch,
-    "sglang.demote": Demote,
     "sglang.pin": Pin,
 }
 PUBLIC_ACTIONS = tuple(_ACTION_SCHEMAS)

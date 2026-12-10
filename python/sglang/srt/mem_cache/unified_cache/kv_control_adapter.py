@@ -7,7 +7,7 @@ import hashlib
 import logging
 import threading
 from array import array
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 from concurrent.futures import Future
 from dataclasses import dataclass
 from itertools import islice
@@ -17,7 +17,6 @@ import msgspec
 from sglang.srt.managers.kv_control.contracts import (
     ContentSpan,
     ControlError,
-    Demote,
     ExecutionUpdate,
     Location,
     ResolvedTarget,
@@ -38,7 +37,6 @@ from sglang.srt.mem_cache.unified_cache.component_type import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from sglang.srt.mem_cache.base_prefix_cache import DecLockRefParams
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
 
 
@@ -55,16 +53,6 @@ class _Hint:
     work: ExecutionRequest
     start: int
     future: Future[list[int] | None]
-
-
-@dataclass
-class _Demotion:
-    work: ExecutionRequest
-    anchor: int
-    lock: DecLockRefParams
-    end: int
-    submission_failed: bool = False
-    cancelled: bool = False
 
 
 class ResidencyEntry(Value):
@@ -142,7 +130,7 @@ class UnifiedCacheExecutor:
         self.prepare_shards = lambda prepare: prepare()
         self.shard_values = lambda value: [value]
         self.all_shards_ready = bool
-        self._jobs: dict[str, _Hint | _Demotion] = {}
+        self._jobs: dict[str, _Hint] = {}
 
     def _reason(self):
         if self.control_state.generation != self.generation:
@@ -185,7 +173,6 @@ class UnifiedCacheExecutor:
                 "prefetch": (("storage_ssd", "storage_dram"),)
                 if linker and linker.supports_storage_memory_prefetch()
                 else (),
-                "demote": (("gpu", "storage"),) if linker else (),
                 "storage_backend": linker.storage_backend if linker else None,
                 "page_alignment": self.core.page_size,
             },
@@ -469,19 +456,6 @@ class UnifiedCacheExecutor:
             ref, payload, prepare_anchor, self.cache.session_refs.pin
         )
 
-    def _outcome(self, work, start, end, status, *, steps=(), code=""):
-        return TargetOutcome(
-            coverage=TokenRange(start_token=start, end_token=end, component="full"),
-            location=validated(work.payload.destination, Location),
-            completed_steps=steps,
-            status=status,
-            code=code,
-        )
-
-    @staticmethod
-    def _running():
-        return ExecutionUpdate(status=Status.RUNNING, quiescent=False)
-
     def _prefetch_backpressured(self) -> bool:
         if self.max_prefetch_backlog_ratio is None or not self.waiting_queue:
             return False
@@ -497,9 +471,6 @@ class UnifiedCacheExecutor:
                 if backlog > limit:
                     return True
         return False
-
-    def _active_hints(self) -> int:
-        return sum(isinstance(job, _Hint) for job in self._jobs.values())
 
     def _max_lookahead_pages(self) -> int | None:
         if self.max_prefetch_lookahead_ratio is None:
@@ -520,7 +491,7 @@ class UnifiedCacheExecutor:
         self._lookahead_inflight = [
             future for future in self._lookahead_inflight if not future.done()
         ]
-        active_rpc = self._active_hints()
+        active_rpc = len(self._jobs)
         max_pages = self._max_lookahead_pages()
         for req in islice(self.waiting_queue, self.prefetch_lookahead_requests):
             if active_rpc + len(self._lookahead_inflight) >= self.max_hints:
@@ -563,251 +534,81 @@ class UnifiedCacheExecutor:
         linker = self.cache.linker
         if linker is None:
             return ExecutionUpdate(status=Status.UNSUPPORTED, quiescent=True)
-        if not isinstance(work.payload, Demote):
-            if not self.all_shards_ready(not self._prefetch_backpressured()):
-                return ExecutionUpdate(
-                    status=Status.DEFERRED, quiescent=True, code="queue_pressure"
-                )
-            if self._active_hints() >= self.max_hints:
-                return ExecutionUpdate(
-                    status=Status.DEFERRED, quiescent=True, code="capacity"
-                )
-            try:
-                start, future = linker.prefetch_to_storage_memory(key)
-            except Exception as exc:
-                start, future = 0, Future()
-                future.set_exception(exc)
-            if self.all_shards_ready(future is None):
-                return ExecutionUpdate(
-                    status=Status.MISSING,
-                    quiescent=True,
-                    code="no_uncached_storage_suffix",
-                )
-            if future is None:
-                # Keep every rank in the same completion collective.
-                future = Future()
-                future.set_result([])
-            self._jobs[work.ref.operation_id] = _Hint(work, start, future)
-            return self._running()
-
-        matched, anchor, _ = self.core.match_full_device_prefix(key)
-        if not self.all_shards_ready(
-            bool(matched) and (matched == len(key) or work.payload.allow_partial)
-        ):
+        if not self.all_shards_ready(not self._prefetch_backpressured()):
             return ExecutionUpdate(
-                status=Status.MISSING, quiescent=True, code="gpu_prefix_missing"
+                status=Status.DEFERRED, quiescent=True, code="queue_pressure"
             )
-        rows = self._demote_rows(anchor, matched)
-        if not self.all_shards_ready(
-            len(rows) + (matched < work.target.requested.end_token)
-            <= work.max_result_targets
-        ):
+        if len(self._jobs) >= self.max_hints:
             return ExecutionUpdate(
                 status=Status.DEFERRED, quiescent=True, code="capacity"
             )
-        missing = [
-            node.id
-            for node, _, _ in reversed(rows)
-            if not node.external_cache_stored and node.write_through_pending_id is None
-        ]
-        # Native linkers commit ACKs in queue order across TP ranks.
-        plan = tuple(
-            (
-                start,
-                end,
-                node.external_cache_stored,
-                node.write_through_pending_id is not None,
-            )
-            for node, start, end in rows
-        )
-        if any(peer != plan for peer in self.shard_values(plan)):
-            return ExecutionUpdate(
-                status=Status.DEFERRED, quiescent=True, code="shard_prefix_mismatch"
-            )
-        if not missing and not any(row[-1] for row in plan):
-            return self._reclaim(work, rows)
-        lock = self.cache.inc_lock_ref(anchor).to_dec_params()
-        job = _Demotion(work, anchor, lock, matched)
-        self._jobs[work.ref.operation_id] = job
         try:
-            linker.offload_nodes(missing)
-        except Exception:
-            # Writes already accepted by the linker retain their native holds.
-            job.submission_failed = True
-        return self._running()
-
-    def _demote_rows(self, anchor, end):
-        node = self.core.node_by_id(anchor)
-        path = []
-        while node is not self.core.root_node:
-            path.append(node)
-            node = node.parent
-        offset = 0
-        rows = []
-        for node in reversed(path):
-            stop = offset + len(node.key)
-            rows.append((node, offset, min(stop, end)))
-            offset = stop
-        return list(reversed(rows))
-
-    def _reclaim(self, work, rows):
-        immediate = work.payload.reclaim_mode == "immediate"
-        if self.protection is not None:
-            self.protection.progress()
-            if not immediate:
-                self.protection.release_caller(
-                    work.ref.context.caller_id,
-                    {
-                        node.id
-                        for node, start, end in rows
-                        if end - start == len(node.key)
-                    },
-                )
-        codes = []
-        reclaimable = set()
-        for node, start, end in rows:
-            if any(cd.lock_ref for cd in node.component_data):
-                code = "active_lock"
-            elif node.component_data[BASE_COMPONENT_TYPE].pin_ref:
-                code = "pinned"
-            elif end - start < len(node.key) or (
-                immediate
-                and any(
-                    not child.evicted and child.id not in reclaimable
-                    for child in node.children.values()
-                )
-            ):
-                code = "structural_dependency"
-            else:
-                code = ""
-                reclaimable.add(node.id)
-            codes.append(code)
-
-        verdicts = self.shard_values(codes)
-        outcomes, steps_seen = [], {}
-        tracker = defaultdict(int)
-        for i, (node, start, end) in enumerate(rows):
-            code = next((codes[i] for codes in verdicts if codes[i]), "")
-            steps = ("destination_ready",)
-            if not code:
-                if immediate:
-                    if not self.core._is_device_leaf(node):
-                        code = "structural_dependency"
-                    else:
-                        self.cache._evict_device_leaf(node.id, tracker)
-                        steps += ("source_reclaimed",)
-                else:
-                    node.demoted_at = node.last_access_time
-                    steps += ("source_demoted",)
-            outcomes.append(
-                self._outcome(
-                    work,
-                    start,
-                    end,
-                    Status.PARTIAL if code else Status.COMPLETED,
-                    steps=steps,
-                    code=code,
-                )
+            start, future = linker.prefetch_to_storage_memory(key)
+        except Exception as exc:
+            start, future = 0, Future()
+            future.set_exception(exc)
+        if self.all_shards_ready(future is None):
+            return ExecutionUpdate(
+                status=Status.MISSING,
+                quiescent=True,
+                code="no_uncached_storage_suffix",
             )
-            steps_seen.update(dict.fromkeys(steps))
-        covered_end = rows[0][2]
-        requested_end = work.target.requested.end_token
-        if covered_end < requested_end:
-            outcomes.append(
-                self._outcome(
-                    work,
-                    covered_end,
-                    requested_end,
-                    Status.MISSING,
-                    code="gpu_prefix_missing",
-                )
-            )
-        complete = all(outcome.status == Status.COMPLETED for outcome in outcomes)
-        return ExecutionUpdate(
-            status=Status.COMPLETED if complete else Status.PARTIAL,
-            quiescent=True,
-            target_outcomes=tuple(outcomes),
-            completed_steps=tuple(steps_seen),
-        )
-
-    def begin_poll(self, *, limit):
-        if any(isinstance(job, _Demotion) for job in self._jobs.values()):
-            if self.cache.linker.pending_offloads:
-                self.cache._commit_linker_offloads()
+        if future is None:
+            # Keep every rank in the same completion collective.
+            future = Future()
+            future.set_result([])
+        self._jobs[work.ref.operation_id] = _Hint(work, start, future)
+        return ExecutionUpdate(status=Status.RUNNING, quiescent=False)
 
     def poll(self, ref):
         job = self._jobs.get(ref.operation_id)
         if job is None:
             return ExecutionUpdate(status=Status.CANCELLED, quiescent=True)
-        if isinstance(job, _Hint):
-            if not self.all_shards_ready(job.future.done()):
-                return None
-            del self._jobs[ref.operation_id]
-            try:
-                boundaries = self.prepare_shards(
-                    lambda: [] if job.future.cancelled() else job.future.result() or []
-                )
-            except Exception:
-                return ExecutionUpdate(
-                    status=Status.FAILED, quiescent=True, code="storage_hint_failed"
-                )
-            shards = self.shard_values((job.start, boundaries))
-            if any(start != job.start for start, _ in shards):
-                return ExecutionUpdate(
-                    status=Status.DEFERRED, quiescent=True, code="shard_prefix_mismatch"
-                )
-            common = set(boundaries).intersection(*(pages for _, pages in shards))
-            end = min(
-                job.start + max(common, default=0) * self.core.page_size,
-                job.work.target.requested.end_token,
-            )
-            if end <= job.start:
-                return ExecutionUpdate(
-                    status=Status.MISSING, quiescent=True, code="storage_prefix_missing"
-                )
-            complete = job.start == 0 and end == job.work.target.requested.end_token
-            steps = ("storage_hint_submitted",)
-            return ExecutionUpdate(
-                status=Status.COMPLETED if complete else Status.PARTIAL,
-                quiescent=True,
-                target_outcomes=(
-                    self._outcome(
-                        job.work, job.start, end, Status.COMPLETED, steps=steps
-                    ),
-                ),
-                completed_steps=steps,
-            )
-
-        end = job.work.target.requested.end_token
-        rows = self._demote_rows(job.anchor, job.end)
-        if not self.all_shards_ready(
-            not any(node.write_through_pending_id is not None for node, _, _ in rows)
-        ):
+        if not self.all_shards_ready(job.future.done()):
             return None
         del self._jobs[ref.operation_id]
-        self.cache.dec_lock_ref(job.anchor, job.lock)
-        if job.cancelled:
-            return ExecutionUpdate(status=Status.CANCELLED, quiescent=True)
-        if not self.all_shards_ready(
-            not job.submission_failed
-            and all(node.external_cache_stored for node, _, _ in rows)
-        ):
-            return ExecutionUpdate(
-                status=Status.FAILED, quiescent=True, code="offload_failed"
+        try:
+            boundaries = self.prepare_shards(
+                lambda: [] if job.future.cancelled() else job.future.result() or []
             )
-        if not self.all_shards_ready(
-            len(rows) + (rows[0][2] < end) <= job.work.max_result_targets
-        ):
+        except Exception:
             return ExecutionUpdate(
-                status=Status.DEFERRED, quiescent=True, code="capacity"
+                status=Status.FAILED, quiescent=True, code="storage_hint_failed"
             )
-        return self._reclaim(job.work, rows)
+        shards = self.shard_values((job.start, boundaries))
+        if any(start != job.start for start, _ in shards):
+            return ExecutionUpdate(
+                status=Status.DEFERRED, quiescent=True, code="shard_prefix_mismatch"
+            )
+        common = set(boundaries).intersection(*(pages for _, pages in shards))
+        end = min(
+            job.start + max(common, default=0) * self.core.page_size,
+            job.work.target.requested.end_token,
+        )
+        if end <= job.start:
+            return ExecutionUpdate(
+                status=Status.MISSING, quiescent=True, code="storage_prefix_missing"
+            )
+        complete = job.start == 0 and end == job.work.target.requested.end_token
+        steps = ("storage_hint_submitted",)
+        return ExecutionUpdate(
+            status=Status.COMPLETED if complete else Status.PARTIAL,
+            quiescent=True,
+            target_outcomes=(
+                TargetOutcome(
+                    coverage=TokenRange(
+                        start_token=job.start, end_token=end, component="full"
+                    ),
+                    location=validated(job.work.payload.destination, Location),
+                    completed_steps=steps,
+                    status=Status.COMPLETED,
+                ),
+            ),
+            completed_steps=steps,
+        )
 
     def cancel(self, ref):
-        job = self._jobs.get(ref.operation_id)
         # Hint jobs can share a worker future; let it drain for other callers.
-        if isinstance(job, _Demotion):
-            job.cancelled = True
         return self.poll(ref)
 
     def residency(

@@ -118,7 +118,6 @@ class StorageBackupSpec(NamedTuple):
 
 class UnifiedTreeNode:
     counter = 0
-    demoted_at: float | None = None
 
     def __init__(self, tree_components: tuple[ComponentType, ...], priority: int = 0):
         # Plain dict (not defaultdict): a missing-key read must raise, never
@@ -183,10 +182,6 @@ class UnifiedTreeNode:
             self.parent is not None
             and self.component_data[BASE_COMPONENT_TYPE].value is None
         )
-
-    @property
-    def demoted(self) -> bool:
-        return self.demoted_at == self.last_access_time and self.external_cache_stored
 
     def __lt__(self, other: UnifiedTreeNode):
         return self.last_access_time < other.last_access_time
@@ -1894,8 +1889,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if component_type == BASE_COMPONENT_TYPE
             else self.joint_lru.swa_access_time[node.id]
         )
-        if self.control_state is not None:
-            time = (not (component_type == BASE_COMPONENT_TYPE and node.demoted), time)
         return time, int(component_type), rank, node
 
     def next_joint_eviction_victim(self) -> Optional[tuple[ComponentType, NodeId]]:

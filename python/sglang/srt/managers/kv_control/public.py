@@ -9,7 +9,6 @@ from sglang.srt.managers.kv_control.contracts import (
     PUBLIC_ACTIONS,
     STORAGE_TIERS,
     ControlError,
-    Demote,
     Pin,
     PrefixTarget,
     PublicLocation,
@@ -22,10 +21,7 @@ from sglang.srt.managers.kv_control.contracts import (
 
 def public_capabilities(caps):
     directions = caps.get("directions", {})
-    paths = {
-        f"sglang.{action}": tuple(directions.get(action, ()))
-        for action in ("prefetch", "demote")
-    }
+    paths = {"sglang.prefetch": tuple(directions.get("prefetch", ()))}
     pins = caps.get("pin_protections", ())
     actions = {name: (ACTION_VERSION,) for name, values in paths.items() if values}
     if pins:
@@ -86,9 +82,8 @@ def normalize_public(payload, caps):
             raise ControlError("unsupported", "Requested PIN protection is unavailable")
         locations = (payload.location,)
     else:
-        name = "sglang.demote" if isinstance(payload, Demote) else "sglang.prefetch"
         path = payload.source.tier, payload.destination.tier
-        if path not in capability["paths"][name]:
+        if path not in capability["paths"]["sglang.prefetch"]:
             raise ControlError("unsupported", "Public transfer path is not executable")
         locations = (payload.source, payload.destination)
     for location in locations:
@@ -156,10 +151,6 @@ def project_result(current, update, sequence):
         for o in update.target_outcomes
         if "storage_hint_submitted" in o.completed_steps
     )
-    reclaimed = tuple(
-        o for o in update.target_outcomes if "source_reclaimed" in o.completed_steps
-    )
-    demote = current.action_type == "sglang.demote"
     accepted = (
         tuple(
             o
@@ -175,7 +166,6 @@ def project_result(current, update, sequence):
         o
         for o in update.target_outcomes
         if o.status in (Status.DEFERRED, Status.PARTIAL)
-        and "source_reclaimed" not in o.completed_steps
     )
     if not update.target_outcomes and update.status in (
         Status.MISSING,
@@ -201,8 +191,6 @@ def project_result(current, update, sequence):
         if ready
         else None,
         hinted_scope=hinted,
-        preserved_scope=ready if demote else (),
-        reclaimed_scope=reclaimed if demote else (),
         missing_scope=missing,
         blocked_scope=blocked,
     )

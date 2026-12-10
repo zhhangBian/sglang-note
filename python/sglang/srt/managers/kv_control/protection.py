@@ -17,7 +17,6 @@ from sglang.srt.managers.kv_control.contracts import (
 class _Lease:
     state: ClaimState
     deadline: float | None = None
-    anchor: int | None = None
 
 
 class ProtectionLeases:
@@ -41,7 +40,7 @@ class ProtectionLeases:
             self.unpin(key)
         else:
             lease = self.retired[key]
-        lease.deadline = lease.anchor = None
+        lease.deadline = None
         lease.state = msgspec.structs.replace(
             lease.state,
             state=state,
@@ -73,13 +72,6 @@ class ProtectionLeases:
     def invalidate(self):
         for key in tuple(self.active):
             self._retire(key, "invalidated")
-        self._schedule()
-
-    def release_caller(self, caller, node_ids):
-        # Do not release a larger claim that extends beyond the demoted prefix.
-        for key, lease in tuple(self.active.items()):
-            if key[0] == caller and lease.anchor in node_ids:
-                self._retire(key, "released")
         self._schedule()
 
     def get(self, *, caller_id, claim_id):
@@ -125,7 +117,6 @@ class ProtectionLeases:
                     ),
                 ),
                 self.clock() + payload.ttl_seconds,
-                anchor,
             )
             self.active[key] = lease
         elif payload.mode == "renew":

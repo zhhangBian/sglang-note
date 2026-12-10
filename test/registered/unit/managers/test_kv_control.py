@@ -107,7 +107,9 @@ class TestKVControl(CustomTestCase):
             assert client.get("/v1/kv/capabilities").status_code == 401
             client.headers["Authorization"] = "Bearer admin"
             caps = client.get("/v1/kv/capabilities").json()["data"]
-            assert "sglang.prefetch" in caps["public_protocol"]["actions"]
+            public = caps["public_protocol"]
+            assert set(public["schema_versions"]) == {"sglang.pin", "sglang.prefetch"}
+            assert set(public["actions"]) == {"sglang.prefetch"}
             ctx = msgspec.to_builtins(self.service.control.context("router"))
             env = msgspec.to_builtins(envelope("a"))
 
