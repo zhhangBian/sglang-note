@@ -67,23 +67,6 @@ class TokenRange(Value):
     component: Identifier | None = None
 
 
-class ContentSpan(Value):
-    """One indivisible logical descriptor, never an allocator address.
-
-    component identifies a FULL/SWA/Mamba component in the namespace's layout.
-    dependency_start describes earlier state required to reuse this descriptor;
-    it does not assert that such state is known or resident.
-    """
-
-    content_id: Identifier
-    component: Identifier
-    start_token: Position
-    end_token: Position
-    dependency_start: Position = 0
-    coverage_kind: Literal["tokens", "window", "checkpoint"] = "tokens"
-    window_size: Position | None = None
-
-
 class CacheCompatibility(Value):
     cache_salt: Identifier | None = None
     extra_key: Identifier | None = None

@@ -21,11 +21,8 @@ from sglang.srt.managers.kv_control.contracts import (
     ControlError,
     Identifier,
     Limits,
-    Location,
     OperationRef,
-    TokensTarget,
     Value,
-    resolve_prefix,
     validated,
 )
 from sglang.srt.managers.kv_control.controller import KVControl
@@ -47,8 +44,6 @@ from sglang.srt.runtime_context import (
 
 
 class CacheLimits(Value):
-    max_query_nodes: int = 4096
-    max_result_targets: int = 4096
     max_concurrent_storage_hints: Annotated[int, msgspec.Meta(ge=1, le=64)] = 4
     max_prefetch_backlog_ratio: (
         Annotated[float, msgspec.Meta(ge=0.0, le=64.0)] | None
@@ -73,11 +68,7 @@ class ServiceConfig(Value):
     protection_limits: ProtectionLimits = ProtectionLimits()
 
     def cache_config(self):
-        return CacheControlConfig(
-            namespace=self.namespace,
-            max_query_nodes=self.cache_limits.max_query_nodes,
-            max_result_targets=self.cache_limits.max_result_targets,
-        )
+        return CacheControlConfig(namespace=self.namespace)
 
 
 def parse_config(value):
@@ -92,7 +83,6 @@ def parse_config(value):
     ratio = config.cache_limits.max_prefetch_lookahead_ratio
     if ratio is not None and not math.isfinite(ratio):
         raise ValueError("max_prefetch_lookahead_ratio must be finite")
-    config.cache_config()
     return config
 
 
@@ -167,13 +157,6 @@ class Cancel(Value, tag="cancel", tag_field="kind"):
     ref: OperationRef
 
 
-class Residency(Value, tag="residency", tag_field="kind"):
-    context: ControlContext
-    target: TokensTarget
-    limit: PageSize = 256
-    location: Location = Location(tier="gpu")
-
-
 class Capacity(Value, tag="capacity", tag_field="kind"):
     context: ControlContext
 
@@ -183,9 +166,7 @@ class Claim(Value, tag="claim", tag_field="kind"):
     claim_id: Identifier
 
 
-Command = (
-    Capabilities | Submit | Query | Lookup | Ack | Cancel | Residency | Capacity | Claim
-)
+Command = Capabilities | Submit | Query | Lookup | Ack | Cancel | Capacity | Claim
 
 
 class KVControlService:
@@ -475,17 +456,6 @@ class KVControlService:
                     "Claim queries require an independent caller context",
                 )
             return self._claim_view(context.caller_id, command.claim_id)
-        if isinstance(command, Residency):
-            snapshot = control.executor.residency(
-                resolve_prefix(command.target, context, self.config.limits),
-                limit=command.limit,
-                location=command.location,
-            )
-            return {
-                **msgspec.to_builtins(snapshot),
-                "cache_watermark": self.cache_watermark(),
-                "coverage_semantics": "requested_scope_only",
-            }
         return {
             "operations": registry.capacity(),
             "protection": {

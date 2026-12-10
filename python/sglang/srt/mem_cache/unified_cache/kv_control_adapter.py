@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import threading
 from array import array
@@ -11,19 +10,15 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from dataclasses import dataclass
 from itertools import islice
-from typing import TYPE_CHECKING
 
 import msgspec
 from sglang.srt.managers.kv_control.contracts import (
-    ContentSpan,
     ControlError,
     ExecutionUpdate,
     Location,
-    ResolvedTarget,
     Status,
     TargetOutcome,
     TokenRange,
-    Value,
     cache_compatibility,
     validated,
 )
@@ -31,21 +26,9 @@ from sglang.srt.managers.kv_control.controller import ExecutionRequest
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import (
     BASE_COMPONENT_TYPE,
-    ComponentType,
 )
 
 logger = logging.getLogger(__name__)
-
-if TYPE_CHECKING:
-    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
-
-
-@dataclass(frozen=True)
-class CopySelection:
-    node: UnifiedTreeNode
-    component: ComponentType
-    start: int
-    end: int
 
 
 @dataclass
@@ -53,34 +36,6 @@ class _Hint:
     work: ExecutionRequest
     start: int
     future: Future[list[int] | None]
-
-
-class ResidencyEntry(Value):
-    branch_index: int
-    descriptor: ContentSpan
-    coverage_kind: str
-    window_size: int | None
-    lock_ref: int
-    location: Location = Location(tier="gpu")
-
-
-class ResidencySnapshot(Value):
-    namespace: str
-    engine_epoch: str
-    cache_generation: int
-    observed_at: float
-    items: tuple[ResidencyEntry, ...]
-    missing: tuple[TargetOutcome, ...]
-
-
-@dataclass(frozen=True)
-class _Row:
-    selection: CopySelection
-    branch: int
-    prefix: tuple[int, ...]
-    compatibility: object
-    kind: str = "tokens"
-    window: int | None = None
 
 
 class UnifiedCacheExecutor:
@@ -193,193 +148,6 @@ class UnifiedCacheExecutor:
             cache_salt=self.cache_salt_transform(compatibility.cache_salt)
             if self.cache_salt_transform is not None
             else compatibility.cache_salt,
-        )
-
-    def _walk(self, tokens, compatibility):
-        key = RadixKey(
-            array("q", tokens),
-            extra_key=compatibility.extra_key,
-            cache_salt=compatibility.cache_salt,
-        )
-        node, offset, path = self.core.root_node, 0, []
-        while offset + self.core.page_size <= len(key):
-            child = node.children.get(key.child_key_at(offset, self.core.page_size))
-            if child is None:
-                break
-            if child.key.is_bigram:
-                raise ControlError("unsupported", "Bigram radix content is unsupported")
-            matched = child.key.match_at(key, offset, self.core.page_size)
-            if not matched:
-                break
-            path.append((child, offset, offset + len(child.key), offset + matched))
-            if len(path) > self.config.max_query_nodes:
-                raise ControlError("capacity", "Radix traversal exceeds query budget")
-            offset += matched
-            if matched != len(child.key):
-                break
-            node = child
-        return path
-
-    def _content_id(self, prefix, component, compatibility):
-        body = (self.config.namespace, compatibility, component.name, prefix)
-        return hashlib.sha256(msgspec.json.encode(body)).hexdigest()
-
-    @staticmethod
-    def _gap(branch, component, start, end, *, point=False, code="missing_copy"):
-        return TargetOutcome(
-            branch_index=branch,
-            coverage=TokenRange(
-                component=component.name.lower(), start_token=start, end_token=end
-            ),
-            coverage_kind="checkpoint" if point else "tokens",
-            status=Status.MISSING if code == "missing_copy" else Status.UNSUPPORTED,
-            location=Location(tier="gpu"),
-            code=code,
-        )
-
-    def _select(
-        self,
-        prefix,
-        compatibility,
-        branch,
-        start,
-        end,
-        components,
-    ):
-        rows, missing = [], []
-        path = self._walk(prefix[:end], compatibility)
-        for component in components:
-            if component == ComponentType.MAMBA:
-                candidate = next(
-                    ((node, lo, hi) for node, lo, hi, _ in path if hi == end), None
-                )
-                if (
-                    candidate
-                    and candidate[0].component_data[component].value is not None
-                ):
-                    node, lo, hi = candidate
-                    if (
-                        node.load_back_pending_id is not None
-                        or node.write_through_pending_id is not None
-                    ):
-                        raise ControlError(
-                            "unsupported",
-                            "In-flight checkpoints need transfer integration",
-                        )
-                    if len(node.component_data[component].value) != 1:
-                        raise ControlError(
-                            "unsupported", "Unsupported checkpoint slot layout"
-                        )
-                    rows.append(
-                        _Row(
-                            CopySelection(node, component, end, end),
-                            branch,
-                            prefix,
-                            compatibility,
-                            "checkpoint",
-                        )
-                    )
-                else:
-                    missing.append(self._gap(branch, component, end, end, point=True))
-                continue
-            size = (
-                self.cache.components[component].sliding_window_size
-                if component in self.cache.window_slots()
-                else None
-            )
-            if size is not None:
-                size = (
-                    (size + self.core.page_size - 1)
-                    // self.core.page_size
-                    * self.core.page_size
-                )
-            selected_start = max(start, end - size) if size is not None else start
-            cursor = selected_start
-            for node, lo, hi, matched in path:
-                left, right = max(selected_start, lo), min(end, matched)
-                if left >= right:
-                    continue
-                if (
-                    node.load_back_pending_id is not None
-                    or node.write_through_pending_id is not None
-                ):
-                    raise ControlError(
-                        "unsupported",
-                        "In-flight cache copies need transfer integration",
-                    )
-                cd = node.component_data[component]
-                value = cd.value
-                if value is not None:
-                    if len(value) != len(node.key):
-                        raise ControlError(
-                            "unsupported",
-                            "Component has an unsupported physical span layout",
-                        )
-                    if cursor < left:
-                        missing.append(self._gap(branch, component, cursor, left))
-                    rows.append(
-                        _Row(
-                            CopySelection(node, component, left, right),
-                            branch,
-                            prefix,
-                            compatibility,
-                            "window" if size is not None else "tokens",
-                            size,
-                        )
-                    )
-                    cursor = right
-            if cursor < end:
-                missing.append(self._gap(branch, component, cursor, end))
-        return rows, missing
-
-    def _resolve(self, target, limit):
-        self._check(target)
-        if type(limit) is not int or not 1 <= limit <= self.config.max_result_targets:
-            raise ControlError("capacity", "Invalid cache result budget")
-        start, end = target.requested.start_token, target.requested.end_token
-        page = self.core.page_size
-        left, right = (start + page - 1) // page * page, end // page * page
-        rows, missing = [], []
-        if (left, right) != (start, end):
-            if not target.allow_clip:
-                raise ControlError("unsupported", "Target range is not page-aligned")
-            if start < min(left, end):
-                missing.append(
-                    self._gap(
-                        0, ComponentType.FULL, start, min(left, end), code="unaligned"
-                    )
-                )
-            if max(right, left) < end:
-                missing.append(
-                    self._gap(
-                        0, ComponentType.FULL, max(right, left), end, code="unaligned"
-                    )
-                )
-        if left < right:
-            rows, gaps = self._select(
-                target.content.token_ids,
-                self._compatibility(target.content),
-                0,
-                left,
-                right,
-                self.core.component_types,
-            )
-            missing.extend(gaps)
-        if len(rows) + len(missing) > limit:
-            raise ControlError("capacity", "Cache result scope exceeds budget")
-        return rows, missing
-
-    def _descriptor(self, row):
-        selected = row.selection
-        return ContentSpan(
-            content_id=self._content_id(
-                row.prefix[: selected.end], selected.component, row.compatibility
-            ),
-            component=selected.component.name.lower(),
-            start_token=selected.start,
-            end_token=selected.end,
-            coverage_kind=row.kind,
-            window_size=row.window,
         )
 
     @property
@@ -610,45 +378,3 @@ class UnifiedCacheExecutor:
     def cancel(self, ref):
         # Hint jobs can share a worker future; let it drain for other callers.
         return self.poll(ref)
-
-    def residency(
-        self,
-        target: ResolvedTarget,
-        *,
-        limit: int = 256,
-        location: Location | None = None,
-    ) -> ResidencySnapshot:
-        location = validated(location or Location(tier="gpu"), Location)
-        if (
-            location.engine_id not in (None, self.engine_id)
-            or location.backend is not None
-            or location.backend_namespace is not None
-            or location.tier != "gpu"
-        ):
-            raise ControlError(
-                "unsupported", "Residency inspection supports the local GPU tier"
-            )
-        location = msgspec.structs.replace(location, engine_id=self.engine_id)
-        rows, missing = self._resolve(target, limit)
-        return ResidencySnapshot(
-            namespace=self.config.namespace,
-            engine_epoch=self.engine_epoch,
-            cache_generation=self.generation,
-            observed_at=self.control_state.clock(),
-            items=tuple(
-                ResidencyEntry(
-                    branch_index=row.branch,
-                    descriptor=self._descriptor(row),
-                    coverage_kind=row.kind,
-                    window_size=row.window,
-                    lock_ref=row.selection.node.component_data[
-                        row.selection.component
-                    ].lock_ref,
-                    location=location,
-                )
-                for row in rows
-            ),
-            missing=tuple(
-                msgspec.structs.replace(gap, location=location) for gap in missing
-            ),
-        )

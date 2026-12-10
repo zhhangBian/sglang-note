@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
 from threading import get_ident
 
@@ -16,21 +15,14 @@ from sglang.srt.mem_cache.allocator.page_interleave import (
 @dataclass(frozen=True)
 class CacheControlConfig:
     namespace: str
-    max_query_nodes: int = 4096
-    max_result_targets: int = 4096
 
     def __post_init__(self):
         validated(self.namespace, Identifier)
-        for name in ("max_query_nodes", "max_result_targets"):
-            value = getattr(self, name)
-            if type(value) is not int or not 1 <= value <= 1 << 24:
-                raise ValueError(f"{name} must be a positive bounded integer")
 
 
 class CacheControlState:
     def __init__(self, config: CacheControlConfig):
         self.config = config
-        self.clock = time.monotonic
         self.generation = 0
         self._binding: tuple[str, str] | None = None
         self._binding_generation = -1
