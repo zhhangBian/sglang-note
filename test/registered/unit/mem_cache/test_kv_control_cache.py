@@ -1,189 +1,270 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU radix cache fixture for standalone control."""
-
 import unittest
 from array import array
+from dataclasses import replace
+from itertools import count
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-import msgspec
+import test_mooncake_tenant_config as mooncake
 import torch
-from sglang.srt.managers.kv_control import KVControl
-from sglang.srt.managers.kv_control.contracts import (
-    ControlError,
-    Limits,
-    Status,
-    TokensTarget,
-)
-from sglang.srt.managers.kv_control.service import KVControlService
+from sglang.srt.managers.kv_control.service import KVControlService, ServiceConfig
 from sglang.srt.managers.kv_hints import KvHintAction, KvHintsEnvelope
-from sglang.srt.mem_cache.allocator import (
-    PagedTokenToKVPoolAllocator,
-    TokenToKVPoolAllocator,
-)
-from sglang.srt.mem_cache.base_prefix_cache import (
-    InsertParams,
-    MatchPrefixParams,
-)
+from sglang.srt.managers.scheduler_components import request_receiver
+from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.memory_pool import (
-    MHATokenToKVPool,
-    ReqToTokenPool,
-)
+from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.storage.mooncake_store import mooncake_direct_linker as direct
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+from sglang.srt.mem_cache.unified_cache import unified_cache_linker as ucl
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.mem_cache.unified_cache.control_state import CacheControlConfig
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.kits.unified_radix_cache.fixtures import match_prefix
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
+from test_unified_cache_linker import _FakeLinker
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-
-class Clock:
-    now = 100.0
-
-    def __call__(self):
-        return self.now
-
-
-def target(tokens=(1, 2, 3, 4), **kwargs):
-    return TokensTarget(namespace="ns", token_ids=tuple(tokens), **kwargs)
+TOKENS = (1, 2, 3, 4)
+GPU = {"tier": "gpu"}
+LEASE = {"mode": "acquire", "claim_id": "pin", "revision": 1, "ttl_seconds": 4}
+PIN = {"location": GPU, **LEASE}
+DEMOTE = {"source": GPU, "destination": {"tier": "storage"}}
+PREFETCH = {"source": {"tier": "storage_ssd"}, "destination": {"tier": "storage_dram"}}
 
 
-def insert(cache, tokens, *, salt=None, extra_key=None):
-    allocator = cache.token_to_kv_pool_allocator
-    slots = allocator.alloc(len(tokens))
-    assert slots is not None
-    result = cache.insert(
-        InsertParams(
-            key=RadixKey(array("q", tokens), cache_salt=salt, extra_key=extra_key),
-            value=slots.to(torch.int64),
-        )
-    )
-    if result.prefix_len:
-        allocator.free(slots[: result.prefix_len])
-    return cache.tree_core.node_by_id(result.last_device_node)
-
-
-def match_len(cache, tokens, *, salt=None):
-    return cache.match_prefix(
-        MatchPrefixParams(key=RadixKey(array("q", tokens), cache_salt=salt))
-    ).device_prefix_len
-
-
-class KVCacheTestCase(CustomTestCase):
+class TestKVControlCache(CustomTestCase):
     def setUp(self):
         super().setUp()
-        scope = get_context().override_server_args(
-            _mamba_cache_chunk_size=64, mamba_max_states_per_path=-1
-        )
-        scope.install()
-        self.addCleanup(scope.restore)
-        self.clock = Clock()
-        self.message = 0
+        settings = {"_mamba_cache_chunk_size": 64, "mamba_max_states_per_path": -1}
+        self.enterContext(get_context().override_server_args(**settings))
+        req = ReqToTokenPool(8, 128, "cpu", False)
+        pool = MHATokenToKVPool(64, 2, torch.float16, 1, 8, 1, "cpu", False)
+        self.alloc = PagedTokenToKVPoolAllocator(64, 2, pool.dtype, "cpu", pool, False)
+        self.alloc.state = req.state
+        cfg = ServiceConfig(namespace="ns")
+        options = {"enable_session_radix_cache": True, "tree_core_backend": "python"}
+        options["tree_slots"] = tree_slots_of((ComponentType.FULL,))
+        self.params = CacheInitParams(False, req, self.alloc, 2, **options)
+        enabled = replace(self.params, kv_control_config=cfg.cache_config())
+        self.cache = UnifiedRadixCache(enabled)
+        self.clock = Mock(return_value=100)
+        self.service = KVControlService(self.cache, cfg, clock=self.clock)
+        self.control = self.service.control
+        self.ids = count()
 
-    def make(
-        self,
-        *,
-        enabled=True,
-        page_size=1,
-        session=True,
-        backend="python",
-        config=None,
-        limits=Limits(),
-        service_config=None,
-        pool=None,
-    ):
-        req = ReqToTokenPool(
-            size=8, row_width=128, device="cpu", enable_memory_saver=False
-        )
-        if pool is None:
-            pool = MHATokenToKVPool(
-                size=64,
-                page_size=page_size,
-                dtype=torch.float16,
-                head_num=1,
-                head_dim=8,
-                layer_num=1,
-                device="cpu",
-                enable_memory_saver=False,
-            )
-        allocator_type = (
-            PagedTokenToKVPoolAllocator if page_size > 1 else TokenToKVPoolAllocator
-        )
-        kwargs = {"page_size": page_size} if page_size > 1 else {}
-        allocator = allocator_type(
-            size=pool.size,
-            dtype=pool.dtype,
-            device="cpu",
-            kvcache=pool,
-            need_sort=False,
-            **kwargs,
-        )
-        allocator.state = req.state
-        params = CacheInitParams(
-            disable=False,
-            req_to_token_pool=req,
-            token_to_kv_pool_allocator=allocator,
-            page_size=page_size,
-            tree_slots=tree_slots_of((ComponentType.FULL,)),
-            enable_session_radix_cache=session,
-            tree_core_backend=backend,
-            kv_control_config=(config or CacheControlConfig(namespace="ns"))
-            if enabled
-            else None,
-        )
-        cache = UnifiedRadixCache(params)
-        control = KVControl(
-            "engine", "ns", enabled=True, clock=self.clock, limits=limits
-        )
-        if service_config is not None:
-            service = KVControlService(cache, service_config, clock=self.clock)
-            return cache, service
-        if enabled:
-            cache.tree_core.control_state.clock = self.clock
-            control.executor = cache.create_kv_control_executor(
-                engine_id="engine", engine_epoch=control.registry.engine_epoch
-            )
-        return (cache, control)
+    def link(self):
+        store = _FakeLinker()
+        self.cache.init_cache_linker(store)
+        self.cache.write_through_threshold = 100
+        self.addCleanup(self.cache.linker.close)
+        store.supports_storage_memory_prefetch = lambda: True
+        store.prefetch_to_storage_memory = Mock(return_value=[1])
+        return store
 
-    def submit(self, control, kind, payload, *, caller="router", message=None):
-        self.message += 1
-        env = KvHintsEnvelope(
-            protocol_version="0.1",
-            message_id=message or str(self.message),
-            actions=[
-                KvHintAction(
-                    action_id="a",
-                    action_type=f"sglang.{kind}",
-                    action_version="1.0",
-                    payload=payload,
-                )
-            ],
-        )
-        return control.submit(env, control.context(caller)).results[0]
+    def insert(self, tokens=TOKENS):
+        slots = self.alloc.alloc(len(tokens))
+        key = RadixKey(array("q", tokens))
+        result = self.cache.insert(InsertParams(key=key, value=slots))
+        self.alloc.free(slots[: result.prefix_len])
+        return self.cache.tree_core.node_by_id(result.last_device_node)
 
+    def submit(self, kind, tokens=TOKENS, *, caller="router", message=None, **changes):
+        payload = {"pin": PIN, "demote": DEMOTE, "prefetch": PREFETCH}[kind] | changes
+        ids = list(tokens)
+        payload["target"] = {"kind": "tokens", "namespace": "ns", "token_ids": ids}
+        fields = {"action_id": "a", "action_version": "1.0", "payload": payload}
+        actions = [KvHintAction(action_type=f"sglang.{kind}", **fields)]
+        mid = message or str(next(self.ids))
+        env = KvHintsEnvelope(protocol_version="0.1", message_id=mid, actions=actions)
+        return self.control.submit(env, self.control.context(caller)).results[0]
 
-class TestKVControlCache(KVCacheTestCase):
-    def test_disabled_has_no_claim_state_and_rust_fallback_is_explicit(self):
-        disabled, _ = self.make(enabled=False)
-        self.assertIsNone(disabled.tree_core.control_state)
-        with self.assertRaisesRegex(ControlError, "disabled"):
-            disabled.create_kv_control_executor(engine_id="engine", engine_epoch="e")
-        cache, control = self.make(backend="rust", session=False, page_size=4)
-        self.assertEqual(cache._tree_core_backend, "python")
-        self.assertFalse(control.executor.capabilities()["directions"]["demote"])
-        result = self.submit(
-            control,
-            "copy_to",
-            {
-                "target": msgspec.json.decode(msgspec.json.encode(target())),
-                "src": {"tier": "gpu"},
-                "dst": {"tier": "host"},
-            },
-        )
-        self.assertEqual(result.status, Status.UNSUPPORTED)
+    def test_reset_and_lease_deadline(self):
+        assert UnifiedRadixCache(self.params).tree_core.control_state is None
+        self.insert()
+        epoch = self.control.registry.engine_epoch
+        assert self.submit("pin", ttl_seconds=0.25).status == "completed"
+        sleeper = Mock()
+        with patch("sglang.srt.managers.kv_control.service.time.monotonic", self.clock):
+            self.service.sleep_on_idle(sleeper)
+        sleeper.maybe_sleep.assert_called_once_with(timeout_ms=250)
+        self.cache.reset()
+        self.service.reset_after_cache_flush()
+        assert self.service.control.registry.engine_epoch != epoch
+        assert self.service.control.executor.protected_tokens == 0
+
+    def test_tp_ingress_clock(self):
+        receiver = Mock(input_blocker=None, kv_control=self.service)
+        receiver._pull_raw_reqs.return_value = []
+        receiver._apply_mm_receiver.side_effect = list
+        broadcast = receiver._broadcast_reqs_across_ranks
+        receive = request_receiver.SchedulerRequestReceiver._recv_and_broadcast
+        broadcast.side_effect = lambda reqs, _: list(reqs)
+        ranks = Mock(pp_rank=0)
+        self.enterContext(patch.object(request_receiver, "get_parallel", lambda: ranks))
+        with patch.object(request_receiver.time, "monotonic", self.clock):
+            for rank in (0, 1):
+                ranks.tp_rank, self.service.tp_time = rank, None
+                assert receive(receiver, [object()]) == []
+                assert self.service.tp_time == 100
+                wire = broadcast.call_args.args[0]
+                broadcast.side_effect = lambda reqs, _, wire=wire: list(wire)
+        self.clock.assert_called_once()
+
+    def test_overlapping_pins_survive_split_and_session_close(self):
+        leaf = self.insert(range(20))
+        prefix = range(8)
+        for caller in ("router", "peer"):
+            assert self.submit("pin", prefix, caller=caller).status == "completed"
+        assert self.control.executor.protected_tokens == 8
+        self.insert((0, 1, 30, 31))
+        self.cache.open_radix_session("pin")
+        self.cache.release_radix_session("pin")
+        assert leaf.parent.component(ComponentType.FULL).pin_ref == 2
+        assert self.cache.evict(EvictParams(num_tokens=64)).num_tokens_evicted == 14
+        assert match_prefix(self.cache, prefix).device_prefix_len == 8
+        self.clock.return_value += 4
+        self.service.progress()
+        assert self.cache.evict(EvictParams(num_tokens=64)).num_tokens_evicted == 8
+
+    def test_pin_cap_renew_release_and_replay(self):
+        tokens = range(16)
+        self.insert(tokens)
+        self.insert(TOKENS)
+        pin = self.submit("pin", tokens, message="first")
+        assert self.submit("pin", claim_id="over").update.code == "capacity"
+        assert self.submit("pin", priority=1).status == "unsupported"
+        self.clock.return_value += 2
+        renew = {"mode": "renew", "revision": 2}
+        assert self.submit("pin", tokens, **renew).status == "completed"
+        assert self.service.next_deadline == 106
+        assert self.submit("pin", tokens, message="first").ref == pin.ref
+        self.submit("pin", tokens, mode="release", revision=3, ttl_seconds=None)
+        assert self.control.executor.protected_tokens == 0
+        assert self.submit("pin", tokens, **renew).update.code == "stale_revision"
+
+    def test_lazy_demote(self):
+        self.link()
+        self.insert((9, 10, 11, 12))
+        node = self.insert()
+        node.external_cache_stored = True
+        queued = SimpleNamespace(origin_input_ids=range(65))
+        self.control.executor.waiting_queue = [queued]
+        assert self.submit("pin").status == "completed"
+        assert self.submit("demote").status == "completed" and node.demoted
+        assert match_prefix(self.cache, TOKENS).device_prefix_len == 4
+        assert not node.demoted
+        self.submit("demote")
+        self.cache.evict(EvictParams(num_tokens=4))
+        assert match_prefix(self.cache, TOKENS).device_prefix_len == 0
+
+    def test_immediate_demote_ack(self):
+        store = self.link()
+        for success, tokens in ((False, TOKENS), (True, (5, 6, 7, 8))):
+            self.insert(tokens)
+            before = self.alloc.available_size()
+            result = self.submit("demote", tokens, reclaim_mode="immediate")
+            assert result.status == "running"
+            self.service.progress()
+            assert self.alloc.available_size() == before
+            store.completed_offloads.append(success)
+            self.service.progress()
+            done = self.control.registry.get(result.ref)
+            if success:
+                assert done.status == "completed" and done.public_result.reclaimed_scope
+                assert self.alloc.available_size() == before + 4
+            else:
+                assert done.update.code == "offload_failed"
+                assert match_prefix(self.cache, tokens).device_prefix_len == 4
+
+    def test_immediate_demote_blocked_reasons(self):
+        self.link()
+        for i, code in enumerate(("active_lock", "pinned", "structural_dependency")):
+            tokens = (i, i)
+            node = self.insert(tokens)
+            node.external_cache_stored = True
+            if code == "active_lock":
+                self.cache.inc_lock_ref(node.id)
+            elif code == "pinned":
+                self.submit("pin", tokens, caller="peer")
+            else:
+                self.insert((*tokens, 9, 9))
+            result = self.submit("demote", tokens, reclaim_mode="immediate")
+            assert result.status == "partial"
+            assert result.public_result.blocked_scope[0].code == code
+
+    def test_prefetch_backpressure_votes_and_hint(self):
+        store = self.link()
+        executor = self.control.executor
+        for local, peer in ((1, 65), (65, 1)):
+            executor.waiting_queue = [SimpleNamespace(origin_input_ids=range(local))]
+            vote = Mock(side_effect=lambda ready, peer=peer: ready and peer <= 64)
+            executor.all_shards_ready = vote
+            deferred = self.submit("prefetch")
+            assert deferred.status == "deferred"
+            assert deferred.update.code == "queue_pressure"
+            vote.assert_called_once_with(local <= 64)
+        store.prefetch_to_storage_memory.assert_not_called()
+        executor.all_shards_ready = self.service.all_shards_ready
+        executor.waiting_queue = []
+        self.insert()
+        with (
+            patch.object(self.alloc, "alloc", side_effect=AssertionError),
+            patch.object(self.cache, "inc_lock_ref", side_effect=AssertionError),
+        ):
+            refs = [self.submit("prefetch", (*TOKENS, 5, 6)).ref for _ in range(2)]
+            self.cache.linker._storage_hint_worker.shutdown()
+            self.service.progress()
+            for ref in refs:
+                receipt = self.control.registry.get(ref).public_result
+                assert receipt.hinted_scope and not receipt.ready_scope
+        store.prefetch_to_storage_memory.assert_called_once()
+
+    def test_lookahead_caps_whole_pages(self):
+        store = self.link()
+        linker, owner = self.cache.linker, self.control.executor
+        for rid, ratio in (("a", 0.08), ("b", 0.01), ("c", None)):
+            keys = [rid + str(i) for i in range(3)]
+            linker.hit_markers[rid] = ucl.ExternalCacheHitMarker(keys, 0)
+            hint = linker.prefetch_hit_to_storage_memory
+            assert all(hint(rid, max_pages=n) is None for n in (0, -1))
+            owner.max_prefetch_lookahead_ratio = ratio
+            owner.waiting_queue = [SimpleNamespace(rid=rid)]
+            owner.maybe_prefetch_queue_head()
+        linker._storage_hint_worker.shutdown()
+        calls = store.prefetch_to_storage_memory.call_args_list
+        tails = sorted(c.args[0][0].keys for c in calls)
+        assert tails == [["a0", "a1"], ["b0"], ["c0", "c1", "c2"]]
+
+    def test_mooncake_hint_options(self):
+        config = mooncake._make_storage_config()
+        config.extra_config["enable_ssd_prefetch"] = True
+        client = mooncake.FakeMooncakeDistributedStore
+        self.enterContext(patch.object(client, "instances", []))
+        modules = mooncake._fake_mooncake_modules(client)
+        try:
+            from mooncake.store import ExistOptions
+        except ImportError:
+            ExistOptions = type("ExistOptions", (), {})
+        modules["mooncake.store"].ExistOptions = ExistOptions
+        with patch.dict("sys.modules", modules):
+            store = MooncakeStore(config)
+        store._get_hybrid_page_component_keys = lambda keys, transfer: (keys, 1)
+        store.mem_pool_host = SimpleNamespace(kv_buffer=None)
+        store.store.batch_is_exist = Mock(return_value=[1, 0])
+        linker = object.__new__(direct.MooncakeDirectLinker)
+        linker.storage = store
+        linker.pool_group = SimpleNamespace(resolve_transfers=list)
+        transfer = PoolTransfer(name=PoolName.KV, keys=["a", "b"])
+        assert linker.prefetch_to_storage_memory([transfer]) == [1]
+        options = store.store.batch_is_exist.call_args.kwargs["options"]
+        assert isinstance(options, ExistOptions) and options.prefetch_to_memory
 
 
 if __name__ == "__main__":

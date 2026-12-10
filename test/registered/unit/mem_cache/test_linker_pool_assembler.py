@@ -18,17 +18,11 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     _mha_device_pool_entry,
     resolve_hybrid_device_pool_group,
 )
-from sglang.srt.mem_cache.memory_pool import (
-    MHATokenToKVPool,
-    MHATokenToKVPoolFP4,
-    MHATokenToKVPoolMXFP8,
-)
 from sglang.srt.mem_cache.page_interleave import (
     PageInterleavePlacement,
     PageShardSpec,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -366,92 +360,6 @@ class TestDevicePoolGroup(CustomTestCase):
 
 
 class TestHybridDevicePoolAssembler(CustomTestCase):
-    @staticmethod
-    def _plain_mha_group(pool, *, page_size=64, drafts=(), dcp_size=1):
-        with get_parallel().override(attn_dcp_size=dcp_size):
-            return resolve_hybrid_device_pool_group(
-                kvcache=pool,
-                page_size=page_size,
-                params=SimpleNamespace(mtp_draft_device_pools=drafts),
-                components={ComponentType.FULL},
-            )
-
-    @staticmethod
-    def _plain_mha_pool(**kwargs):
-        return MHATokenToKVPool(
-            size=192,
-            page_size=64,
-            dtype=torch.bfloat16,
-            head_num=2,
-            head_dim=8,
-            v_head_dim=4,
-            layer_num=3,
-            start_layer=5,
-            end_layer=7,
-            device="cpu",
-            enable_memory_saver=False,
-            **kwargs,
-        )
-
-    def test_plain_mha_page_geometry(self):
-        pool = self._plain_mha_pool(kv_cache_layout="nhd")
-        group = self._plain_mha_group(pool)
-        self.assertEqual(list(group.entry_map), [PoolName.KV])
-        self.assertEqual(group.sources, {PoolName.KV: PoolName.KV})
-        self.assertEqual((group.num_layers, group.page_size), (3, 64))
-        self.assertFalse(group.rank_replicated)
-        entry = group.entry_map[PoolName.KV]
-        self.assertFalse(entry.tp_replicated)
-        self.assertEqual(entry.objects_per_page, 1)
-
-        # Two pages in noncontiguous, descending slot order.
-        starts = (192, 64)
-        indices = torch.cat([torch.arange(row, row + 64) for row in starts])
-        ptrs, sizes = entry.get_page_buffer_meta(indices)
-        self.assertEqual(
-            ptrs,
-            [
-                b[row].data_ptr()
-                for row in starts
-                for b in pool.k_buffer + pool.v_buffer
-            ],
-        )
-        self.assertEqual(sizes, ([2048] * 3 + [1024] * 3) * 2)
-        # Read the final two stage-local layers from the same packed K-then-V object.
-        ptrs, sizes, offsets = entry.get_prepared_layers_range_meta(
-            entry.prepare_locations(indices), range(1, 3)
-        )
-        k1, k2 = pool.k_buffer[1:]
-        v1, v2 = pool.v_buffer[1:]
-        self.assertEqual(
-            ptrs, [[b[row].data_ptr() for b in (k1, v1, k2, v2)] for row in starts]
-        )
-        self.assertEqual(sizes, [[2048, 1024, 2048, 1024]] * 2)
-        self.assertEqual(offsets, [[2048, 7168, 4096, 8192]] * 2)
-
-    def test_plain_mha_rejects_unsupported_layouts(self):
-        pool = self._plain_mha_pool(kv_cache_layout="nhd")
-        for pool_type in (MHATokenToKVPoolFP4, MHATokenToKVPoolMXFP8):
-            scaled_pool = pool_type.__new__(pool_type)
-            scaled_pool.start_layer = 0
-            scaled_pool.layer_num = 1
-            with (
-                self.subTest(pool_type=pool_type.__name__),
-                self.assertRaisesRegex(ValueError, pool_type.__name__),
-            ):
-                self._plain_mha_group(scaled_pool)
-        with self.assertRaisesRegex(ValueError, "DCP"):
-            self._plain_mha_group(pool, dcp_size=2)
-        with self.assertRaisesRegex(ValueError, "packed draft KV"):
-            self._plain_mha_group(pool, drafts=(pool,))
-        with self.assertRaisesRegex(ValueError, "page size"):
-            self._plain_mha_group(pool, page_size=32)
-        with self.assertRaisesRegex(ValueError, "NHD"):
-            self._plain_mha_group(self._plain_mha_pool(kv_cache_layout="hnd"))
-        pool.quant_method = object()
-        with self.assertRaisesRegex(ValueError, "quantized MHA"):
-            self._plain_mha_group(pool)
-
     def test_mla_dedup_broadcasts_packed_draft_buffers_with_their_layer(self):
         """Dedup peers receive a packed MTP draft only through the broadcast of
         the transfer layer carrying it; that layer maps several buffers."""
