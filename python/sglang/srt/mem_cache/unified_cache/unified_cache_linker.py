@@ -1143,7 +1143,7 @@ class UnifiedCacheLinkerWrapper:
         )
 
     def prefetch_hit_to_storage_memory(
-        self, rid: str
+        self, rid: str, *, max_pages: int | None = None
     ) -> Future[list[int] | None] | None:
         """Reuse the lookup hashes without retaining a queued request on the worker."""
         if not self.cache_linker.supports_storage_memory_prefetch():
@@ -1151,7 +1151,9 @@ class UnifiedCacheLinkerWrapper:
         hit = self.hit_markers.get(rid)
         if hit is None or not hit.tail_hashes:
             return None
-        tail_hashes = tuple(hit.tail_hashes)
+        if max_pages is not None and max_pages <= 0:
+            return None
+        tail_hashes = tuple(hit.tail_hashes[:max_pages])
         return self._submit_storage_hint(
             ("hit", tail_hashes), self._run_storage_hit_hint, tail_hashes
         )

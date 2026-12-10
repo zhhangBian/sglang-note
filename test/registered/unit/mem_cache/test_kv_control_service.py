@@ -104,6 +104,10 @@ class TestKVControlService(KVCacheTestCase):
                 "max_prefetch_backlog_ratio",
                 (-0.1, 64.1, float("nan"), float("inf"), -float("inf")),
             ),
+            (
+                "max_prefetch_lookahead_ratio",
+                (-0.1, 0.0, 1.1, float("nan"), float("inf"), -float("inf")),
+            ),
             ("prefetch_lookahead_requests", (-1, 17, 1.5, None)),
         ):
             for value in values:
@@ -123,6 +127,7 @@ class TestKVControlService(KVCacheTestCase):
                 "namespace": "ns",
                 "cache_limits": {
                     "max_prefetch_backlog_ratio": None,
+                    "max_prefetch_lookahead_ratio": None,
                     "prefetch_lookahead_requests": 16,
                 },
             }
@@ -138,6 +143,7 @@ class TestKVControlService(KVCacheTestCase):
         rebound.maybe_prefetch_queue_head.assert_called_once_with()
         self.assertIs(rebound.waiting_queue, queue)
         self.assertIsNone(rebound.max_prefetch_backlog_ratio)
+        self.assertIsNone(rebound.max_prefetch_lookahead_ratio)
         self.assertEqual(rebound.prefetch_lookahead_requests, 16)
         self.assertFalse(service.has_pending)
         self.assertFalse(service.has_background_work)
@@ -150,6 +156,12 @@ class TestKVControlService(KVCacheTestCase):
         for value in (-0.1, 1.1, float("nan"), float("inf")):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 parse_config({"namespace": "ns", "max_pinned_gpu_ratio": value})
+
+    def test_valid_lookahead_ratios(self):
+        for ratio in (0.125, 1.0):
+            limits = {"max_prefetch_lookahead_ratio": ratio}
+            config = parse_config({"namespace": "ns", "cache_limits": limits})
+            self.assertEqual(config.cache_limits.max_prefetch_lookahead_ratio, ratio)
 
     def test_http_capabilities_submit_query_and_conflict(self):
         cache, service = self.make_owner()

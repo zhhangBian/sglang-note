@@ -135,6 +135,7 @@ class UnifiedCacheExecutor:
         self.max_hints = 4
         self.waiting_queue = ()
         self.max_prefetch_backlog_ratio: float | None = 1.0
+        self.max_prefetch_lookahead_ratio: float | None = 0.0625
         self.prefetch_lookahead_requests: int = 1
         self._lookahead_hinted: OrderedDict[str, None] = OrderedDict()
         self._lookahead_inflight: list[Future] = []
@@ -500,6 +501,16 @@ class UnifiedCacheExecutor:
     def _active_hints(self) -> int:
         return sum(isinstance(job, _Hint) for job in self._jobs.values())
 
+    def _max_lookahead_pages(self) -> int | None:
+        if self.max_prefetch_lookahead_ratio is None:
+            return None
+        capacity = self._gpu_kv_capacity_tokens()
+        if capacity <= 0:
+            return None
+        return max(
+            1, int(capacity * self.max_prefetch_lookahead_ratio) // self.core.page_size
+        )
+
     def maybe_prefetch_queue_head(self) -> None:
         if self.prefetch_lookahead_requests <= 0 or not self.waiting_queue:
             return
@@ -510,6 +521,7 @@ class UnifiedCacheExecutor:
             future for future in self._lookahead_inflight if not future.done()
         ]
         active_rpc = self._active_hints()
+        max_pages = self._max_lookahead_pages()
         for req in islice(self.waiting_queue, self.prefetch_lookahead_requests):
             if active_rpc + len(self._lookahead_inflight) >= self.max_hints:
                 break
@@ -517,7 +529,7 @@ class UnifiedCacheExecutor:
             if not rid or rid in self._lookahead_hinted:
                 continue
             try:
-                future = linker.prefetch_hit_to_storage_memory(rid)
+                future = linker.prefetch_hit_to_storage_memory(rid, max_pages=max_pages)
             except Exception:
                 logger.debug("Queue head storage hint failed", exc_info=True)
                 continue

@@ -43,6 +43,9 @@ class CacheLimits(Value):
     max_prefetch_backlog_ratio: (
         Annotated[float, msgspec.Meta(ge=0.0, le=64.0)] | None
     ) = 1.0
+    max_prefetch_lookahead_ratio: (
+        Annotated[float, msgspec.Meta(gt=0.0, le=1.0)] | None
+    ) = 0.0625
     prefetch_lookahead_requests: Annotated[int, msgspec.Meta(ge=0, le=16)] = 1
 
 
@@ -76,6 +79,9 @@ def parse_config(value):
     ratio = config.cache_limits.max_prefetch_backlog_ratio
     if ratio is not None and not math.isfinite(ratio):
         raise ValueError("max_prefetch_backlog_ratio must be finite")
+    ratio = config.cache_limits.max_prefetch_lookahead_ratio
+    if ratio is not None and not math.isfinite(ratio):
+        raise ValueError("max_prefetch_lookahead_ratio must be finite")
     config.cache_config()
     return config
 
@@ -305,6 +311,7 @@ class KVControlService:
         executor.max_hints = limits.max_concurrent_storage_hints
         executor.waiting_queue = self.waiting_queue
         executor.max_prefetch_backlog_ratio = limits.max_prefetch_backlog_ratio
+        executor.max_prefetch_lookahead_ratio = limits.max_prefetch_lookahead_ratio
         executor.prefetch_lookahead_requests = limits.prefetch_lookahead_requests
         executor.prepare_shards = self.prepare_shards
         executor.shard_values = self.shard_values

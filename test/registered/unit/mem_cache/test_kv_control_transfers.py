@@ -449,7 +449,7 @@ class TestKVControlTransfers(KVCacheTestCase):
         ):
             self.assertEqual(executor.prefetch_lookahead_requests, 1)
             service.progress()
-            promote.assert_called_once_with("cold")
+            promote.assert_called_once_with("cold", max_pages=2)
             promote.reset_mock()
             executor.prefetch_lookahead_requests = 0
             service.progress()
@@ -466,6 +466,35 @@ class TestKVControlTransfers(KVCacheTestCase):
             self.assertCountEqual(
                 [c.args[0][0].keys for c in hint.call_args_list], [["a"], ["c"]]
             )
+
+    def test_lookahead_caps_each_tail_in_whole_pages(self):
+        # The fixture has 64 GPU KV tokens and two tokens per page.
+        for ratio, expected in (
+            (0.08, ["a", "b"]),
+            (0.01, ["a"]),
+            (None, ["a", "b", "c"]),
+        ):
+            with self.subTest(ratio=ratio):
+                cache, service, store = self.make_linked()
+                executor = service.control.executor
+                executor.max_prefetch_lookahead_ratio = ratio
+                executor.waiting_queue = [SimpleNamespace(rid="head")]
+                marker = ExternalCacheHitMarker(["a", "b", "c"], 0)
+                cache.linker.hit_markers["head"] = marker
+                with (
+                    patch.object(
+                        store, "supports_storage_memory_prefetch", return_value=True
+                    ),
+                    patch.object(
+                        store,
+                        "prefetch_to_storage_memory",
+                        return_value=[len(expected)],
+                    ) as hint,
+                ):
+                    executor.maybe_prefetch_queue_head()
+                    cache.linker._storage_hint_worker.shutdown()
+                    self.assertEqual(hint.call_args.args[0][0].keys, expected)
+                    self.assertEqual(marker.tail_hashes, ["a", "b", "c"])
 
     def test_lookahead_shares_hint_budget_and_releases_completed_slots(self):
         cache, service, store = self.make_linked()
@@ -493,7 +522,7 @@ class TestKVControlTransfers(KVCacheTestCase):
             self.assertEqual(promote.call_count, 2)
             first.set_result([1])
             service.progress()
-            promote.assert_called_with("b")
+            promote.assert_called_with("b", max_pages=2)
             rpc.set_result([2])
             service.progress()
             self.assertFalse(service.has_background_work)
@@ -503,7 +532,7 @@ class TestKVControlTransfers(KVCacheTestCase):
         cache, _, store = self.make_linked()
         linker = cache.linker
         linker.hit_markers["empty"] = ExternalCacheHitMarker([], 0)
-        linker.hit_markers["a"] = ExternalCacheHitMarker(["x", "y"], 2)
+        linker.hit_markers["a"] = ExternalCacheHitMarker(["x", "y", "z"], 2)
         linker.hit_markers["b"] = ExternalCacheHitMarker(["x", "y"], 4)
         with (
             patch.object(store, "supports_storage_memory_prefetch", return_value=True),
@@ -511,7 +540,9 @@ class TestKVControlTransfers(KVCacheTestCase):
         ):
             self.assertIsNone(linker.prefetch_hit_to_storage_memory("missing"))
             self.assertIsNone(linker.prefetch_hit_to_storage_memory("empty"))
-            first = linker.prefetch_hit_to_storage_memory("a")
+            self.assertIsNone(linker.prefetch_hit_to_storage_memory("a", max_pages=0))
+            self.assertIsNone(linker.prefetch_hit_to_storage_memory("a", max_pages=-1))
+            first = linker.prefetch_hit_to_storage_memory("a", max_pages=2)
             self.assertEqual(first.result(timeout=5), [2])
             self.assertIs(linker.prefetch_hit_to_storage_memory("b"), first)
             hint.assert_called_once()
