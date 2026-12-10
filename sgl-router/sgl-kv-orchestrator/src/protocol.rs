@@ -49,7 +49,7 @@ pub enum Error {
 
 pub(crate) fn validate_action_payload(kind: &str, payload: &Value) -> Result<(), Error> {
     use Error::{InvalidPayload, Unsupported};
-    if !matches!(kind, "sglang.pin" | "sglang.prefetch" | "sglang.demote") {
+    if !matches!(kind, "sglang.pin" | "sglang.prefetch") {
         return Err(Unsupported);
     }
     let decode_error = |_| InvalidPayload;
@@ -70,9 +70,6 @@ pub(crate) fn validate_action_payload(kind: &str, payload: &Value) -> Result<(),
         {
             return Err(InvalidPayload);
         }
-        if pin.location.tier != "host" {
-            return Err(Unsupported);
-        }
         if (pin.mode == "release") != (pin.ttl_seconds.is_none() && pin.priority.is_none()) {
             return Err(InvalidPayload);
         }
@@ -88,25 +85,28 @@ pub(crate) fn validate_action_payload(kind: &str, payload: &Value) -> Result<(),
     {
         return Err(InvalidPayload);
     }
-    match (
-        kind,
-        transfer.source.tier.as_str(),
-        transfer.destination.tier.as_str(),
-    ) {
-        ("sglang.prefetch", "storage", "host") => Ok(()),
-        ("sglang.demote", "host", "storage") => Ok(()),
-        (_, "gpu", _) | (_, _, "gpu") => Err(Unsupported),
-        _ => Err(InvalidPayload),
-    }
+    Ok(())
 }
 
 fn valid_text(text: &str) -> bool {
     (1..=256).contains(&text.chars().count())
 }
 
+pub(crate) fn is_storage_tier(tier: &str) -> bool {
+    tier == "storage" || tier.starts_with("storage_")
+}
+
+pub(crate) fn valid_tier(tier: &str) -> bool {
+    tier.len() <= 256
+        && tier.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && tier
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
 fn validate_location(location: &Location) -> Result<(), Error> {
-    let storage = location.tier == "storage";
-    if !matches!(location.tier.as_str(), "gpu" | "host" | "storage")
+    let storage = is_storage_tier(&location.tier);
+    if !valid_tier(&location.tier)
         || (storage && location.engine_id.is_some())
         || (!storage && (location.backend.is_some() || location.backend_namespace.is_some()))
         || [
@@ -159,4 +159,35 @@ pub(crate) fn validate_prefix(target: &Value) -> Result<PrefixTarget, Error> {
         return Err(Error::InvalidPayload);
     }
     Ok(prefix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn prefetch_and_pin_tier_fields() {
+        let target = json!({"kind":"prefix","start_token":0,"end_token":1,"token_ids":[1],
+            "compatibility":{"namespace":"w","cache_salt":null,"layout_id":"full","page_size":1,
+            "components":["full"],"hash_scheme":HASH_SCHEME}});
+        let mut transfer = json!({"target":target,"destination":{"tier":"gpu","engine_id":"a"},
+            "source":{"tier":"storage_dram","backend":"store","backend_namespace":"pool"}});
+        let check = validate_action_payload;
+        let invalid = Err(Error::InvalidPayload);
+        assert_eq!(check("sglang.prefetch", &transfer), Ok(()));
+        transfer["source"]["engine_id"] = json!("a");
+        assert_eq!(check("sglang.prefetch", &transfer), invalid);
+        for location in [
+            json!({"tier":"gpu","engine_id":"a"}),
+            json!({"tier":"gpu","backend":"s"}),
+            json!({"tier":"gpu","backend_namespace":"s"}),
+            json!({"tier":"bad tier"}),
+        ] {
+            let pin = json!({"target":target,"location":location,"mode":"acquire","claim_id":"c","revision":1,"ttl_seconds":5});
+            assert_eq!(
+                check("sglang.pin", &pin).is_ok(),
+                location["engine_id"] == "a"
+            );
+        }
+    }
 }

@@ -3,7 +3,7 @@ use crate::{
     engine_job::Job,
     ingress::{KvContext, Message},
     models::{PrefixTarget, SessionIdentity},
-    protocol::{validate_action_payload, ACTION_VERSION, MAX_INTEGER, MAX_SCOPE_TOKENS},
+    protocol::{valid_tier, validate_action_payload, MAX_INTEGER, MAX_SCOPE_TOKENS},
     session_index::{Association, RequestIdentity, SessionIndex},
     OrchestrationConfig,
 };
@@ -21,6 +21,13 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::mpsc;
+
+const IDLE_CAPABILITY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const CAPABILITY_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+fn prefetch_backoff(poll_ms: u64) -> Duration {
+    Duration::from_millis(poll_ms.saturating_mul(4).clamp(100, 1000))
+}
 
 pub(crate) fn error(code: &str, reason: impl ToString) -> Value {
     json!({"success":false,"error":{"code":code,"reason":reason.to_string()}})
@@ -155,6 +162,7 @@ struct EventReceipt {
 
 #[derive(Default)]
 struct Owner {
+    prefetch_backoff_until: Option<Instant>,
     caps: Option<Capabilities>,
     available: bool,
     discovery: Option<Instant>,
@@ -278,10 +286,10 @@ impl Actor {
                 }
                 let discover = value["kind"] == "submit"
                     || value["kind"] == "session_event"
-                        && (matches!(
+                        && matches!(
                             value["event"].as_str(),
                             Some("request_observed" | "prepare" | "resume")
-                        ) || value["event"] == "tool_wait" && value["pressure"] == true);
+                        );
                 let new_intent = self.task(value).is_ok_and(|task| {
                     let id = value["message_id"]
                         .as_str()
@@ -305,7 +313,7 @@ impl Actor {
         };
         if !workers.iter().any(|url| self.caps(url).is_some()) {
             for url in &workers {
-                self.discover(url);
+                self.discover(url, Duration::from_millis(self.config.poll_ms));
             }
             if !self.discovery_ready(&workers) {
                 if self.pending.len() < self.config.queue_capacity {
@@ -375,8 +383,13 @@ impl Actor {
                         .is_ok()
                 });
                 self.changed_route(&task, &worker, observed_at);
-                if let Some(end) =
-                    prefetch_end.filter(|_| associated && observed_at.elapsed() < self.ttl())
+                let backed_off = self
+                    .owners
+                    .get(&worker)
+                    .and_then(|o| o.prefetch_backoff_until)
+                    .is_some_and(|until| Instant::now() < until);
+                if let Some(end) = prefetch_end
+                    .filter(|_| associated && !backed_off && observed_at.elapsed() < self.ttl())
                 {
                     let id = IntentId {
                         task,
@@ -386,7 +399,7 @@ impl Actor {
                         ),
                     };
                     let command = json!({"action":"sglang.prefetch", "worker_url":worker,
-                        "source":{"tier":"storage"}, "destination":{"tier":"host"}, "allow_partial":true,
+                        "allow_partial":true,
                         "target":{"kind":"request","request_id":request.request_id,"request_incarnation":request.incarnation}});
                     if let Err(reason) = self.submit(&command, &id, Some(end)) {
                         tracing::debug!(%reason, "request prefetch unavailable");
@@ -398,7 +411,7 @@ impl Actor {
         self.dispatch();
     }
 
-    fn discover(&mut self, url: &str) {
+    fn discover(&mut self, url: &str, interval: Duration) {
         if !self.owners.contains_key(url) && self.owners.len() >= self.config.max_workers {
             let Some(idle) = self
                 .owners
@@ -421,7 +434,7 @@ impl Actor {
         if owner.discovering
             || owner
                 .discovery
-                .is_some_and(|last| last.elapsed() < Duration::from_millis(self.config.poll_ms))
+                .is_some_and(|last| last.elapsed() < interval)
         {
             return;
         }
@@ -482,6 +495,9 @@ impl Actor {
                 owner.discovering = false;
                 owner.available = caps.is_ok();
                 if let Ok(caps) = caps {
+                    if owner.caps.as_ref().map(|c| &c.epoch) != Some(&caps.epoch) {
+                        owner.prefetch_backoff_until = None;
+                    }
                     for job in self.intents.values_mut().flat_map(|i| &mut i.jobs) {
                         if job.url == url && job.caps.epoch != caps.epoch {
                             job.mark_owner_lost();
@@ -501,6 +517,21 @@ impl Actor {
                 };
                 if current.owner_lost {
                     return;
+                }
+                if job.action == "sglang.prefetch" && job.done() {
+                    let update = &job.receipt["update"];
+                    if let Some(owner) = self.owners.get_mut(&job.url) {
+                        match (update["status"].as_str(), update["code"].as_str()) {
+                            (Some("deferred"), Some("queue_pressure" | "capacity")) => {
+                                owner.prefetch_backoff_until =
+                                    Some(Instant::now() + prefetch_backoff(self.config.poll_ms));
+                            }
+                            (Some("completed" | "partial"), _) => {
+                                owner.prefetch_backoff_until = None
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 let mut job = *job;
                 job.cancel_requested |= current.cancel_requested;
@@ -552,19 +583,32 @@ impl Actor {
 
     fn pump(&mut self) {
         self.reap(false);
-        let workers: BTreeSet<_> = self
-            .candidates(None)
-            .into_iter()
-            .chain(
-                self.intents
-                    .values()
-                    .flat_map(|i| &i.jobs)
-                    .filter(|j| !j.done())
-                    .map(|j| j.url.clone()),
-            )
+        let active: BTreeSet<_> = self
+            .intents
+            .values()
+            .flat_map(|i| &i.jobs)
+            .filter(|j| !j.done())
+            .map(|j| j.url.clone())
             .collect();
-        for url in workers {
-            self.discover(&url);
+        let interval = Duration::from_millis(self.config.poll_ms);
+        for url in self.candidates(None) {
+            if !active.contains(&url) {
+                let idle = if self.caps(&url).is_some() {
+                    CAPABILITY_REFRESH_INTERVAL
+                } else {
+                    IDLE_CAPABILITY_POLL_INTERVAL
+                };
+                self.discover(&url, interval.max(idle));
+            }
+        }
+        for url in active {
+            // Capabilities RPCs run on the Engine scheduler. Keep fast polls for discovery and recovery.
+            let retry = if self.caps(&url).is_some() {
+                interval.max(CAPABILITY_REFRESH_INTERVAL)
+            } else {
+                interval
+            };
+            self.discover(&url, retry);
         }
         self.dispatch();
     }
@@ -602,7 +646,10 @@ impl Actor {
         for (id, intent) in &mut self.intents {
             if &id.task == task {
                 for job in &mut intent.jobs {
-                    if job.action == "sglang.prefetch" && job.url != worker && !job.done() {
+                    if matches!(job.action.as_str(), "sglang.prefetch" | "sglang.pin")
+                        && job.url != worker
+                        && !job.done()
+                    {
                         job.cancel_requested = true;
                     }
                 }
@@ -636,17 +683,25 @@ impl Actor {
                 .iter()
                 .filter_map(|(url, owner)| {
                     let c = owner.caps.as_ref()?;
-                    Some(
-                        json!({"worker_url":url,"engine_id":c.engine_id,"engine_epoch":c.epoch,
-                    "cache_generation":c.generation,"discovery_available":owner.available}),
-                    )
+                    let mut entry = json!({
+                        "worker_url": url,
+                        "engine_id": c.engine_id,
+                        "engine_epoch": c.epoch,
+                        "cache_generation": c.generation,
+                        "discovery_available": owner.available,
+                    });
+                    if kind == "capabilities" && owner.available {
+                        entry["namespace"] = json!(c.compatibility.namespace);
+                        entry["public_protocol"] = c.public.as_ref().clone();
+                    }
+                    Some(entry)
                 })
                 .collect();
             return Ok(if kind == "feedback" {
                 json!({"owners":owners})
             } else {
                 json!({"enabled":true,"caller_id":self.config.caller_id,"engine_session_required":false,
-                    "lifecycle":"explicit","pin_tier":"host","owners":owners,
+                    "lifecycle":"explicit","owners":owners,
                     "dropped_route_events":self.dropped_routes.load(Ordering::Relaxed),
                     "index":format!("{:?}",self.index.usage())})
             });
@@ -803,7 +858,7 @@ impl Actor {
                     .map_err(index_error)?;
                 json!({"state":"request_unbound","task_state":"active"})
             }
-            "tool_wait" | "prepare" | "resume" => {
+            "prepare" | "resume" => {
                 if self
                     .index
                     .session_revision(task)
@@ -811,21 +866,10 @@ impl Actor {
                 {
                     return Err("stale lifecycle revision".into());
                 }
-                let data = if event == "tool_wait" && value["pressure"] != true {
-                    json!({"state":"skipped","reason":"pressure not asserted"})
-                } else {
-                    let (action, source, destination) = if event == "tool_wait" {
-                        ("sglang.demote", "host", "storage")
-                    } else {
-                        ("sglang.prefetch", "storage", "host")
-                    };
-                    let mut command = value.clone();
-                    command["action"] = json!(action);
-                    command["source"] = json!({"tier":source});
-                    command["destination"] = json!({"tier":destination});
-                    intent = true;
-                    self.submit(&command, key, None)?
-                };
+                let mut command = value.clone();
+                command["action"] = json!("sglang.prefetch");
+                intent = true;
+                let data = self.submit(&command, key, None)?;
                 self.index
                     .advance_revision(task, revision)
                     .map_err(index_error)?;
@@ -882,16 +926,28 @@ impl Actor {
         }
         let action = required_text(value, "action")?;
         let pin = action == "sglang.pin";
-        if !pin && !matches!(action, "sglang.prefetch" | "sglang.demote") {
+        if !pin && action != "sglang.prefetch" {
             return Err("unsupported action".into());
         }
         if pin {
             let claim = required_text(value, "claim_id")?;
-            if claim.is_empty()
-                || claim.len() > self.config.limits.max_identifier_bytes
-                || value["location"]["tier"].as_str().unwrap_or("host") != "host"
+            if claim.is_empty() || claim.len() > self.config.limits.max_identifier_bytes {
+                return Err("invalid PIN claim".into());
+            }
+        }
+        for &field in if pin {
+            &["location"][..]
+        } else {
+            &["source", "destination"]
+        } {
+            let location = &value[field];
+            if !location.is_null()
+                && (!location.is_object()
+                    || location
+                        .get("tier")
+                        .is_some_and(|tier| !tier.as_str().is_some_and(valid_tier)))
             {
-                return Err("invalid host PIN claim or location".into());
+                return Err(format!("invalid {field} location"));
             }
         }
 
@@ -903,8 +959,6 @@ impl Actor {
         if let Some((preferred, _)) = self.last_route.get(task) {
             workers.sort_by_key(|url| url != preferred);
         }
-        let source = value["source"]["tier"].as_str().unwrap_or("storage");
-        let destination = value["destination"]["tier"].as_str().unwrap_or("host");
         let deadline = Instant::now()
             + Duration::from_millis(
                 value["ttl_ms"]
@@ -954,33 +1008,24 @@ impl Actor {
                     .values()
                     .flat_map(|i| &i.jobs)
                     .find(|job| job.claim_id() == Some(claim) && !job.done())
-                    .map(|job| (&job.url, &job.caps.epoch))
             });
             let chosen = workers
                 .iter()
                 .filter_map(|url| self.caps(url).map(|caps| (url, caps)))
-                .find(|(url, caps)| {
-                    caps.compatible(&prefix)
-                        && if pin {
-                            existing_owner
-                                .is_none_or(|(owner, epoch)| owner == *url && epoch == &caps.epoch)
-                                && caps.public["actions"][action]
-                                    .as_array()
-                                    .is_some_and(|a| a.iter().any(|v| v == ACTION_VERSION))
-                                && (value["priority"].is_null()
-                                    || caps.public["pin_protections"].as_array().is_some_and(
-                                        |ps| {
-                                            ps.iter().any(|p| {
-                                                p["tier"] == "host"
-                                                    && p["condition"] == "eviction_priority"
-                                            })
-                                        },
-                                    ))
-                        } else {
-                            caps.path(action, source, destination)
-                        }
+                .find_map(|(url, caps)| {
+                    if !caps.compatible(&prefix)
+                        || existing_owner
+                            .is_some_and(|job| job.url != *url || job.caps.epoch != caps.epoch)
+                    {
+                        return None;
+                    }
+                    let pinned_tier =
+                        existing_owner.and_then(|job| job.payload["location"]["tier"].as_str());
+                    let payload =
+                        self.payload(value, &prefix, caps, claim.as_deref(), pinned_tier)?;
+                    Some((url, caps, payload))
                 });
-            let Some((url, caps)) = chosen else {
+            let Some((url, caps, payload)) = chosen else {
                 intent
                     .admission_gaps
                     .push("no healthy compatible executable worker".into());
@@ -992,8 +1037,6 @@ impl Actor {
                 .token_ids
                 .as_ref()
                 .map_or(0, |tokens| tokens.len() * size_of::<u32>());
-            let payload =
-                self.payload(value, &prefix, &caps, claim.as_deref(), source, destination);
             validate_action_payload(action, &payload).map_err(|e| format!("{e:?}"))?;
             self.job_counter += 1;
             let id = format!("router-{}-{}", self.instance, self.job_counter);
@@ -1017,29 +1060,46 @@ impl Actor {
         prefix: &PrefixTarget,
         caps: &Capabilities,
         claim: Option<&str>,
-        source: &str,
-        destination: &str,
-    ) -> Value {
+        pinned_tier: Option<&str>,
+    ) -> Option<Value> {
+        let location = |field: &str, tier: &str| {
+            let mut location = value[field].clone();
+            location["tier"] = json!(tier);
+            caps.bind_location(location)
+        };
         if let Some(claim_id) = claim {
-            let mut payload = json!({"target":prefix,"location":{"tier":"host","engine_id":caps.engine_id},
+            let requested = value["location"]["tier"].as_str();
+            if requested
+                .zip(pinned_tier)
+                .is_some_and(|(requested, pinned)| requested != pinned)
+            {
+                return None;
+            }
+            let tier = caps.pin_tier(
+                requested.or(pinned_tier),
+                &[
+                    (!value["ttl_seconds"].is_null()).then_some("eviction_exclusion"),
+                    (!value["priority"].is_null()).then_some("eviction_priority"),
+                    value["required_protection"].as_str(),
+                ],
+            )?;
+            let mut payload = json!({"target":prefix,"location":location("location",tier),
                 "mode":value["mode"],"claim_id":claim_id,"revision":value["revision"],"ttl_seconds":value["ttl_seconds"]});
             for field in ["priority", "required_protection"] {
                 if !value[field].is_null() {
                     payload[field] = value[field].clone();
                 }
             }
-            payload
+            Some(payload)
         } else {
-            let location = |field, tier| {
-                let location = &value[field];
-                caps.bind_location(if location.is_null() {
-                    json!({"tier":tier})
-                } else {
-                    location.clone()
-                })
-            };
-            json!({"target":prefix,"source":location("source",source),"destination":location("destination",destination),
-                "allow_partial":value["allow_partial"].as_bool().unwrap_or(false),"timeout_ms":self.config.operation_ttl_ms})
+            let (source, destination) = caps.prefetch_path(
+                value["source"]["tier"].as_str(),
+                value["destination"]["tier"].as_str(),
+            )?;
+            Some(
+                json!({"target":prefix,"source":location("source",source),"destination":location("destination",destination),
+                "allow_partial":value["allow_partial"].as_bool().unwrap_or(false),"timeout_ms":self.config.operation_ttl_ms}),
+            )
         }
     }
 
@@ -1085,3 +1145,18 @@ impl Actor {
             "operations":intent.jobs.iter().map(Job::view).collect::<Vec<_>>()})
     }
 }
+
+#[cfg(test)]
+pub(crate) fn test_config() -> OrchestrationConfig {
+    serde_json::from_value(
+        json!({"caller_id":"test","control_bearer":"test","queue_capacity":4,
+            "max_operations":8,"max_workers":1,"max_engine_bytes":8192,"rpc_timeout_ms":500,
+            "poll_ms":10,"operation_ttl_ms":2000,"limits":{"max_sessions":4,"max_branches":4,
+            "max_requests":4,"max_token_material_bytes":8192,"max_claims":4,"max_intents":4,
+            "max_identifier_bytes":128,"max_components":4}}),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+mod backoff_tests;

@@ -1,7 +1,7 @@
 //! Bounded Engine KV control HTTP adapter.
 use crate::{
     models::{Compatibility, PrefixTarget},
-    protocol::{validate_compatibility, ACTION_VERSION},
+    protocol::{is_storage_tier, valid_tier, validate_compatibility, ACTION_VERSION},
 };
 use bytes::BytesMut;
 use futures::StreamExt;
@@ -76,7 +76,7 @@ impl Capabilities {
         actual == expected
     }
     pub fn bind_location(&self, mut location: Value) -> Value {
-        if location["tier"] == "storage" {
+        if location["tier"].as_str().is_some_and(is_storage_tier) {
             location["backend"] = self.public["storage_backend"].clone();
             location["backend_namespace"] = self.public["backend_namespace"].clone();
         } else if location.is_object() {
@@ -84,16 +84,55 @@ impl Capabilities {
         }
         location
     }
-    pub fn path(&self, action: &str, source: &str, destination: &str) -> bool {
+    fn supports(&self, action: &str) -> bool {
         self.public["actions"][action]
             .as_array()
             .is_some_and(|a| a.iter().any(|v| v == ACTION_VERSION))
-            && self
-                .public
-                .get("transfer_paths")
-                .unwrap_or(&self.public["paths"])[action]
-                .as_array()
-                .is_some_and(|paths| paths.iter().any(|v| v == &json!([source, destination])))
+    }
+
+    pub fn prefetch_path(
+        &self,
+        source: Option<&str>,
+        destination: Option<&str>,
+    ) -> Option<(&str, &str)> {
+        if !self.supports("sglang.prefetch") {
+            return None;
+        }
+        self.public
+            .get("transfer_paths")
+            .unwrap_or(&self.public["paths"])["sglang.prefetch"]
+            .as_array()?
+            .iter()
+            .find_map(|path| {
+                let [src, dst] = path.as_array()?.as_slice() else {
+                    return None;
+                };
+                let (src, dst) = (src.as_str()?, dst.as_str()?);
+                (valid_tier(src)
+                    && valid_tier(dst)
+                    && source.is_none_or(|tier| tier == src)
+                    && destination.is_none_or(|tier| tier == dst))
+                .then_some((src, dst))
+            })
+    }
+
+    pub fn pin_tier(&self, requested: Option<&str>, conditions: &[Option<&str>]) -> Option<&str> {
+        if !self.supports("sglang.pin") {
+            return None;
+        }
+        let protections = self.public["pin_protections"].as_array()?;
+        protections.iter().find_map(|p| {
+            let tier = p["tier"].as_str()?;
+            (valid_tier(tier)
+                && p["condition"].is_string()
+                && requested.is_none_or(|requested| requested == tier)
+                && conditions.iter().flatten().all(|condition| {
+                    protections
+                        .iter()
+                        .any(|p| p["tier"] == tier && p["condition"] == *condition)
+                }))
+            .then_some(tier)
+        })
     }
 }
 #[derive(Clone)]
@@ -166,27 +205,41 @@ impl EngineClient {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    pub(crate) fn caps(mut public: Value) -> Capabilities {
+        public["prefix"] = json!({"layout_id":"full","page_size":1,
+            "components":["full"],"hash_scheme":crate::protocol::HASH_SCHEME});
+        let data = json!({"engine_id":"a","engine_epoch":"1","namespace":"weights","public_protocol":public});
+        Capabilities::parse(data).unwrap()
+    }
     #[test]
-    fn live_engine_owns_salt_transformation() {
-        let value = json!({"engine_id":"worker-a","engine_epoch":"epoch","namespace":"weights",
-            "cache_salt_encoding":r#"sha256 of compact UTF-8 JSON ["sglang.kv.weight.v1", namespace, original_salt_or_null]"#,
-            "public_protocol":{"prefix":{"layout_id":"full:p64","page_size":64,"components":["full"],"hash_scheme":"sglang.sha256.u32le.i64.v1"}}});
-        let caps = Capabilities::parse(value).unwrap();
-        let mut c = caps.compatibility.clone();
-        c.cache_salt = Some("raw-trial-salt".into());
-        let prefix = PrefixTarget {
-            kind: "prefix".into(),
-            compatibility: c,
-            start_token: 0,
-            end_token: 64,
-            token_ids: Some(vec![1; 64]),
-        };
-        assert!(caps.compatible(&prefix));
-        assert_eq!(
-            prefix.compatibility.cache_salt.as_deref(),
-            Some("raw-trial-salt")
-        );
+    fn match_advertised_path_version_and_pin_conditions() {
+        let prefetch = "sglang.prefetch";
+        for field in ["paths", "transfer_paths"] {
+            let mut public = json!({"actions":{prefetch:["1.0"],"sglang.pin":["1.0"]},
+                "pin_protections":[{"tier":"gpu","condition":"eviction_exclusion"},
+                {"tier":"host","condition":"eviction_priority"}]});
+            public[field] = json!({prefetch:[["storage_ssd","storage_dram"],["host","gpu"]]});
+            let mut unsupported = public.clone();
+            unsupported["actions"][prefetch] = json!(["2.0"]);
+            assert_eq!(caps(unsupported).prefetch_path(None, None), None);
+            let caps = caps(public);
+            let context = caps.context("router");
+            let cancel = caps.cancel(&context, &json!({"context":context}));
+            assert_eq!(cancel["ref"]["context"], context);
+            assert_eq!(cancel.get("context").is_some(), field == "transfer_paths");
+            let path = |s, d| caps.prefetch_path(s, d);
+            assert_eq!(path(None, None), Some(("storage_ssd", "storage_dram")));
+            assert_eq!(path(None, Some("gpu")), Some(("host", "gpu")));
+            assert_eq!(path(Some("storage_ssd"), Some("gpu")), None);
+            let priority = Some("eviction_priority");
+            assert_eq!(caps.pin_tier(None, &[priority]), Some("host"));
+            assert_eq!(caps.pin_tier(Some("gpu"), &[priority]), None);
+            assert_eq!(
+                caps.pin_tier(None, &[priority, Some("eviction_exclusion")]),
+                None
+            );
+        }
     }
 }
