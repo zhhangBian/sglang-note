@@ -79,6 +79,28 @@ def cli():
                     type=type(default) if default is not None else str,
                     help=f"default: {default!r}; env: {key.upper()}",
                 )
+    prep = sub.add_parser(
+        "prepare-dataset",
+        help="unpack Hugging Face AgentX traces.jsonl into a verified Weka pool",
+    )
+    prep.add_argument(
+        "--source",
+        type=Path,
+        required=True,
+        help="path to traces.jsonl or a downloaded HF dataset directory containing it",
+    )
+    prep.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="output pool directory (creates weka/*.json and manifest.json)",
+    )
+    prep.add_argument(
+        "--max-context-length",
+        type=int,
+        default=0,
+        help="optional max(in + out) token cap; 0 keeps all traces verbatim (default: 0)",
+    )
     sub.add_parser("summarize", help="print a Markdown comparison").add_argument(
         "run_dir", type=Path
     )
@@ -244,12 +266,90 @@ def devices(c, dry):
     return items
 
 
+def prepare_dataset(source, output, max_context_length=0):
+    src = source.expanduser().resolve()
+    jsonl = src / "traces.jsonl" if src.is_dir() else src
+    if not jsonl.is_file():
+        raise ValueError(f"Missing traces.jsonl at {jsonl}")
+    out = output.expanduser().resolve()
+    weka_dir = out / "weka"
+    if weka_dir.exists() and any(weka_dir.iterdir()):
+        raise ValueError(f"Output directory already populated: {weka_dir}")
+    weka_dir.mkdir(parents=True, exist_ok=True)
+    source_digest = hashlib.sha256()
+    accepted = {}
+    skipped = 0
+    total_requests = 0
+    subagent_groups = 0
+    peak_context = 0
+    with jsonl.open("rb") as stream:
+        for line_no, raw in enumerate(stream, 1):
+            source_digest.update(raw)
+            if not raw.strip():
+                continue
+            tree = json.loads(raw)
+            ident = tree["id"]
+            if ident in accepted:
+                raise ValueError(f"Duplicate tree id {ident!r} at line {line_no}")
+            tree_peak = 0
+            tree_reqs = 0
+            tree_subagents = 0
+            for item in tree["requests"]:
+                if item["type"] == "subagent":
+                    tree_subagents += 1
+                    for req in item["requests"]:
+                        tree_peak = max(tree_peak, req["in"] + req["out"])
+                        tree_reqs += 1
+                else:
+                    tree_peak = max(tree_peak, item["in"] + item["out"])
+                    tree_reqs += 1
+            if max_context_length > 0 and tree_peak > max_context_length:
+                skipped += 1
+                continue
+            filename = f"{ident}.json"
+            (weka_dir / filename).write_bytes(raw)
+            accepted[ident] = {
+                "file": filename,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "peak_context": tree_peak,
+                "requests": tree_reqs,
+            }
+            total_requests += tree_reqs
+            subagent_groups += tree_subagents
+            peak_context = max(peak_context, tree_peak)
+    if not accepted:
+        raise ValueError("No traces matched the selected criteria")
+    manifest = {
+        "source_file": str(jsonl),
+        "source_sha256": source_digest.hexdigest(),
+        "max_context_length": max_context_length or None,
+        "stats": {
+            "session_trees": len(accepted),
+            "skipped_trees": skipped,
+            "subagent_groups": subagent_groups,
+            "requests": total_requests,
+            "max_context": peak_context,
+        },
+        "accepted": accepted,
+    }
+    dump(out / "manifest.json", manifest)
+    print(json.dumps({"output": str(out), **manifest["stats"]}, indent=2))
+
+
 def budgets(c):
     pool = Path(c.dataset_dir)
-    manifest = json.loads((pool / "manifest.json").read_bytes())
+    manifest_path = pool / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes()) if manifest_path.is_file() else {}
+    weka_dir = pool / "weka" if (pool / "weka").is_dir() else pool
+    files = sorted(p for p in weka_dir.glob("*.json") if p.name != "manifest.json")
+    if not files and (pool / "traces.jsonl").is_file():
+        raise ValueError(
+            f"{pool} contains raw traces.jsonl without unpacked weka/*.json; run: "
+            f"python3 {Path(__file__).name} prepare-dataset --source {pool} --output {pool}-pool"
+        )
     index = {}
     digest = hashlib.sha256()
-    for path in sorted((pool / "weka").glob("*.json")):
+    for path in files:
         raw = path.read_bytes()
         fingerprint = hashlib.sha256(raw)
         digest.update(fingerprint.digest())
@@ -350,6 +450,9 @@ def run(c, pair):
 
 def main():
     args = cli()
+    if args.command == "prepare-dataset":
+        prepare_dataset(args.source, args.output, args.max_context_length)
+        return
     if args.command == "summarize":
         compare(args.run_dir)
         return

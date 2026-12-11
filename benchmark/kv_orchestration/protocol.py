@@ -168,7 +168,9 @@ def commands(c, run, ssd, pair, active, sock):
         "--custom-dataset-type",
         "weka_trace",
         "--input-file",
-        Path(c.dataset_dir) / "weka",
+        Path(c.dataset_dir) / "weka"
+        if (Path(c.dataset_dir) / "weka").is_dir()
+        else Path(c.dataset_dir),
         "--url",
         url(ROUTE),
         "--model",
@@ -393,7 +395,7 @@ def arm(c, run, ssd, pair, sock):
             {
                 "caller_id": "agentx",
                 "control_bearer": secrets.token_hex(24),
-                "queue_capacity": 256,
+                "queue_capacity": 512,
                 "max_operations": 4096,
                 "max_workers": c.num_workers,
                 "max_engine_bytes": 2097152,
@@ -404,7 +406,7 @@ def arm(c, run, ssd, pair, sock):
                     "max_sessions": 2048,
                     "max_branches": 4096,
                     "max_requests": 8192,
-                    "max_token_material_bytes": 268435456,
+                    "max_token_material_bytes": 536870912,
                     "max_claims": 2048,
                     "max_intents": 4096,
                     "max_identifier_bytes": 128,

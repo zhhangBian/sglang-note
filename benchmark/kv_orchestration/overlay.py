@@ -17,7 +17,17 @@ def create(dest, python_bin=sys.executable):
     dst = dest / "aiperf"
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))
     worker = dst / "workers/worker.py"
-    if "self._dataset_catch_up = DatasetConfigCatchUp(" not in worker.read_text():
+    worker_src = worker.read_text()
+    if (
+        "self._dataset_catch_up = DatasetConfigCatchUp(" not in worker_src
+        and "_retry_group_dataset_state_until_ready" not in worker_src
+    ):
+        patch_file = ROOT / "worker-readiness.patch"
+        if not patch_file.is_file():
+            raise RuntimeError(
+                "Installed AIPerf lacks worker dataset-readiness recovery; "
+                "install a current SemiAnalysisAI/agentx-harness build."
+            )
         subprocess.run(
             [
                 "patch",
@@ -26,7 +36,7 @@ def create(dest, python_bin=sys.executable):
                 "-F0",
                 str(worker),
                 "-i",
-                str(ROOT / "worker-readiness.patch"),
+                str(patch_file),
             ],
             check=True,
         )

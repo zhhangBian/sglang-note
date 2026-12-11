@@ -57,6 +57,8 @@ def read_arm(path):
     for stat in ("avg", "p50", "p95"):
         profile_row(f"TTFT {stat} (ms)", "time_to_first_token", stat, "ms")
     profile_row("TPOT p50 / AIPerf ITL (ms)", "inter_token_latency", "p50", "ms")
+    for stat in ("avg", "p50", "p95"):
+        profile_row(f"E2E {stat} (ms)", "request_latency", stat, "ms")
     profile_row(
         "AIPerf cached prompt tokens (%)",
         "overall_usage_prompt_cache_read_pct",
@@ -120,6 +122,16 @@ def read_arm(path):
         ),
     ]:
         metrics[label] = increments(*master, key)
+    mem_bytes = increments(*master, "mem_cache_hit_bytes_total")
+    ssd_bytes = increments(*master, "file_cache_hit_bytes_total")
+    gib = Decimal(1 << 30)
+    metrics["Master DRAM hit volume (GiB)"] = mem_bytes / gib if mem_bytes is not None else None
+    metrics["Master SSD hit volume (GiB)"] = ssd_bytes / gib if ssd_bytes is not None else None
+    metrics["Master SSD hit share (%)"] = (
+        ratio(ssd_bytes, mem_bytes + ssd_bytes, 100)
+        if None not in (mem_bytes, ssd_bytes)
+        else None
+    )
     if (path / "events.jsonl").exists():
         try:
             verify_replay(path)

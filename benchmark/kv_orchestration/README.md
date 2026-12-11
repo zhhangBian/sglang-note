@@ -1,107 +1,295 @@
-# AgentX KV cache orchestration benchmark
+# KV Cache Orchestration 实验指南（8×H100 · DeepSeek-V4-Flash FP4）
 
-## 快速开始（单分支一键克隆与测试）
+本目录提供可复现的端到端对比测试脚本，用于在单台 8×H100（80GB）节点上基于全量 **AgentX** 多轮会话数据集，对比 **Baseline** 与 **Orchestrated（KV 缓存编排）** 的延迟、吞吐与三级缓存（GPU HBM / Mooncake DRAM / NVMe SSD）读写表现。
 
-本目录随汇总分支 `feat/kv-orchestration-all-in-one` 提供，已同时包含：
-- Engine 通用 KV 控制面（[#57065](https://github.com/sgl-project/sglang/pull/57065)）
-- Engine Direct Linker + Session Radix Tree GPU `PIN` 与 Mooncake SSD `PREFETCH` 执行后端（[#54180](https://github.com/sgl-project/sglang/pull/54180)）
-- Router 能力驱动 KV 编排器 `sgl-kv-orchestrator`（[#54181](https://github.com/sgl-project/sglang/pull/54181)）
-- 本目录 `benchmark/kv_orchestration/` 模型可配置端到端压测脚本（在仓库内运行时自动识别 `--sglang-dir` 与 `sgl-router/target/release/sgl-router`）
+- **整合分支**：`https://github.com/zhhangBian/sglang-note`（分支 `feat/kv-orchestration-all-in-one`）
+- **包含内容**：Engine 控制面（PR `#57065`）+ Engine Linker 执行层（PR `#54180`）+ Router KV 编排器（PR `#54181`）+ 本评测脚本
+- **对比口径**：
+  - `baseline` 与 `orchestrated` 使用完全相同的模型权重、GPU 分配、Session Radix Cache、Mooncake Direct Linker（含 SSD offload）和 `cache_aware` 路由策略，各自启动独立的 Mooncake Master、metadata server、SGLang Engine 实例和 `sgl-router`。
+  - `orchestrated` 在此基础上启用 Router 编排：在请求进入等待队列前端时提前将 SSD 上的 KV 预取进 Mooncake DRAM（`sglang.prefetch`），并在非末轮请求完成后短暂保护 GPU 上的热 KV（`sglang.pin`，默认 2 秒，GPU 锁定比例上限 25%）。
+
+---
+
+## 1. 硬件与软件环境准备
+
+### 1.1 节点资源要求（单机 8×H100 80GB）
+
+| 项目 | 建议配置 | 说明 |
+|---|---|---|
+| GPU | 8× NVIDIA H100 80GB（单节点） | `2×TP4` 和 `1×TP8` 均占满 8 张卡 |
+| 主机内存（DRAM） | ≥ 384 GB 空闲 | 默认 8 个 rank × 12 GiB Mooncake DRAM（96 GiB）+ 8 × 16 GiB offload 缓冲区（128 GiB）+ 系统/进程内存 |
+| 本地 NVMe SSD | `SSD_DIR` 所在盘 ≥ 600 GB 空闲 | 每个写入 rank 上限 256 GiB；每次测试结束后脚本会自动清理 SSD 临时文件 |
+| 网络 | RDMA 网卡（默认 `mlx5_0`） | 无 RDMA 时可传 `--mooncake-protocol tcp` 回退 TCP |
+| 本地端口 | `28740–28745` 空闲 | Metadata(`28740`)、Master RPC(`28741`)、Master Metrics(`28742`)、Router(`28743`)、Engine(`28744+`) |
+
+### 1.2 拉取代码与构建组件
 
 ```bash
-# 1. 克隆汇总分支
-git clone -b feat/kv-orchestration-all-in-one https://github.com/zhhangBian/sglang-note.git
-cd sglang-note
+# 1. 拉取整合分支
+git clone -b feat/kv-orchestration-all-in-one \
+  https://github.com/zhhangBian/sglang-note.git /src/sglang
+cd /src/sglang
 
-# 2. 编译 Router release 二进制
+# 2. 编译带 KV 编排器的 sgl-router（脚本会自动识别 sgl-router/target/release/sgl-router）
 (cd sgl-router && cargo build --release --bin sgl-router)
 
-# 3. 先 dry-run 核对命令，再跑真实 Baseline vs Orchestrated 对比（DeepSeek 1xTP8 示例）
-bash benchmark/kv_orchestration/presets/deepseek_v3_1x8.sh dry-run \
-  --model-path /path/to/DeepSeek-Model \
-  --dataset-dir /path/to/agentx-pool \
-  --ssd-dir /mnt/nvme/kv-linker-ssd
+# 3. 确认 Engine Python 环境已安装 SGLang 依赖及 Mooncake >= 0.3.14
+#    （需包含支持 SSD offload 的 mooncake_master 及支持 ExistOptions.prefetch_to_memory 的 mooncake python 包）
+/opt/sglang-venv/bin/python -c "import mooncake.store as ms; o = ms.ExistOptions(); o.prefetch_to_memory = True; print('Mooncake OK')"
+which mooncake_master
 
-bash benchmark/kv_orchestration/presets/deepseek_v3_1x8.sh run \
-  --model-path /path/to/DeepSeek-Model \
-  --dataset-dir /path/to/agentx-pool \
-  --ssd-dir /mnt/nvme/kv-linker-ssd
+# 4. 安装 AgentX 客户端（AIPerf，建议使用独立 Python 3.12 venv）
+#    仓库：https://github.com/SemiAnalysisAI/agentx-harness
+#    安装后确认 aiperf 可执行文件位置，例如 /opt/agentx-venv/bin/aiperf
+/opt/agentx-venv/bin/aiperf --version
+```
 
-# 4. 生成 Baseline vs Orchestrated Markdown 对比汇总表
-python3 benchmark/kv_orchestration/run_bench.py summarize ./runs/<run-id>
+> 说明：脚本运行时会在输出目录下自动复制一份私有的 AIPerf overlay（不修改原 venv），用于注入生命周期事件记录、固定 cache-bust 前缀以及保留每轮真实输出 token 预算。请使用较新的 `SemiAnalysisAI/agentx-harness`（内置 `_retry_group_dataset_state_until_ready`）。
+
+---
+
+## 2. 下载模型与全量 AgentX 数据集
+
+### 2.1 下载模型：DeepSeek-V4-Flash（FP4）
+
+两套重点实验统一使用 **DeepSeek-V4-Flash（284B）FP4** 官方权重（权重体积约 160 GB）：
+
+```bash
+huggingface-cli download deepseek-ai/DeepSeek-V4-Flash \
+  --local-dir /models/DeepSeek-V4-Flash
+```
+
+确认 `/models/DeepSeek-V4-Flash/tokenizer.json` 存在（Router 分词必需）。如果使用 `deepseek-ai/DeepSeek-V4-Flash-0731`，直接将 `MODEL_PATH` 指向该目录即可。
+
+**DeepSeek-V4-Flash 在 H100 上运行的关键参数（已写入预设脚本）：**
+- `--page-size 256`：DeepSeek-V4 的 C128 压缩 KV 池强制要求 page size 为 256（不可改为 64）。
+- **不要指定 `--attention-backend fa3`**：留空由 SGLang 自动选择 `dsv4`。
+- `--extra-engine-args "--moe-runner-backend marlin"`：SGLang 官方 H100（SM90）FP4 权重推荐的 MoE 后端。
+- **不要开启 `--enable-hisparse`**：当前 Direct External Linker 不支持 HiSparse 池。
+- **不要开启投机解码（EAGLE / DSPARK）**：保证 KV 缓存命中与延迟对比纯净可控。
+
+### 2.2 下载并解包全量 AgentX 数据集
+
+官方全量 AgentX 会话数据由 SemiAnalysis 发布在 Hugging Face：
+
+- **推荐默认（256K 截断版，直接对应 `--context-length 262144`）**：
+  - 数据集：[`semianalysisai/cc-traces-weka-062126-256k`](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126-256k)
+  - 规模：**393 条完整会话树**、28,444 轮主对话、1,697 个子代理组、68,266 次请求（`traces.jsonl` 约 569 MB），所有单次请求严格满足 `input + output <= 256,000` tokens，在 256K 上下文下不会发生截断或上下文溢出。
+- **原始 1M 全量版（可选）**：
+  - 数据集：[`semianalysisai/cc-traces-weka-062126`](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126)（`traces.jsonl` 约 1.85 GB）。若下载此版本并在 256K 上下文下运行，解包时加上 `--max-context-length 262144` 即可按整棵树过滤（不修改任何条目内容）。
+
+Hugging Face 下载得到的是按行组织的 `traces.jsonl`，而 AIPerf 的 `--custom-dataset-type weka_trace` 需要每条会话一个 `.json` 文件（`weka/*.json`）。使用内置的 `prepare-dataset` 命令**逐字节无损解包**并生成校验清单：
+
+```bash
+# 1. 下载全量 AgentX 256K 数据集
+huggingface-cli download semianalysisai/cc-traces-weka-062126-256k \
+  --repo-type dataset \
+  --local-dir /data/agentx/cc-traces-weka-062126-256k
+
+# 2. 逐字节解包为 weka/*.json + manifest.json（不改动任何会话内容）
+python3 benchmark/kv_orchestration/run_bench.py prepare-dataset \
+  --source /data/agentx/cc-traces-weka-062126-256k \
+  --output /data/agentx/agentx-full-256k
+```
+
+> 备选：如果环境中只有精简的 61 棵会话树数据池（`development-qualified`，128K 上限），也可直接运行，但请在命令末尾覆盖 `--context-length 131072 --concurrency 61 --dram-gib-per-rank 8`。
+
+---
+
+## 3. 实验矩阵与配置设计（8×H100 80GB）
+
+重点运行以下 **2 组**实验（均在全量 393 会话数据集上测试，**总时长 20 分钟** = 前 3 分钟预热 + 后 17 分钟稳态统计窗口）：
+
+| 优先级 | 实验名称 | 预设脚本 | 拓扑与共享关系 | 并发 (`C`) | 时长 / 预热 | `--mem-fraction-static` | Mooncake DRAM（每 rank / 节点总计） | SSD 配额（每 rank） | 预期压力特征 |
+|---|---|---|---|---:|---|---:|---|---:|---|
+| **1（主实验）** | **`2×TP4` 双实例共享 Master** | `presets/deepseek_v4_flash_2x4.sh` | 2 个 TP4 Engine 共享 1 个 Mooncake Master 与 1 个 Router | **128** | **20m / 3m**（17m 稳态） | `0.85` | `12 GiB` / **96 GiB**（~82 GiB 触发淘汰） | `256 GiB` | 每卡权重 ~40–45 GB，单实例 GPU L1 KV 仅 ~20–25 GB，高并发下持续触发 GPU 淘汰、DRAM 淘汰与跨实例 SSD 共享读取 |
+| **2（主实验）** | **`1×TP8` 单实例大并发** | `presets/deepseek_v4_flash_1x8.sh` | 1 个 TP8 Engine + 1 个 Mooncake Master + 1 个 Router | **128** | **20m / 3m**（17m 稳态） | `0.80` | `12 GiB` / **96 GiB**（~82 GiB 触发淘汰） | `256 GiB` | 单卡权重 ~20–22 GB，适度收紧 GPU 静态显存比例以形成真实 L1→L2→L3 换入换出压力 |
+| 不适用 | `4×TP2` | — | — | — | — | — | — | — | **80GB H100 显存不足**：DeepSeek-V4-Flash FP4 权重按 TP2 切分后单卡仅权重就约 80 GB，无空间容纳 KV 缓存与激活值，无法启动 |
+| 参考 | `Qwen3-32B` `2×TP2` | `presets/qwen3_32b_2x2.sh` | 4×H100 2×TP2 共享 Master | 61 | 15m / 3m（12m 稳态） | `0.80` | `48 GiB` / 192 GiB | `160 GiB` | 4 卡小模型验证基准 |
+
+### 为什么这么配置缓存大小与并发？
+
+1. **DeepSeek-V4 的 KV 体积小且在 TP 内复用**：`DeepSeek-V4-Flash` 使用压缩稀疏注意力，每个 token 的 KV 体积明显小于常规 GQA 模型（约为 Qwen3-32B 的 1/5），且在 Direct Linker 中按 `rank_replicated=True` 仅由 TP rank 0 写出一份副本，不同 TP rank 与同 Master 下的多个实例共享同一份外部 KV。
+2. **必须让工作集真实溢出到 SSD 才能测出编排收益**：在 `C=128` 并发、256K 上下文下，活跃会话的工作集约为 180–320 GiB。如果把 Mooncake DRAM 配得过大（如 384 GiB），整个工作集都会留在内存中，几乎不触发 SSD 读盘；配成 **96 GiB 节点总 DRAM（12 GiB/rank × 8 ranks）** 后，活跃会话会持续在 GPU HBM → Mooncake DRAM → NVMe SSD 之间周转，贴近真实长程 Agent 生产负载。
+3. **20 分钟时长**：前 3 分钟（`--warmup-s 180`）完成冷启动、填满 GPU L1 与 Mooncake DRAM 并进入稳定淘汰期，后 17 分钟（`180s → 1200s`）作为 Prometheus 稳态统计窗口，能够充分覆盖长会话的多轮回访和子代理分支。
+
+---
+
+## 4. 一键执行步骤
+
+在仓库根目录 `/src/sglang` 执行以下命令（将路径与网卡地址替换为目标 H100 节点的实际值）：
+
+### 4.1 设置环境变量
+
+```bash
+cd /src/sglang
+
+export PYTHON_BIN=/opt/sglang-venv/bin/python
+export AIPERF_BIN=/opt/agentx-venv/bin/aiperf
+export MODEL_PATH=/models/DeepSeek-V4-Flash
+export DATASET_DIR=/data/agentx/agentx-full-256k
+export SSD_DIR=/mnt/nvme/kv-linker-ssd
+
+# RDMA 网卡与对应本机 IP（通过 ip addr / ibv_devinfo 查看）
+# 如果节点没有 RDMA，请改用：export MOONCAKE_PROTOCOL=tcp MOONCAKE_LOCAL_HOST=127.0.0.1 MOONCAKE_DEVICE=""
+export MOONCAKE_LOCAL_HOST=<本机RDMA网卡IP>
+export MOONCAKE_DEVICE=mlx5_0
+```
+
+> `SGLANG_DIR` 默认自动识别当前仓库根目录；`ROUTER_BIN` 默认自动识别 `sgl-router/target/release/sgl-router`；`MASTER_BIN` 默认查找 `mooncake_master`。如需显式指定，可额外 export `ROUTER_BIN`、`MASTER_BIN`、`OUTPUT_DIR`。
+
+### 4.2 先做命令预览（Dry-Run，不启动服务）
+
+```bash
+benchmark/kv_orchestration/presets/deepseek_v4_flash_2x4.sh dry-run --gpus 0,1,2,3,4,5,6,7
+benchmark/kv_orchestration/presets/deepseek_v4_flash_1x8.sh dry-run --gpus 0,1,2,3,4,5,6,7
+```
+
+检查输出的 JSON 中以下关键项是否正确：
+- Engine 参数包含 `--page-size 256`、`--context-length 262144`、`--trust-remote-code`、`--moe-runner-backend marlin`、`--enable-session-radix-cache`、`--enable-unified-cache-external-linker`，且**不包含** `--attention-backend fa3`。
+- `orchestrated` 组包含 `--kv-control-config`（Engine）和 `--kv-orchestration-config`（Router），`baseline` 组不包含这两项。
+- AIPerf 参数包含 `--concurrency 128`、`--benchmark-duration 1200`、`--max-context-length 262144`。
+
+### 4.3 运行实验 1：`2×TP4`（双实例共享 Master）
+
+```bash
+benchmark/kv_orchestration/presets/deepseek_v4_flash_2x4.sh run \
+  --gpus 0,1,2,3,4,5,6,7 \
+  --output-dir ./runs-dsv4-2x4
+```
+
+脚本会依次运行 `baseline` 和 `orchestrated` 两组，并在开头打印本次运行目录路径（例如 `./runs-dsv4-2x4/20261212-100000-xxxxxx`）。单组耗时约 25–30 分钟（含模型加载、预热、20 分钟回放和收尾），整对实验约 1 小时。
+
+完成后生成对比表：
+
+```bash
+python3 benchmark/kv_orchestration/run_bench.py summarize ./runs-dsv4-2x4/<RUN_ID>
+```
+
+### 4.4 运行实验 2：`1×TP8`
+
+```bash
+benchmark/kv_orchestration/presets/deepseek_v4_flash_1x8.sh run \
+  --gpus 0,1,2,3,4,5,6,7 \
+  --output-dir ./runs-dsv4-1x8
+```
+
+完成后生成对比表：
+
+```bash
+python3 benchmark/kv_orchestration/run_bench.py summarize ./runs-dsv4-1x8/<RUN_ID>
+```
+
+### 4.5 续跑与单项消融（可选）
+
+如果只先跑了 `baseline` 校验压力，或需要在同一个 `RUN_ID` 目录里追加消融组（如仅开 `prefetch` 或仅开 `pin`），使用 `--resume-run` 即可复用已完成的 `baseline`：
+
+```bash
+# 先单跑 baseline 检查压力
+benchmark/kv_orchestration/presets/deepseek_v4_flash_2x4.sh run \
+  --gpus 0,1,2,3,4,5,6,7 \
+  --arms baseline \
+  --output-dir ./runs-dsv4-2x4
+
+# 压力合适后，在同一个目录补跑 orchestrated
+benchmark/kv_orchestration/presets/deepseek_v4_flash_2x4.sh run \
+  --gpus 0,1,2,3,4,5,6,7 \
+  --resume-run ./runs-dsv4-2x4/<RUN_ID> \
+  --arms orchestrated
+
+# 可选：追加仅 prefetch 对照组
+benchmark/kv_orchestration/presets/deepseek_v4_flash_2x4.sh run \
+  --gpus 0,1,2,3,4,5,6,7 \
+  --resume-run ./runs-dsv4-2x4/<RUN_ID> \
+  --arms orchestrated-prefetch --actions prefetch
 ```
 
 ---
 
+## 5. Baseline 压力校验与调参指南（重要）
 
-这个包在一台 Linux GPU 节点上回放同一批 AgentX 会话，比较启用 KV 编排后请求延迟、吞吐和缓存读写的变化。每组实验都会启动独立的 Mooncake Master、metadata server、一组 SGLang Engine 和一个 sgl-router。所有 worker 共享本组的 Master。基线也使用 Session Radix Cache、Mooncake Linker、SSD offload 和相同的路由策略。默认的编排组通过 Router 预取 SSD 上的 KV 到 DRAM，并在成功的非末轮请求后将 GPU 上的 KV 保护 2 秒。
+每组实验跑完后，**先检查 `summarize` 输出表中的 `baseline` 列**，确认测试确实运行在有代表性的多级缓存压力区：
 
-## 运行环境
+| 检查项 | 理想区间 | 如果不达标怎么调 |
+|---|---|---|
+| **`Master SSD hit share (%)`**（SSD 命中字节占 DRAM+SSD 总命中字节的比例） | **35% – 75%** | **< 20%**：说明工作集基本留在 DRAM 里，压力偏轻 → 将 `--dram-gib-per-rank` 从 `12` 降到 `8`（总 DRAM 64 GiB），或将 `--concurrency` 提高到 `160`–`192`。<br>**> 85%** 且延迟剧烈抖动或出现大量错误：说明 DRAM 过小 → 将 `--dram-gib-per-rank` 提高到 `16`–`24`（总 DRAM 128–192 GiB），或将 `--concurrency` 降到 `96`。 |
+| **`Linker fwd_wait (rank-seconds)`** 与 **`Master DRAM evicted keys`** | 均明显 `> 0` | 若两者接近 0，说明请求几乎全命中 GPU L1，没有触发外部缓存周转 → 适当提高 `--concurrency`（如 `160`）或降低 `--mem-fraction-static`（如 `1×TP8` 降到 `0.75`）。 |
+| **`Request errors`** 与 **`cleanup.json`** | `Request errors = 0`，`live_group_members = []`，`ports_released = true`，`ssd_removed = true` | 若出现超时或 `Context overflow`，检查 `engine*.log`、`master.log`、`router.log` 和 `aiperf.log`；确认使用的是 `cc-traces-weka-062126-256k` 且 `--context-length 262144`。 |
 
-- 在集群调度器分配的**同一台节点**上启动脚本。每个 worker 加载一个模型副本，使用连续分配给它的 `tp_size` 张卡。比如 `--gpus 4,6,5,7 --num-workers 2 --tp-size 2` 会分成 `4,6` 和 `5,7` 两组。各组的 GPU 显存都须能容纳模型分片、KV cache 和运行时缓冲区。
-- Engine 须支持 `--enable-unified-cache-external-linker`、Mooncake 和 `--kv-control-config`；Router 须支持 `--kv-orchestration-config`。可用参考实验的 SGLang Engine `1bddfadf7e` 和 Router `8039f4cf3b` 核对接口。选用其他模型时，Engine、GPU 和 attention backend 也须支持该模型的注意力实现及权重格式。
-- 在 Engine 的 Python 环境中安装匹配的 SGLang、CUDA kernels 和 Mooncake（参考实验使用 0.3.14），并提供支持 SSD offload 的 `mooncake_master`。如果从源码加载 SGLang，传入包含 `python/sglang/` 的仓库根目录。端口 28740–28743 和从 28744 起每个 worker 对应的一个端口须空闲。
-- 客户端使用 [AgentX harness](https://github.com/SemiAnalysisAI/agentx-harness/tree/18015a2d77a6077bee9750c6929a889d52c7df54) 的 AIPerf。可用 Python 3.12 安装这个版本。运行时会复制该安装中的 AIPerf，用 GNU `patch` 应用 worker 的数据就绪修复，再加入生命周期记录、固定 cache-bust 标记和原始输出预算。源码不匹配时会停止。客户端与 Engine 使用不同 venv 时，指定 `--aiperf-bin /path/to/client-venv/bin/aiperf`；overlay 和 observer 会使用它同目录的 `python`。
-- 准备本地模型目录（含完整权重、配置、`tokenizer.json`）和 AgentX 数据池（含 `manifest.json`、`weka/*.json`）。启动时会从每棵会话树提取每轮的输出预算。若 manifest 有 `accepted` 字段，启动器也会校验树集合、文件名及其中记录的 SHA-256。换 tokenizer 后，请检查回放导出的 context overflow 和请求错误。
+> 注意：**`baseline` 和 `orchestrated` 必须使用完全相同的压力参数**。如果调整了 `--dram-gib-per-rank`、`--concurrency` 或 `--mem-fraction-static`，请新建一次配对运行，不要拿不同参数下的结果直接对比。
 
-## 配置与启动
+---
 
-在本目录执行以下命令，把示例路径换成本机路径：
+## 6. 指标口径说明
+
+`run_bench.py summarize <RUN_DIR>` 会直接输出 Markdown 对比表，指标来源分为两部分：
+
+1. **客户端整段回放指标（来自 AIPerf `profile_export_aiperf.json`）**：
+   - `Requests/s`、`Output tokens/s`：整体请求吞吐与生成 token 吞吐。
+   - `TTFT avg / p50 / p95 (ms)`：首字延迟（衡量预取与缓存命中对 Prefill 阶段的直接加速）。
+   - `TPOT p50 / AIPerf ITL (ms)` 与 `TPOT avg / engine (ms)`：Decode 阶段每输出 token 延迟（衡量同步读 SSD 停顿减少对解码节奏的改善）。
+   - `E2E avg / p50 / p95 (ms)`：端到端请求延迟。
+   - `Request errors`：失败请求数（正常应为 `0`）。
+2. **服务端稳态窗口指标（来自 `start-*.prom` 与 `stop-*.prom` 之差，默认 `180s → 1200s` 共 17 分钟）**：
+   - `Prompt tokens`、`Generated tokens`：稳态窗口内所有 worker 合计处理的输入/输出 token 总量。
+   - `Linker fwd_wait (rank-seconds)` / `avg (s/event)`：Engine 前向路径等待外部缓存加载的累计耗时与单次均值。
+   - `Linker offload (rank-seconds)` / `avg (s/event)`：GPU 异步写回外部缓存的累计耗时与单次均值。
+   - `Device cache hit rate (%)` / `Engine cached prompt tokens (%)`：GPU L1 命中率与 Engine 总前缀缓存命中率。
+   - `Master DRAM hits` / `Master SSD hits` / `Master DRAM/SSD hit volume (GiB)` / `Master SSD hit share (%)`：Mooncake DRAM 与 SSD 命中次数、数据量与 SSD 占比。
+   - `Master eviction events` / `Master DRAM evicted keys` / `Master SSD replica eviction requests`：缓存淘汰统计。
+
+表中相对变化均以 `baseline` 为分母，命中率/占比指标以百分点（`pp`）表示。
+
+---
+
+## 7. 参数覆盖与 JSON 配置
+
+所有运行参数可通过 `python3 benchmark/kv_orchestration/run_bench.py run --help` 查看，支持 CLI 参数、同名大写环境变量、JSON 配置文件三种方式设置（优先级：CLI > 环境变量 > JSON 配置 > 默认值）。
+
+也可以使用 JSON 配置文件直接启动：
 
 ```bash
-export PYTHON_BIN=/opt/sglang-venv/bin/python
-export AIPERF_BIN=/opt/agentx-venv/bin/aiperf
-export ROUTER_BIN=/opt/sgl-router/bin/sgl-router
-export SGLANG_DIR=/src/sglang
-export DATASET_DIR=/data/agentx/development-qualified
-export SSD_DIR=/mnt/nvme/kv-linker-ssd
-export MOONCAKE_LOCAL_HOST=10.0.0.12
-export MOONCAKE_DEVICE=mlx5_0
-
-# Qwen3-32B: two BF16 replicas, TP2, YaRN 128K, concurrency 61
-export MODEL_PATH=/models/Qwen3-32B
-presets/qwen3_32b_2x2.sh dry-run --gpus 0,1,2,3
-presets/qwen3_32b_2x2.sh run --gpus 0,1,2,3
-
-# DeepSeek: one TP8 replica or two TP4 replicas on the same eight GPUs
-export MODEL_PATH=/models/DeepSeek-V3
-presets/deepseek_v3_1x8.sh dry-run --gpus 0,1,2,3,4,5,6,7
-presets/deepseek_v3_1x8.sh run --gpus 0,1,2,3,4,5,6,7
-presets/deepseek_v3_2x4.sh run --gpus 0,1,2,3,4,5,6,7
-```
-
-DeepSeek 预设使用原生 128K 上下文、`--dtype auto` 和 `--trust-remote-code`，保留权重配置中的量化设置。使用 V4 或 R1 时，将 `MODEL_PATH` 指向相应的 checkpoint。预设显式选择 FA3；可在脚本末尾追加 `--attention-backend flashmla` 或 `--attention-backend ''`（由 SGLang 选择）。128K 指 131072 tokens。每个预设默认执行 `dry-run`，输出由 argv 数组和环境变量组成的 JSON。如果本机没有足够多的卡，可以给 dry-run 显式传入目标节点的 GPU 编号来预览命令。
-
-`run` 和 `dry-run` 的选项、默认值可用 `python3 run_bench.py run --help` 查看。每个选项均可通过 CLI、同名大写环境变量或 JSON 配置设置，优先级依次降低。例如 `--tp-size` 对应 `TP_SIZE` 和 JSON 键 `tp_size`。省略 GPU 列表时，启动器按照 `CUDA_VISIBLE_DEVICES` 的顺序选卡；没有设置掩码时会查询 `nvidia-smi`。实际运行会排除已有计算进程的 GPU。
-
-```bash
-cat > bench.json <<'JSON'
+cat > dsv4_2x4.json <<'JSON'
 {
-  "model_path": "/models/DeepSeek-R1",
-  "dataset_dir": "/data/agentx/development-qualified",
-  "num_workers": 1,
-  "tp_size": 8,
+  "model_path": "/models/DeepSeek-V4-Flash",
+  "dataset_dir": "/data/agentx/agentx-full-256k",
+  "num_workers": 2,
+  "tp_size": 4,
+  "dtype": "auto",
   "trust_remote_code": true,
-  "mooncake_protocol": "tcp",
-  "mooncake_local_host": "127.0.0.1",
-  "mooncake_device": "",
-  "ssd_dir": "/mnt/nvme/kv-linker-ssd"
+  "page_size": 256,
+  "context_length": 262144,
+  "mem_fraction_static": 0.85,
+  "dram_gib_per_rank": 12,
+  "ssd_gib_per_rank": 256,
+  "concurrency": 128,
+  "duration_s": 1200,
+  "warmup_s": 180,
+  "mooncake_protocol": "rdma",
+  "mooncake_local_host": "10.0.0.12",
+  "mooncake_device": "mlx5_0",
+  "ssd_dir": "/mnt/nvme/kv-linker-ssd",
+  "extra_engine_args": "--moe-runner-backend marlin"
 }
 JSON
-# Start a fresh shell or unset conflicting environment overrides.
-python3 run_bench.py dry-run --config bench.json
-python3 run_bench.py run --config bench.json --output-dir ./runs
-python3 run_bench.py summarize ./runs/RUN_ID
-python3 run_bench.py run --config bench.json --resume-run ./runs/RUN_ID \
-  --arms orchestrated-pin --actions pin
+
+python3 benchmark/kv_orchestration/run_bench.py dry-run --config dsv4_2x4.json
+python3 benchmark/kv_orchestration/run_bench.py run --config dsv4_2x4.json --output-dir ./runs-dsv4-2x4
 ```
 
-默认使用 RDMA、设备 `mlx5_0` 和自动检测到的非回环 IPv4；有多块网卡时应指定 RDMA 网卡对应的本机地址。TCP 默认使用回环地址和空设备名。每个 rank 默认贡献 48 GiB DRAM，每个 SSD 写入 rank 的逻辑和物理容量上限均为 160 GiB。请在本地 NVMe 上为所有写入 rank 预留空间，并在主机内存预算中计入每个写入 rank 的 16 GiB offload buffer。worker 的 SSD 目录彼此独立。回放前会校验 Master 中已注册 segment 的容量和数量（至少每个 worker 一个），并确认每个 worker 已创建 rank 目录。MLA 的 KV 在 TP rank 间复制时，可由每个 worker 的 rank 0 单独写 SSD。
+---
 
-`--json-model-override-args` 和 `--kv-control-cache-limits` 接受 JSON 对象，`--extra-engine-args='--flag value'` 会按 shell 引号规则拆成独立参数。每次运行会打印新目录的位置，组内保留启动参数、日志、生命周期事件和指标。续跑本包创建的目录时，请沿用原模型、数据、GPU 和回放参数，给新组取一个以 `orchestrated` 开头的名字。已有组（含失败记录）会保留。
+## 8. 实验结果回收清单
 
-## 指标
+跑完 `2×TP4` 和 `1×TP8` 后，请提供以下内容用于汇总与分析：
 
-AIPerf 的吞吐、TTFT、ITL p50 和客户端缓存命中率来自整次 profile 导出。Engine 和 Master 使用两次 Prometheus 快照之差：默认从 profiling 第 180 秒到第 900 秒，共 12 分钟。多 worker 的 prompt 和 generation token 数直接求和；Engine 平均 TPOT 用各 worker 的耗时增量总和除以样本数增量总和。Linker 的累计时间按 rank 求和，多个 rank 同时等待时可能超过墙钟时间；表中另列每个事件的平均耗时。
-
-Engine 缓存命中率按已缓存的 prompt tokens 占比计算，device 行只统计 GPU 命中。Master 的 DRAM/SSD hits 统计副本查询命中次数。淘汰操作数、被淘汰的 key 数和 SSD 副本淘汰请求数各占一行。每个 `orchestrated*` 组单独与 baseline 比较，数值变化以 baseline 为分母，命中率变化用百分点（pp）。缺少指标或相对变化的分母为零时显示 `—`。表中也列出 AIPerf 请求错误数。若归档中保留了生命周期日志，汇总器会核对请求派发、完成、导出和清理记录，并标出不完整的实验。
+1. 两组实验各自的 `run_bench.py summarize <RUN_DIR>` 完整 Markdown 输出。
+2. 每个 `RUN_DIR` 下的核心轻量文件（无需打包庞大的 `overlay/`、`mmap/` 或原始日志，除非排错）：
+   - `settings.json`
+   - `baseline/` 和 `orchestrated/` 各自的：
+     - `launch.json`
+     - `cleanup.json`
+     - `counter-times.json`
+     - `start-*.prom`、`stop-*.prom`、`registered-master.prom`
+     - `profile/profile_export_aiperf.json`
+     - 若有异常，请附带对应组的 `engine*.log`、`master.log`、`router.log`、`aiperf.log`。
