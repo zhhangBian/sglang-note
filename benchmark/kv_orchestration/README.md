@@ -234,6 +234,7 @@ benchmark/kv_orchestration/presets/deepseek_v4_flash_2x4.sh run \
 
 - `Window requests/s` 按采样窗口内成功完成的请求数计算。`Window TTFT` 统计窗口内发起且成功的请求，跟踪到收尾结束。窗口边界取自 `counter-times.json`。
 - `Router cache candidates (%)` 是缓存候选路由决策占比。可结合 GPU 事件数、连续轮次落在同一 worker 的比例、TP0 的输入处理时间和排队时间排查退化。
+- `Storage hints submitted` 统计各 rank 交给后台执行的预取提示，`shared` 统计复用已有提示的次数。历史记录没有这些计数器时，表中显示 `—`。
 - PIN 统计按窗口内提交的消息 ID 去重。只有观察到 `protection_active` 才算确认生效。
 - 每组的 `launch.json` 保存 UUID 分配和 Engine 的数字设备序号。启用编排时，`capabilities.json` 保存每个 worker 的能力。
 

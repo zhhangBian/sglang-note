@@ -177,6 +177,10 @@ def read_arm(path):
     metrics["GPU blocks stored (events)"] = increments(
         *router, "sgl_router_kv_events_total", 'event="block_stored",medium="GPU"'
     )
+    for outcome in ("submitted", "shared"):
+        metrics[f"Storage hints {outcome} (all ranks)"] = engine(
+            "linker_storage_hints_total", f'outcome="{outcome}"'
+        )
     metrics["Engine control POSTs"] = (
         engine("http_requests_total", 'endpoint="/v1/kv/control"') or 0
     )
