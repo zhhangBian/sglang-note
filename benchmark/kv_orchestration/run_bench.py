@@ -200,17 +200,26 @@ def resolve(args):
         re.fullmatch(r"baseline|orchestrated[\w.-]*", a) for a in c.arms
     ):
         raise ValueError("Use distinct baseline or orchestrated* arm names")
-    if c.actions not in ("pin_prefetch", "pin", "prefetch", "none", "queue_prefetch"):
+    if c.actions not in (
+        "pin_prefetch",
+        "pin",
+        "prefetch",
+        "none",
+        "queue_prefetch",
+        "both_prefetch",
+    ):
         raise ValueError("Unknown lifecycle action mode")
     limits = json.loads(c.kv_control_cache_limits or "{}")
-    if c.actions not in ("pin_prefetch", "queue_prefetch"):
+    if c.actions in ("pin", "pin_prefetch"):
+        limits.setdefault("pin_handoff_timeout_s", 30)
+    if c.actions not in ("pin_prefetch", "queue_prefetch", "both_prefetch"):
         if limits.get("prefetch_lookahead_requests"):
-            raise ValueError("Queue lookahead requires pin_prefetch or queue_prefetch")
+            raise ValueError("This action mode disables queue lookahead")
         limits["prefetch_lookahead_requests"] = 0
-    elif c.actions == "queue_prefetch" and not limits.get(
+    elif c.actions in ("queue_prefetch", "both_prefetch") and not limits.get(
         "prefetch_lookahead_requests", 1
     ):
-        raise ValueError("queue_prefetch requires positive lookahead")
+        raise ValueError(f"{c.actions} requires positive lookahead")
     c.kv_control_cache_limits = json.dumps(limits, sort_keys=True)
     c.python_bin = binary(c.python_bin)
     sibling = Path(c.python_bin).with_name("aiperf")

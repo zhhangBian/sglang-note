@@ -6,7 +6,7 @@
 - **包含内容**：Engine 控制面（PR `#57065`）+ Engine Linker 执行层（PR `#54180`）+ Router KV 编排器（PR `#54181`）+ 本评测脚本
 - **对比口径**：
   - `baseline` 与 `orchestrated` 使用完全相同的模型权重、GPU 分配、Session Radix Cache、Mooncake Direct Linker（含 SSD offload）和 `cache_aware` 路由策略，各自启动独立的 Mooncake Master、metadata server、SGLang Engine 实例和 `sgl-router`。
-  - `orchestrated` 默认启用 Router 请求预取、Engine 队首预取和 GPU PIN（默认 2 秒，锁定比例上限 25%）。预取向 Mooncake 提交 SSD 到 DRAM 的提升提示，实际完成量以 Master 计数器为准。
+  - `orchestrated` 默认启用 Router 请求预取、Engine 队首预取和 GPU PIN（租期 2 秒，锁定比例上限 25%）。预取向 Mooncake 提交 SSD 到 DRAM 的提升提示，实际完成量以 Master 计数器为准。
 
 ---
 
@@ -190,7 +190,12 @@ python3 benchmark/kv_orchestration/run_bench.py summarize ./runs-dsv4-1x8/<RUN_I
 | `pin` | 关 | 关 | 开 |
 | `prefetch` | 开 | 关 | 关 |
 | `queue_prefetch` | 关 | 开 | 关 |
+| `both_prefetch` | 开 | 开 | 关 |
 | `pin_prefetch`（默认） | 开 | 开 | 开 |
+
+`pin` 和 `pin_prefetch` 在本评测中默认允许排队请求接手 PIN。租约到期时，若同一 worker 的等待队列里已有相同缓存命名空间、相同前缀的请求，Engine 会保留引用，直到该请求离队或再过 30 秒。原租约按时失效，显式释放不会触发交接。Engine 独立运行时默认关闭交接。用 `--kv-control-cache-limits '{"pin_handoff_timeout_s":0}'` 可在评测中关闭它。
+
+建议在 1×TP8 上依次比较 `baseline`、`none`、`pin` 和默认组合。`none` 保留编排服务，关闭会话动作和预取。若需区分两路预取的贡献，再比较 `prefetch`、`queue_prefetch` 和 `both_prefetch`。
 
 ```bash
 # 先单跑 baseline 检查压力
@@ -198,6 +203,9 @@ benchmark/kv_orchestration/presets/deepseek_v4_flash_2x4.sh run \
   --gpus 0,1,2,3,4,5,6,7 \
   --arms baseline \
   --output-dir ./runs-dsv4-2x4
+
+# 只跑了 baseline 也能查看压力指标
+python3 benchmark/kv_orchestration/run_bench.py summarize ./runs-dsv4-2x4/<RUN_ID>
 
 # 压力合适后，在同一个目录补跑 orchestrated
 benchmark/kv_orchestration/presets/deepseek_v4_flash_2x4.sh run \
@@ -235,6 +243,8 @@ benchmark/kv_orchestration/presets/deepseek_v4_flash_2x4.sh run \
 - `Window requests/s` 按采样窗口内成功完成的请求数计算。`Window TTFT` 统计窗口内发起且成功的请求，跟踪到收尾结束。窗口边界取自 `counter-times.json`。
 - `Router cache candidates (%)` 是缓存候选路由决策占比。可结合 GPU 事件数、连续轮次落在同一 worker 的比例、TP0 的输入处理时间和排队时间排查退化。
 - `Storage hints submitted` 统计各 rank 交给后台执行的预取提示，`shared` 统计复用已有提示的次数。历史记录没有这些计数器时，表中显示 `—`。
+- `control` 代表 Router 控制请求，`queue` 代表 Engine 队首预取。`payload hinted` 按可恢复的前缀和末端窗口累计提示覆盖的字节。`payload loaded` 在提交提示的 rank 上按组件和页哈希匹配后续逐层加载，仅在首次匹配的加载成功时计入。重复提示按最近一次归属，每个 worker 的每个 rank 最多跟踪 65,536 个组件页。两项计数均按事件发生时间取窗口差值，可能跨窗口。实际提升量请看 `Master promotion completed`，不能据此推算节省的 SSD 读取量。
+- `Engine queue <= 2 s, TP0 (%)` 是 TP0 上等待时间不超过 2 秒的请求占比。`PIN handoffs` 和 `PIN handoff timeouts` 取自收尾后的 `protection.json`，覆盖整段运行。超时表示交接时限届满时请求仍在队列中。
 - PIN 统计按窗口内提交的消息 ID 去重。只有观察到 `protection_active` 才算确认生效。
 - 每组的 `launch.json` 保存 UUID 分配和 Engine 的数字设备序号。启用编排时，`capabilities.json` 保存每个 worker 的能力。
 
@@ -243,7 +253,7 @@ benchmark/kv_orchestration/presets/deepseek_v4_flash_2x4.sh run \
    - `TTFT avg / p50 / p95 (ms)`：首字延迟（衡量预取与缓存命中对 Prefill 阶段的直接加速）。
    - `TPOT p50 / AIPerf ITL (ms)` 与 `TPOT avg / engine (ms)`：Decode 阶段每输出 token 延迟（衡量同步读 SSD 停顿减少对解码节奏的改善）。
    - `E2E avg / p50 / p95 (ms)`：端到端请求延迟。
-   - `Request errors`：失败请求数（正常应为 `0`）。
+   - `Request errors`：失败请求数。AIPerf 省略该项时，从逐条 profiling 记录统计，包括收尾期间完成的请求。
 2. **服务端稳态窗口指标（来自 `start-*.prom` 与 `stop-*.prom` 之差，默认 `180s → 1200s` 共 17 分钟）**：
    - `Prompt tokens`、`Generated tokens`：稳态窗口内所有 worker 合计处理的输入/输出 token 总量。
    - `Linker fwd_wait (rank-seconds)` / `avg (s/event)`：Engine 前向路径等待外部缓存加载的累计耗时与单次均值。

@@ -4,8 +4,8 @@ import json
 import re
 import statistics
 from collections import defaultdict
-from itertools import pairwise
 from decimal import Decimal
+from itertools import pairwise
 
 from protocol import verify_replay
 
@@ -74,7 +74,7 @@ def window_metrics(path, metrics):
     metrics["PIN confirmed active at least once"] = len(pins & protected)
     sessions = defaultdict(list)
     latencies = []
-    completed = errors = 0
+    completed = errors = total_errors = 0
     with (path / "profile/profile_export.jsonl").open() as stream:
         for line in stream:
             row = json.loads(line)
@@ -83,6 +83,7 @@ def window_metrics(path, metrics):
                 continue
             rid, ts = m["x_request_id"], m["request_start_ns"]
             if row.get("error"):
+                total_errors += 1
                 errors += start <= ts < stop
                 continue
             if rid in turns and rid in routes:
@@ -103,6 +104,7 @@ def window_metrics(path, metrics):
     metrics["Consecutive turns on same worker (%)"] = ratio(sum(same), len(same), 100)
     metrics["Window requests/s"] = completed * 1e9 / (stop - start)
     metrics["Window arrival errors"] = errors
+    metrics["Request errors"] = total_errors
     metrics["Window TTFT samples"] = len(latencies)
     metrics["Window TTFT avg (ms)"] = statistics.mean(latencies) if latencies else None
     metrics["Window TTFT p50 (ms)"] = (
@@ -136,7 +138,8 @@ def read_arm(path):
         "AIPerf requests/s (incl. drain)", "request_throughput", "avg", "requests/sec"
     )
     profile_row("Output tokens/s", "output_token_throughput", "avg", "tokens/sec")
-    profile_row("Request errors", "error_request_count", "avg", "requests")
+    if (profile.get("error_request_count") or {}).get("avg") is not None:
+        profile_row("Request errors", "error_request_count", "avg", "requests")
     for stat in ("avg", "p50", "p95"):
         profile_row(f"TTFT {stat} (ms)", "time_to_first_token", stat, "ms")
     profile_row("TPOT p50 / AIPerf ITL (ms)", "inter_token_latency", "p50", "ms")
@@ -181,6 +184,31 @@ def read_arm(path):
         metrics[f"Storage hints {outcome} (all ranks)"] = engine(
             "linker_storage_hints_total", f'outcome="{outcome}"'
         )
+    for source in ("control", "queue"):
+        for outcome in ("submitted", "shared"):
+            metrics[f"{source} hints {outcome}"] = engine(
+                "linker_storage_hints_total",
+                (f'source="{source}"', f'outcome="{outcome}"'),
+            )
+        for stage in ("hinted", "loaded"):
+            metrics[f"{source} payload {stage} (GiB)"] = ratio(
+                engine(
+                    "linker_hint_bytes_total",
+                    (f'source="{source}"', f'stage="{stage}"'),
+                ),
+                1 << 30,
+            )
+    protection = path / "protection.json"
+    counts = json.loads(protection.read_text()) if protection.exists() else {}
+    for label, key in [
+        ("PIN handoffs", "handoffs_total"),
+        ("PIN handoff timeouts", "handoff_timeouts_total"),
+    ]:
+        metrics[f"{label} (incl. drain)"] = (
+            sum(counts[k][key] for k in labels)
+            if all(key in (counts.get(k) or {}) for k in labels)
+            else None
+        )
     metrics["Engine control POSTs"] = (
         engine("http_requests_total", 'endpoint="/v1/kv/control"') or 0
     )
@@ -195,6 +223,11 @@ def read_arm(path):
         engine("queue_time_seconds_sum", 'tp_rank="0"'),
         engine("queue_time_seconds_count", 'tp_rank="0"'),
         1000,
+    )
+    metrics["Engine queue <= 2 s, TP0 (%)"] = ratio(
+        engine("queue_time_seconds_bucket", ('tp_rank="0"', 'le="2.0"')),
+        engine("queue_time_seconds_count", 'tp_rank="0"'),
+        100,
     )
     metrics["Prompt tokens"] = engine("prompt_tokens_histogram_sum")
     metrics["Generated tokens"] = engine("generation_tokens_histogram_sum")
@@ -260,8 +293,19 @@ def read_arm(path):
 def compare(root):
     base, cfg = read_arm(root / "baseline")
     arms = sorted(p for p in root.glob("orchestrated*") if p.is_dir())
+    share = base["Master SSD hit share (%)"]
+    if share is not None and not 35 <= share <= 75:
+        print(
+            f"Baseline SSD hit share {share:.2f}% is outside the 35–75% target. "
+            "Recalibrate and rerun all arms together for an SSD pressure comparison.\n"
+        )
     if not arms:
-        raise ValueError(f"No orchestrated arms in {root}")
+        if cfg.get("journal_warning"):
+            print(f"Journal check: {cfg['journal_warning']}.\n")
+        print("| Metric | baseline |\n|---|---:|")
+        for label, value in base.items():
+            print(f"| {label} | {number(value)} |")
+        return
     for path in arms:
         current, other = read_arm(path)
         windows = [

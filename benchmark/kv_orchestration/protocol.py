@@ -159,7 +159,8 @@ def commands(c, run, ssd, pair, active, sock):
     config = run / "router.json"
     if active:
         router += ["--kv-orchestration-config", config]
-    mode = c.actions if active and c.actions != "queue_prefetch" else "none"
+    mode = c.actions if active else "none"
+    mode = {"queue_prefetch": "none", "both_prefetch": "prefetch"}.get(mode, mode)
     observer = [
         c.client_python,
         ROOT / "agentx_lifecycle.py",
@@ -567,6 +568,29 @@ def arm(c, run, ssd, pair, ordinals, sock):
         if jobs["observer"].wait(timeout=180):
             raise RuntimeError("Observer did not drain")
         verify_replay(run)
+        if active and c.actions in ("pin", "pin_prefetch"):
+            # Read once after drain to keep measurement RPCs out of the window.
+            protection = {}
+            for name, port in engines(c).items():
+                ctx = {
+                    k: workers[name][k]
+                    for k in ("engine_id", "engine_epoch", "namespace")
+                }
+                ctx["caller_id"] = "agentx"
+                body = {"kind": "capacity", "context": ctx}
+                req = urllib.request.Request(
+                    url(port) + "/v1/kv/control",
+                    data=json.dumps(body).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as r:
+                        protection[name] = json.load(r)["data"]["protection"]
+                except (OSError, ValueError, KeyError) as error:
+                    print(
+                        f"Missing protection counters for {name}: {error}", flush=True
+                    )
+            dump(run / "protection.json", protection)
     finally:
         for p in reversed(list(jobs.values())):
             group_signal(p.pid, signal.SIGTERM)
