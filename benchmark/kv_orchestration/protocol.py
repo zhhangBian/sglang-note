@@ -24,6 +24,11 @@ def engines(c):
     return {f"engine{i}": 28744 + i for i in range(c.num_workers)}
 
 
+def kv_event_ports(index):
+    publish = 28900 + 2 * index
+    return publish, publish + 1
+
+
 def dump(p, v):
     p.write_text(json.dumps(v, indent=2) + "\n")
 
@@ -49,6 +54,7 @@ def engine_command(c, port, pair, ssd, active, index):
     }
     env = {
         "CUDA_VISIBLE_DEVICES": ",".join(pair),
+        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
         "OMP_NUM_THREADS": "4",
         "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "bucket_storage_backend",
         "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES": str(16 << 30),
@@ -60,6 +66,13 @@ def engine_command(c, port, pair, ssd, active, index):
         "MC_TCP_ADMISSION_TIMEOUT_MS": "30000",
         "MC_TCP_STATUS_TIMEOUT_SEC": "120",
         "MC_TCP_PROGRESS_TIMEOUT_SEC": "120",
+    }
+    publish, replay = kv_event_ports(index)
+    events = {
+        "publisher": "zmq",
+        "bind": True,
+        "endpoint": f"tcp://127.0.0.1:{publish}",
+        "replay_endpoint": f"tcp://127.0.0.1:{replay}",
     }
     engine = [
         c.python_bin,
@@ -87,6 +100,8 @@ def engine_command(c, port, pair, ssd, active, index):
         c.sampling_backend,
         "--enable-metrics",
         "--enable-cache-report",
+        "--kv-events-config",
+        json.dumps(events),
         "--enable-session-radix-cache",
         "--enable-unified-cache-external-linker",
         "--unified-cache-external-linker-backend",
@@ -135,20 +150,21 @@ def commands(c, run, ssd, pair, active, sock):
         "--policy",
         "cache_aware",
         "--request-timeout-secs",
-        900,
+        c.request_timeout_s,
         "--stream-idle-timeout-secs",
-        900,
+        c.request_timeout_s,
         "--stale-request-timeout-secs",
-        1800,
+        2 * c.request_timeout_s,
     ]
     config = run / "router.json"
     if active:
         router += ["--kv-orchestration-config", config]
+    mode = c.actions if active and c.actions != "queue_prefetch" else "none"
     observer = [
         c.client_python,
         ROOT / "agentx_lifecycle.py",
         "--mode",
-        c.actions if active else "none",
+        mode,
         "--journal",
         run / "events.jsonl",
         "--socket",
@@ -157,7 +173,6 @@ def commands(c, run, ssd, pair, active, sock):
         config,
         "--router",
         url(ROUTE),
-        *(arg for worker in urls for arg in ("--worker", worker)),
     ]
     client = [
         c.aiperf_bin,
@@ -203,11 +218,11 @@ def commands(c, run, ssd, pair, active, sock):
         "--benchmark-duration",
         c.duration_s,
         "--benchmark-grace-period",
-        900,
+        c.request_timeout_s,
         "--request-timeout-seconds",
-        900,
+        c.request_timeout_s,
         "--agentic-warmup-grace-period",
-        900,
+        c.request_timeout_s,
         "--output-artifact-dir",
         run / "profile",
         "--no-gpu-telemetry",
@@ -224,11 +239,11 @@ def commands(c, run, ssd, pair, active, sock):
         "AGENTX_BUDGETS": str(run.parent / "budgets.json"),
         "AGENTX_ROUTER": url(ROUTE),
         "TOKENCAKE_AGENTX_EVENTS": str(sock),
-        "TOKENCAKE_AGENTX_ACTIONS": c.actions if active else "none",
+        "TOKENCAKE_AGENTX_ACTIONS": mode,
         "TOKENCAKE_AGENTX_CONTROL": str(config),
         "AIPERF_DATASET_MMAP_BASE_PATH": str(run / "mmap"),
         "AIPERF_DATASET_MMAP_CACHE_DIR": str(run / "mmap/cache"),
-        "AIPERF_RECORD_PROGRESS_STALL_TIMEOUT": "900",
+        "AIPERF_RECORD_PROGRESS_STALL_TIMEOUT": str(c.request_timeout_s),
     }
     master = [
         c.master_bin,
@@ -269,7 +284,10 @@ def commands(c, run, ssd, pair, active, sock):
 
 
 def empty_ports(c):
-    for port in (META, RPC, MASTER, ROUTE, *engines(c).values()):
+    event_ports = [
+        port for index in range(c.num_workers) for port in kv_event_ports(index)
+    ]
+    for port in (META, RPC, MASTER, ROUTE, *engines(c).values(), *event_ports):
         with socket.socket() as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("127.0.0.1", port))
@@ -344,7 +362,10 @@ def verify_replay(run):
                 raise ValueError(f"{run.name}: lifecycle error: {kind}")
             if kind in ("dispatch", "completion"):
                 rid = e["context"]["request_id"]
-                (sent if kind == "dispatch" else done).add(rid)
+                seen = sent if kind == "dispatch" else done
+                if rid in seen:
+                    raise ValueError(f"{run}: duplicate {kind} {rid}")
+                seen.add(rid)
                 if kind == "dispatch" and e["phase"] == "profiling":
                     profiling.add(rid)
             elif kind.startswith("phase_") and e["phase"] == "profiling":
@@ -373,15 +394,26 @@ def verify_replay(run):
         raise ValueError(f"{run.name}: incomplete lifecycle journal or profile export")
 
 
-def arm(c, run, ssd, pair, sock):
+def arm_settings(c, name):
+    if name == "baseline":
+        return {"actions": "none"}
+    return {
+        "actions": c.actions,
+        "cache_limits": json.loads(c.kv_control_cache_limits),
+        "max_pinned_gpu_ratio": c.max_pinned_gpu_ratio,
+    }
+
+
+def arm(c, run, ssd, pair, ordinals, sock):
     active = run.name.startswith("orchestrated")
     empty_ports(c)
     run.mkdir()
     jobs = {}
-    spec = commands(c, run, ssd, pair, active, sock)
+    spec = commands(c, run, ssd, ordinals, active, sock)
     dump(
         run / "launch.json",
         {
+            **arm_settings(c, run.name),
             "commands": spec,
             "gpus": pair,
             "duration": c.duration_s,
@@ -456,10 +488,10 @@ def arm(c, run, ssd, pair, sock):
                 if line.startswith("segment_total_capacity_bytes{")
             ]
             if (
-                len(ranks) < c.num_workers
+                len(ranks) != c.num_workers * c.tp_size
                 or any(v != c.dram_gib_per_rank << 30 for v in ranks)
                 or not all(
-                    any(p.is_dir() for p in (ssd / name).glob("rank_*"))
+                    sum(p.is_dir() for p in (ssd / name).glob("rank_*")) == c.tp_size
                     for name in engines(c)
                 )
             ):
@@ -469,12 +501,16 @@ def arm(c, run, ssd, pair, sock):
 
         wait(jobs["master"], registered, 60)
         if active:
-            caps = json.loads(
-                fetch(next(iter(engines(c).values())), "/v1/kv/capabilities")
-            )["data"]["public_protocol"]
+            workers = {
+                name: json.loads(fetch(port, "/v1/kv/capabilities"))["data"]
+                for name, port in engines(c).items()
+            }
+            dump(run / "capabilities.json", workers)
+            caps = workers["engine0"]["public_protocol"]
+            if any(w["public_protocol"] != caps for w in workers.values()):
+                raise RuntimeError("Worker capabilities differ")
             if caps["paths"]["sglang.prefetch"][0] != ["storage_ssd", "storage_dram"]:
                 raise RuntimeError(f"Unexpected default prefetch path: {caps}")
-            dump(run / "capabilities.json", caps)
             req = urllib.request.Request(
                 url(ROUTE) + "/v1/kv/capabilities",
                 headers={
@@ -485,20 +521,23 @@ def arm(c, run, ssd, pair, sock):
 
             def discovered():
                 with urllib.request.urlopen(req, timeout=3) as r:
-                    return (
-                        sum(
-                            o.get("public_protocol") == caps
-                            for o in json.load(r)["data"]["owners"]
-                        )
-                        >= c.num_workers
-                    )
+                    return {
+                        o["engine_id"]
+                        for o in json.load(r)["data"]["owners"]
+                        if o.get("public_protocol") == caps
+                    } == {w["engine_id"] for w in workers.values()}
 
             wait(jobs["router"], discovered, 30)
+        for name in engines(c):
+            if "Setup Custom allreduce failed" in (run / f"{name}.log").read_text(
+                errors="replace"
+            ):
+                raise RuntimeError(f"{name}: custom all-reduce initialization failed")
         wait(launch("observer"), sock.is_socket, 20)
         client = launch("aiperf")
         start = None
         marks = {}
-        deadline = time.monotonic() + c.duration_s + 2700
+        deadline = time.monotonic() + c.duration_s + 3 * c.request_timeout_s
         with (run / "events.jsonl").open() as journal:
             while client.poll() is None:
                 while True:
@@ -572,3 +611,4 @@ def arm(c, run, ssd, pair, sock):
         dump(run / "cleanup.json", audit)
         if alive or not ports_ok or ssd.exists():
             raise RuntimeError(f"Cleanup audit failed: {audit}")
+    dump(run / "complete.json", arm_settings(c, run.name))

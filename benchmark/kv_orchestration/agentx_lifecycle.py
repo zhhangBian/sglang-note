@@ -22,14 +22,10 @@ MODES = {
     "none": frozenset(),
     "pin": frozenset({"pin"}),
     "prefetch": frozenset({"prefetch"}),
-    "demote": frozenset({"demote"}),
     "pin_prefetch": frozenset({"pin", "prefetch"}),
-    "all": frozenset({"pin", "prefetch", "demote"}),
 }
 PIN_SECONDS = 2
 IDLE_SECONDS = 5
-GPU_PRESSURE = 0.85
-# The launcher gives the observer 45 seconds to exit.
 DRAIN_SECONDS = 40
 DRAIN_POLL_SECONDS = 1
 
@@ -120,9 +116,12 @@ def prepare(request, payload):
     ]
     body = orjson.loads(payload)
     limits = [body[k] for k in ("max_completion_tokens", "max_tokens") if k in body]
-    if limits != [expected]:
+    # The WEKA loader sends one token for recorded zero-output turns.
+    wire_budget = max(1, expected)
+    if limits != [wire_budget]:
         raise ValueError(
-            f"AgentX wire budget differs from source: {request.x_request_id}"
+            f"AgentX wire budget differs from source: {request.x_request_id} "
+            f"(source={expected}, expected on wire={wire_budget}, sent={limits})"
         )
     event = observation(request, "dispatch")
     event.update(
@@ -134,6 +133,8 @@ def prepare(request, payload):
         tree_key=key,
         payload_sha256=hashlib.sha256(payload).hexdigest(),
     )
+    if wire_budget != expected:
+        event["wire_output_budget"] = wire_budget
     emit(event)
     request.endpoint_headers["x-sgl-routing-key"] = key
     mode = os.environ[MODE_ENV]
@@ -163,7 +164,7 @@ _started = set()
 
 
 async def prepare_wire(request, payload):
-    # pr6-7 discards routed observations until task_started has been accepted.
+    # The Router associates requests only after accepting task_started.
     # Multiple AIPerf workers use the same idempotent start event for this task.
     session = request.x_correlation_id
     if os.environ[MODE_ENV] != "none" and session not in _started:
@@ -237,15 +238,13 @@ class Task:
 
 
 class Lifecycle:
-    def __init__(self, session, base_url, mode, workers, journal):
+    def __init__(self, session, base_url, mode, journal):
         self.session = session
         self.base_url = base_url
         self.actions = MODES[mode]
-        self.workers = workers
         self.journal = journal
         self.tasks = {}
         self.pending = set()
-        self.occupancy = ()
         self.closing = False
 
     def write(self, **value):
@@ -285,12 +284,23 @@ class Lifecycle:
         for intent in list(task.intents):
             params = {"task": task.key, "message_id": intent}
             view = await self.api("/v1/kv/control", kind="cancel", **params)
-            if refresh:
+            if (
+                refresh
+                and view.get("success")
+                and not view.get("data", {}).get("quiescent")
+            ):
                 view = await self.api("/v1/kv/control", kind="query", **params)
-            if view.get("success") and view.get("data", {}).get("quiescent") is True:
-                result = await self.api("/v1/kv/control", kind="ack", **params)
-                if result.get("success"):
-                    task.intents.remove(intent)
+            settled = (
+                view.get("success") and view.get("data", {}).get("quiescent") is True
+            )
+            # This Router retires settled intents itself. The previously accepted
+            # intent can also have already expired by the time we cancel it.
+            reason = (view.get("error") or {}).get("reason")
+            expired = reason == "unknown intent" or (
+                reason == "task_started required" and (task.terminal or self.closing)
+            )
+            if settled or expired:
+                task.intents.remove(intent)
 
     def spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -358,7 +368,7 @@ class Lifecycle:
                 if reply.get("success"):
                     task.intents.add(intent)
             await self.unbind(task, context)
-            if not self.closing and task.context == context:
+            if task.intents and not self.closing and task.context == context:
                 self.spawn(self.idle(task, context, value["unix_ns"]))
 
     async def unbind(self, task, context):
@@ -380,60 +390,6 @@ class Lifecycle:
             if self.closing or task.context != context or task.running or task.terminal:
                 return
             await self.reap(task)
-            if self.closing or task.context != context or task.running:
-                return
-            # On a multi-worker deployment require pressure on each worker
-            # because the dispatch event does not include the chosen worker.
-            if (
-                "demote" in self.actions
-                and self.occupancy
-                and min(self.occupancy) >= GPU_PRESSURE
-            ):
-                reply = await self.event(
-                    task,
-                    context,
-                    "tool_wait",
-                    2,
-                    pressure=True,
-                    target={"kind": "branch", "branch_id": context["branch_id"]},
-                    allow_partial=True,
-                    reclaim_mode="lazy",
-                )
-                if reply.get("success"):
-                    task.intents.add(context["request_id"] + "-tool_wait")
-
-    async def sample_pressure(self):
-        while True:
-            values = []
-            for url in self.workers:
-                try:
-                    async with self.session.get(url + "/metrics") as response:
-                        text = await response.text()
-                    metrics = {}
-                    for row in text.splitlines():
-                        name = row.split("{", 1)[0].split(" ", 1)[0]
-                        if name in {
-                            "sglang:kv_available_tokens",
-                            "sglang:max_total_num_tokens",
-                        }:
-                            metrics[name] = float(row.split()[-1])
-                    values.append(
-                        1
-                        - metrics["sglang:kv_available_tokens"]
-                        / metrics["sglang:max_total_num_tokens"]
-                    )
-                except (
-                    aiohttp.ClientError,
-                    TimeoutError,
-                    KeyError,
-                    ValueError,
-                    ZeroDivisionError,
-                ):
-                    values = []
-                    break
-            self.occupancy = tuple(values)
-            self.write(kind="gpu_pressure", occupancy=values)
-            await asyncio.sleep(2)
 
     async def cleanup(self):
         self.closing = True
@@ -486,7 +442,7 @@ async def serve(args):
             timeout=aiohttp.ClientTimeout(total=8),
             connector=aiohttp.TCPConnector(limit=32),
         ) as client:
-            run = Lifecycle(client, args.router, args.mode, args.worker, file)
+            run = Lifecycle(client, args.router, args.mode, file)
 
             async def consume():
                 while True:
@@ -494,22 +450,13 @@ async def serve(args):
 
             receiver = asyncio.create_task(consume())
             stopping = asyncio.create_task(stop.wait())
-            pressure = (
-                asyncio.create_task(run.sample_pressure())
-                if "demote" in run.actions
-                else None
-            )
             await asyncio.wait(
                 (stopping, receiver), return_when=asyncio.FIRST_COMPLETED
             )
             if receiver.done():
                 await receiver
             receiver.cancel()
-            if pressure:
-                pressure.cancel()
-            await asyncio.gather(
-                receiver, *([pressure] if pressure else []), return_exceptions=True
-            )
+            await asyncio.gather(receiver, return_exceptions=True)
             run.closing = True
             while True:
                 try:
@@ -523,7 +470,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", required=True)
     parser.add_argument("--router", required=True)
-    parser.add_argument("--worker", action="append", default=[])
     parser.add_argument("--mode", choices=MODES, required=True)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--journal", type=Path, required=True)

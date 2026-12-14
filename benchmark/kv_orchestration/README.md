@@ -6,7 +6,7 @@
 - **包含内容**：Engine 控制面（PR `#57065`）+ Engine Linker 执行层（PR `#54180`）+ Router KV 编排器（PR `#54181`）+ 本评测脚本
 - **对比口径**：
   - `baseline` 与 `orchestrated` 使用完全相同的模型权重、GPU 分配、Session Radix Cache、Mooncake Direct Linker（含 SSD offload）和 `cache_aware` 路由策略，各自启动独立的 Mooncake Master、metadata server、SGLang Engine 实例和 `sgl-router`。
-  - `orchestrated` 在此基础上启用 Router 编排：在请求进入等待队列前端时提前将 SSD 上的 KV 预取进 Mooncake DRAM（`sglang.prefetch`），并在非末轮请求完成后短暂保护 GPU 上的热 KV（`sglang.pin`，默认 2 秒，GPU 锁定比例上限 25%）。
+  - `orchestrated` 默认启用 Router 请求预取、Engine 队首预取和 GPU PIN（默认 2 秒，锁定比例上限 25%）。预取向 Mooncake 提交 SSD 到 DRAM 的提升提示，实际完成量以 Master 计数器为准。
 
 ---
 
@@ -20,7 +20,7 @@
 | 主机内存（DRAM） | ≥ 384 GB 空闲 | 默认 8 个 rank × 12 GiB Mooncake DRAM（96 GiB）+ 8 × 16 GiB offload 缓冲区（128 GiB）+ 系统/进程内存 |
 | 本地 NVMe SSD | `SSD_DIR` 所在盘 ≥ 600 GB 空闲 | 每个写入 rank 上限 256 GiB；每次测试结束后脚本会自动清理 SSD 临时文件 |
 | 网络 | RDMA 网卡（默认 `mlx5_0`） | 无 RDMA 时可传 `--mooncake-protocol tcp` 回退 TCP |
-| 本地端口 | `28740–28745` 空闲 | Metadata(`28740`)、Master RPC(`28741`)、Master Metrics(`28742`)、Router(`28743`)、Engine(`28744+`) |
+| 本地端口 | `28740–28745` 和 `28900–28903` 空闲 | Metadata、Master、Router 和两个 Engine 使用第一组端口。每个 Engine 使用一对独立的 KV 事件发布与回放端口。 |
 
 ### 1.2 拉取代码与构建组件
 
@@ -44,7 +44,7 @@ which mooncake_master
 /opt/agentx-venv/bin/aiperf --version
 ```
 
-> 说明：脚本运行时会在输出目录下自动复制一份私有的 AIPerf overlay（不修改原 venv），用于注入生命周期事件记录、固定 cache-bust 前缀以及保留每轮真实输出 token 预算。请使用较新的 `SemiAnalysisAI/agentx-harness`（内置 `_retry_group_dataset_state_until_ready`）。
+脚本只修改运行目录里的 AIPerf 副本。AgentX harness 需要支持数据集就绪通知或重试。脚本保留每轮原始输出预算。WEKA 对零输出轮次发送 1 个 token 的预算，日志会同时记录这两个值。
 
 ---
 
@@ -111,7 +111,7 @@ python3 benchmark/kv_orchestration/run_bench.py prepare-dataset \
 
 1. **DeepSeek-V4 的 KV 体积小且在 TP 内复用**：`DeepSeek-V4-Flash` 使用压缩稀疏注意力，每个 token 的 KV 体积明显小于常规 GQA 模型（约为 Qwen3-32B 的 1/5），且在 Direct Linker 中按 `rank_replicated=True` 仅由 TP rank 0 写出一份副本，不同 TP rank 与同 Master 下的多个实例共享同一份外部 KV。
 2. **必须让工作集真实溢出到 SSD 才能测出编排收益**：在 `C=128` 并发、256K 上下文下，活跃会话的工作集约为 180–320 GiB。如果把 Mooncake DRAM 配得过大（如 384 GiB），整个工作集都会留在内存中，几乎不触发 SSD 读盘；配成 **96 GiB 节点总 DRAM（12 GiB/rank × 8 ranks）** 后，活跃会话会持续在 GPU HBM → Mooncake DRAM → NVMe SSD 之间周转，贴近真实长程 Agent 生产负载。
-3. **20 分钟时长**：前 3 分钟（`--warmup-s 180`）完成冷启动、填满 GPU L1 与 Mooncake DRAM 并进入稳定淘汰期，后 17 分钟（`180s → 1200s`）作为 Prometheus 稳态统计窗口，能够充分覆盖长会话的多轮回访和子代理分支。
+3. 预设的 20 分钟包括 3 分钟预热和 17 分钟计数器采样。长请求可能在采样结束后才完成。用 `--request-timeout-s` 统一配置客户端、Router 和回放收尾时限，默认 2400 秒。
 
 ---
 
@@ -158,7 +158,7 @@ benchmark/kv_orchestration/presets/deepseek_v4_flash_2x4.sh run \
   --output-dir ./runs-dsv4-2x4
 ```
 
-脚本会依次运行 `baseline` 和 `orchestrated` 两组，并在开头打印本次运行目录路径（例如 `./runs-dsv4-2x4/20261212-100000-xxxxxx`）。单组耗时约 25–30 分钟（含模型加载、预热、20 分钟回放和收尾），整对实验约 1 小时。
+脚本依次运行 `baseline` 和 `orchestrated`，启动时打印本次运行目录。模型加载、AgentX 初始化和在途请求收尾会增加总耗时。
 
 完成后生成对比表：
 
@@ -182,7 +182,15 @@ python3 benchmark/kv_orchestration/run_bench.py summarize ./runs-dsv4-1x8/<RUN_I
 
 ### 4.5 续跑与单项消融（可选）
 
-如果只先跑了 `baseline` 校验压力，或需要在同一个 `RUN_ID` 目录里追加消融组（如仅开 `prefetch` 或仅开 `pin`），使用 `--resume-run` 即可复用已完成的 `baseline`：
+每次运行可用 `--actions` 为所有 `orchestrated*` 组选择一种配置。追加消融时，请使用新的组名和同一套压力参数。续跑会校验脚本、数据集、设备分配、完成标记和请求记录。请单独保留失败目录。
+
+| `--actions` | Router 请求预取 | Engine 队首预取 | GPU PIN |
+|---|---|---|---|
+| `none` | 关 | 关 | 关 |
+| `pin` | 关 | 关 | 开 |
+| `prefetch` | 开 | 关 | 关 |
+| `queue_prefetch` | 关 | 开 | 关 |
+| `pin_prefetch`（默认） | 开 | 开 | 开 |
 
 ```bash
 # 先单跑 baseline 检查压力
@@ -222,10 +230,15 @@ benchmark/kv_orchestration/presets/deepseek_v4_flash_2x4.sh run \
 
 ## 6. 指标口径说明
 
-`run_bench.py summarize <RUN_DIR>` 会直接输出 Markdown 对比表，指标来源分为两部分：
+`run_bench.py summarize <RUN_DIR>` 同时列出稳态窗口和全程数据。
+
+- `Window requests/s` 按采样窗口内成功完成的请求数计算。`Window TTFT` 统计窗口内发起且成功的请求，跟踪到收尾结束。窗口边界取自 `counter-times.json`。
+- `Router cache candidates (%)` 是缓存候选路由决策占比。可结合 GPU 事件数、连续轮次落在同一 worker 的比例、TP0 的输入处理时间和排队时间排查退化。
+- PIN 统计按窗口内提交的消息 ID 去重。只有观察到 `protection_active` 才算确认生效。
+- 每组的 `launch.json` 保存 UUID 分配和 Engine 的数字设备序号。启用编排时，`capabilities.json` 保存每个 worker 的能力。
 
 1. **客户端整段回放指标（来自 AIPerf `profile_export_aiperf.json`）**：
-   - `Requests/s`、`Output tokens/s`：整体请求吞吐与生成 token 吞吐。
+   - `AIPerf requests/s (incl. drain)`、`Output tokens/s`：整体请求吞吐与生成 token 吞吐。
    - `TTFT avg / p50 / p95 (ms)`：首字延迟（衡量预取与缓存命中对 Prefill 阶段的直接加速）。
    - `TPOT p50 / AIPerf ITL (ms)` 与 `TPOT avg / engine (ms)`：Decode 阶段每输出 token 延迟（衡量同步读 SSD 停顿减少对解码节奏的改善）。
    - `E2E avg / p50 / p95 (ms)`：端到端请求延迟。

@@ -1,6 +1,10 @@
 """Compare AIPerf profile statistics and counters across a paired scrape window."""
 
 import json
+import re
+import statistics
+from collections import defaultdict
+from itertools import pairwise
 from decimal import Decimal
 
 from protocol import verify_replay
@@ -16,10 +20,11 @@ def snapshots(path):
 
 
 def increments(before, after, metric, match=""):
+    filters = (match,) if isinstance(match, str) else match
     keys = {
         k
         for k in before.keys() | after.keys()
-        if k.partition("{")[0] == metric and match in k
+        if k.partition("{")[0] == metric and all(f in k for f in filters)
     }
     if not keys:
         return None
@@ -35,6 +40,81 @@ def ratio(a, b, scale=1):
     return scale * a / b if a is not None and b else None
 
 
+def window_metrics(path, metrics):
+    marks = json.loads((path / "counter-times.json").read_bytes())
+    start, stop = marks["start"], marks["stop"]
+    if stop <= start:
+        raise ValueError(f"Invalid sample window: {path}")
+    routes = dict(
+        re.findall(
+            r'request_id=(\S+) method=POST path=/v1/chat/completions.*?worker="http://127.0.0.1:(\d+)"',
+            re.sub(
+                r"\x1b\[[0-9;]*m", "", (path / "router.log").read_text(errors="replace")
+            ),
+        )
+    )
+    turns, pins, protected = {}, set(), set()
+    with (path / "events.jsonl").open() as stream:
+        for line in stream:
+            e = json.loads(line)
+            if e["kind"] == "dispatch":
+                ctx = e["context"]
+                turns[ctx["request_id"]] = (ctx["session_id"], e["turn_idx"])
+            if e["kind"] != "control":
+                continue
+            req = e["request"]
+            key = req.get("message_id")
+            if req.get("action") == "sglang.pin" and start <= e["observer_ns"] < stop:
+                pins.add(key)
+            for op in (e["reply"].get("data") or {}).get("operations", []):
+                update = (op.get("result") or {}).get("update", {})
+                if "protection_active" in update.get("completed_steps", []):
+                    protected.add(key)
+    metrics["PIN submissions"] = len(pins)
+    metrics["PIN confirmed active at least once"] = len(pins & protected)
+    sessions = defaultdict(list)
+    latencies = []
+    completed = errors = 0
+    with (path / "profile/profile_export.jsonl").open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            m = row["metadata"]
+            if m["phase_kind"] != "profiling":
+                continue
+            rid, ts = m["x_request_id"], m["request_start_ns"]
+            if row.get("error"):
+                errors += start <= ts < stop
+                continue
+            if rid in turns and rid in routes:
+                session, turn = turns[rid]
+                sessions[session].append((ts, turn, routes[rid]))
+            completed += start <= m["request_end_ns"] < stop
+            if start <= ts < stop:
+                ttft = row["metrics"]["time_to_first_token"]
+                if ttft["unit"] != "ms":
+                    raise ValueError(f"Unexpected TTFT unit: {path}")
+                latencies.append(ttft["value"])
+    same = [
+        u == v
+        for items in sessions.values()
+        for (_, a, u), (ts, b, v) in pairwise(sorted(items))
+        if start <= ts < stop and b == a + 1
+    ]
+    metrics["Consecutive turns on same worker (%)"] = ratio(sum(same), len(same), 100)
+    metrics["Window requests/s"] = completed * 1e9 / (stop - start)
+    metrics["Window arrival errors"] = errors
+    metrics["Window TTFT samples"] = len(latencies)
+    metrics["Window TTFT avg (ms)"] = statistics.mean(latencies) if latencies else None
+    metrics["Window TTFT p50 (ms)"] = (
+        statistics.median(latencies) if latencies else None
+    )
+    metrics["Window TTFT p95 (ms)"] = (
+        statistics.quantiles(latencies, n=100, method="inclusive")[94]
+        if len(latencies) > 1
+        else None
+    )
+
+
 def read_arm(path):
     launch = path / "launch.json"
     cfg = json.loads(launch.read_text()) if launch.exists() else {}
@@ -44,6 +124,7 @@ def read_arm(path):
     if profile.get("was_cancelled"):
         raise ValueError(f"Cancelled profile: {path}")
     metrics = {}
+    window_metrics(path, metrics)
 
     def profile_row(label, key, stat, unit):
         entry = profile.get(key, {})
@@ -51,7 +132,9 @@ def read_arm(path):
             raise ValueError(f"{path}: unexpected unit for {key}")
         metrics[label] = entry.get(stat)
 
-    profile_row("Requests/s", "request_throughput", "avg", "requests/sec")
+    profile_row(
+        "AIPerf requests/s (incl. drain)", "request_throughput", "avg", "requests/sec"
+    )
     profile_row("Output tokens/s", "output_token_throughput", "avg", "tokens/sec")
     profile_row("Request errors", "error_request_count", "avg", "requests")
     for stat in ("avg", "p50", "p95"):
@@ -86,6 +169,29 @@ def read_arm(path):
         vals = [increments(*p, "sglang:" + key, match) for p in engines]
         return sum(vals) if None not in vals else None
 
+    router = pair("router")
+    policy = "sgl_router_policy_decisions_total"
+    total = increments(*router, policy, 'policy="cache_aware"')
+    hits = increments(*router, policy, 'reason="cache_candidate"') or 0
+    metrics["Router cache candidates (%)"] = ratio(hits, total, 100)
+    metrics["GPU blocks stored (events)"] = increments(
+        *router, "sgl_router_kv_events_total", 'event="block_stored",medium="GPU"'
+    )
+    metrics["Engine control POSTs"] = (
+        engine("http_requests_total", 'endpoint="/v1/kv/control"') or 0
+    )
+    metrics["Input processing per worker (s, TP0)"] = ratio(
+        engine(
+            "scheduler_stage_seconds_total",
+            ('category="process_input_requests"', 'tp_rank="0"'),
+        ),
+        len(engines),
+    )
+    metrics["Engine queue avg (ms, TP0)"] = ratio(
+        engine("queue_time_seconds_sum", 'tp_rank="0"'),
+        engine("queue_time_seconds_count", 'tp_rank="0"'),
+        1000,
+    )
     metrics["Prompt tokens"] = engine("prompt_tokens_histogram_sum")
     metrics["Generated tokens"] = engine("generation_tokens_histogram_sum")
     metrics["TPOT avg / engine (ms)"] = ratio(
@@ -125,8 +231,15 @@ def read_arm(path):
     mem_bytes = increments(*master, "mem_cache_hit_bytes_total")
     ssd_bytes = increments(*master, "file_cache_hit_bytes_total")
     gib = Decimal(1 << 30)
-    metrics["Master DRAM hit volume (GiB)"] = mem_bytes / gib if mem_bytes is not None else None
-    metrics["Master SSD hit volume (GiB)"] = ssd_bytes / gib if ssd_bytes is not None else None
+    metrics["Master promotion completed (GiB)"] = ratio(
+        increments(*master, "master_promotion_completed_bytes_total"), gib
+    )
+    metrics["Master DRAM hit volume (GiB)"] = (
+        mem_bytes / gib if mem_bytes is not None else None
+    )
+    metrics["Master SSD hit volume (GiB)"] = (
+        ssd_bytes / gib if ssd_bytes is not None else None
+    )
     metrics["Master SSD hit share (%)"] = (
         ratio(ssd_bytes, mem_bytes + ssd_bytes, 100)
         if None not in (mem_bytes, ssd_bytes)
@@ -178,5 +291,5 @@ def compare(root):
 def number(value):
     if value is None:
         return "—"
-    s = format(value, "f")
+    s = format(value, ".6f")
     return s.rstrip("0").rstrip(".") if "." in s else s

@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import indent
 
 from agentx_lifecycle import install
 
@@ -21,25 +22,12 @@ def create(dest, python_bin=sys.executable):
     if (
         "self._dataset_catch_up = DatasetConfigCatchUp(" not in worker_src
         and "_retry_group_dataset_state_until_ready" not in worker_src
-    ):
-        patch_file = ROOT / "worker-readiness.patch"
-        if not patch_file.is_file():
-            raise RuntimeError(
-                "Installed AIPerf lacks worker dataset-readiness recovery; "
-                "install a current SemiAnalysisAI/agentx-harness build."
-            )
-        subprocess.run(
-            [
-                "patch",
-                "--batch",
-                "--forward",
-                "-F0",
-                str(worker),
-                "-i",
-                str(patch_file),
-            ],
-            check=True,
+        and not (
+            "self._dataset_configured_event.set()" in worker_src
+            and "self._dataset_configured_event.wait()" in worker_src
         )
+    ):
+        raise RuntimeError("Install an AgentX harness with dataset-readiness recovery")
     install(src / "workers/inference_client.py", dst / "workers/inference_client.py")
 
     def replace(rel, before, after):
@@ -71,6 +59,32 @@ def create(dest, python_bin=sys.executable):
             line
             + f'\n        from agentx_lifecycle import observe_phase\n        observe_phase("{name}", self._config, self)',
         )
+    # After a timed cutoff no new DAG branches can start. Wait for issued
+    # credits with the original grace period, then let normal cleanup run.
+    runner = "timing/phase/runner.py"
+    wait = '            timed_out = await self._wait_for_event_with_timeout(\n                name=f"{self._config.phase} phase credits returned",'
+    source = (dst / runner).read_text()
+    start = source.index(wait)
+    block = source[start : source.index("            if timed_out:", start)]
+    replace(
+        runner,
+        block,
+        """            if (self._config.phase == CreditPhase.PROFILING
+                    and self._lifecycle.is_sending_complete
+                    and self._lifecycle.timeout_triggered
+                    and self._branch_orchestrator is not None):
+                try:
+                    async with asyncio.timeout(timeout):
+                        while not self._progress.check_all_returned_or_cancelled():
+                            await asyncio.sleep(0.1)
+                except TimeoutError:
+                    timed_out = True
+                else:
+                    self._progress.all_credits_returned_event.set()
+            else:
+"""
+        + indent(block, "    "),
+    )
     shutil.copy2(ROOT / "agentx_lifecycle.py", dest)
 
 

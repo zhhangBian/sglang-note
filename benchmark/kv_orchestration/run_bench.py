@@ -16,7 +16,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from protocol import ROOT, arm, commands, dump
+from protocol import ROOT, arm, arm_settings, commands, dump, verify_replay
 from report import compare
 
 DEFAULTS = {
@@ -46,6 +46,7 @@ DEFAULTS = {
     "dataset_dir": "",
     "concurrency": 32,
     "duration_s": 900,
+    "request_timeout_s": 2400,
     "warmup_s": 180,
     "arms": "baseline,orchestrated",
     "actions": "pin_prefetch",
@@ -176,6 +177,7 @@ def resolve(args):
             c.concurrency,
             c.page_size,
             c.context_length,
+            c.request_timeout_s,
             c.dram_gib_per_rank,
             c.ssd_gib_per_rank,
         )
@@ -198,8 +200,18 @@ def resolve(args):
         re.fullmatch(r"baseline|orchestrated[\w.-]*", a) for a in c.arms
     ):
         raise ValueError("Use distinct baseline or orchestrated* arm names")
-    if c.actions not in ("pin_prefetch", "pin", "prefetch", "none", "all", "demote"):
+    if c.actions not in ("pin_prefetch", "pin", "prefetch", "none", "queue_prefetch"):
         raise ValueError("Unknown lifecycle action mode")
+    limits = json.loads(c.kv_control_cache_limits or "{}")
+    if c.actions not in ("pin_prefetch", "queue_prefetch"):
+        if limits.get("prefetch_lookahead_requests"):
+            raise ValueError("Queue lookahead requires pin_prefetch or queue_prefetch")
+        limits["prefetch_lookahead_requests"] = 0
+    elif c.actions == "queue_prefetch" and not limits.get(
+        "prefetch_lookahead_requests", 1
+    ):
+        raise ValueError("queue_prefetch requires positive lookahead")
+    c.kv_control_cache_limits = json.dumps(limits, sort_keys=True)
     c.python_bin = binary(c.python_bin)
     sibling = Path(c.python_bin).with_name("aiperf")
     c.aiperf_bin = binary(
@@ -266,6 +278,29 @@ def devices(c, dry):
     return items
 
 
+def cuda_ordinals(c, pair):
+    # Custom all-reduce requires ordinal masks. Verify the resulting mapping
+    # against the UUIDs used for the idle check before launching any worker.
+    inventory = [line.split(", ") for line in gpu_inventory("gpu", "pci.bus_id,uuid")]
+    uuids = [uuid for _, uuid in sorted(inventory)]
+    ids = [str(uuids.index(uuid)) for uuid in pair]
+    probe = """import torch
+for i in range(torch.cuda.device_count()):
+    print("GPU-" + str(torch.cuda.get_device_properties(i).uuid).removeprefix("GPU-"))
+"""
+    env = dict(
+        os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(ids)
+    )
+    if (
+        subprocess.check_output(
+            [c.python_bin, "-c", probe], env=env, text=True
+        ).splitlines()
+        != pair
+    ):
+        raise ValueError("CUDA device mapping differs from selected UUIDs")
+    return ids
+
+
 def prepare_dataset(source, output, max_context_length=0):
     src = source.expanduser().resolve()
     jsonl = src / "traces.jsonl" if src.is_dir() else src
@@ -289,6 +324,8 @@ def prepare_dataset(source, output, max_context_length=0):
                 continue
             tree = json.loads(raw)
             ident = tree["id"]
+            if Path(f"{ident}.json").name != f"{ident}.json":
+                raise ValueError(f"Invalid tree id at line {line_no}")
             if ident in accepted:
                 raise ValueError(f"Duplicate tree id {ident!r} at line {line_no}")
             tree_peak = 0
@@ -403,7 +440,12 @@ def run(c, pair):
             "kv_control_cache_limits",
         )
     }
-    frozen.update(gpu_assignment=pair, pool_sha256=digest)
+    code = hashlib.sha256()
+    for src in sorted(ROOT.glob("*.py")):
+        code.update(src.read_bytes())
+    frozen.update(
+        gpu_assignment=pair, pool_sha256=digest, benchmark_sha256=code.hexdigest()
+    )
     root = Path(c.output_dir)
     if c.resume_run:
         target = Path(c.resume_run)
@@ -428,6 +470,12 @@ def run(c, pair):
         for name in c.arms:
             if (target / name).exists():
                 if c.resume_run:
+                    path = target / name
+                    if json.loads(
+                        (path / "complete.json").read_bytes()
+                    ) != arm_settings(c, name):
+                        raise ValueError(f"Existing arm settings differ: {name}")
+                    verify_replay(path)
                     print(f"Preserving existing arm {name}", flush=True)
                     continue
                 raise FileExistsError(target / name)
@@ -444,6 +492,7 @@ def run(c, pair):
                     target / name,
                     spill / (target.name + "-" + name),
                     pair,
+                    cuda_ordinals(c, pair),
                     Path(td) / "events",
                 )
 
