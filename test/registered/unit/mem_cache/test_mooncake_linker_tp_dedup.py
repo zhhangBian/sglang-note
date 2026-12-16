@@ -220,6 +220,31 @@ class TestOffloadAcks(CustomTestCase):
 
 
 class TestStorageSharing(CustomTestCase):
+    def test_hint_layout_includes_each_writer_once(self):
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.pool_group = SimpleNamespace(rank_replicated=False)
+        linker.page_size = 16
+        linker.pools = {
+            name: SimpleNamespace(
+                indices_from_pool=name,
+                tp_replicated=name == PoolName.KV,
+                dcp_sharded=False,
+            )
+            for name in (PoolName.KV, PoolName.SWA)
+        }
+        linker.storage = MagicMock()
+        linker.storage._tag_keys.return_value = ["model_"]
+        linker.storage._get_hybrid_page_component_keys.side_effect = (
+            lambda keys, transfer, suffix: ([suffix], 1)
+        )
+        params = SimpleNamespace(pp_size=1, attn_cp_rank=0, swa_retain_window=17)
+        layout = linker._hint_layout(params, 2)
+        self.assertEqual(layout["key_prefix"], "model_")
+        kv, swa = layout["pools"]
+        self.assertEqual(kv["suffixes"], ["tpshared_v1_cp0_pp0"])
+        self.assertEqual(swa["suffixes"], ["tp0_cp0_pp0", "tp1_cp0_pp0"])
+        self.assertEqual(swa["trailing_pages"], 2)
+
     def test_replicated_pools_share_one_key_and_one_writer(self):
         writers = {}
         for rank in range(8):

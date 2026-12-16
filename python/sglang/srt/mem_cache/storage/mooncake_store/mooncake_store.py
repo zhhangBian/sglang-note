@@ -667,6 +667,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self.config = self._load_config(storage_config)
             self._validate_egm_store_pool(store_cls=MooncakeDistributedStore)
             extra_config = storage_config.extra_config
+            self.session_membership = bool(
+                extra_config
+                and (
+                    extra_config.get("session_hints")
+                    or extra_config.get("session_membership")
+                )
+            )
             self.enable_group_semantics = bool(
                 extra_config.get("enable_group_semantics", False)
                 if extra_config
@@ -791,8 +798,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
 
-                if self.config.enable_egm_store_pool:
-                    ret_code = self._setup_egm_store_pool(
+                if extra_config and extra_config.get("session_hints"):
+                    if transfer_engine is not None:
+                        raise ValueError(
+                            "session_hints requires a dedicated Mooncake client"
+                        )
+                    setup_kwargs["enable_ssd_prefetch"] = True
+                if (
+                    self.config.enable_egm_store_pool
+                    or "enable_ssd_prefetch" in setup_kwargs
+                ):
+                    ret_code = self._setup_with_config(
                         local_hostname=client_hostname,
                         device_name=device_name,
                         global_segment_size=per_rank_global_segment_size,
@@ -936,7 +952,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "Please upgrade Mooncake to 0.3.14 or later."
             )
 
-    def _setup_egm_store_pool(
+    def _setup_with_config(
         self,
         *,
         local_hostname: str,
@@ -944,7 +960,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         global_segment_size: int,
         setup_kwargs: dict,
     ) -> int:
-        # Only the setup(config) overload accepts the EGM keys; every value is
+        # Only the setup(config) overload accepts EGM and SSD prefetch keys; every value is
         # passed as a string, matching Mooncake's ConfigDict.
         setup_config = {
             "local_hostname": local_hostname,
@@ -954,19 +970,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             "protocol": self.config.protocol,
             "rdma_devices": device_name,
             "master_server_addr": self.config.master_server_address,
-            "enable_egm_store_pool": "true",
-            "egm_numa_nodes": _resolve_egm_numa_nodes(self.config.egm_numa_nodes),
         }
+        if self.config.enable_egm_store_pool:
+            setup_config["enable_egm_store_pool"] = "true"
+            setup_config["egm_numa_nodes"] = _resolve_egm_numa_nodes(
+                self.config.egm_numa_nodes
+            )
         for key, value in setup_kwargs.items():
             setup_config[key] = (
                 str(value).lower() if isinstance(value, bool) else str(value)
             )
-        logger.info(
-            "Setting up Mooncake store with an EGM-backed pool of %d bytes on "
-            "NUMA node(s) %s.",
-            global_segment_size,
-            setup_config["egm_numa_nodes"],
-        )
         return self.store.setup(setup_config)
 
     @staticmethod
@@ -1581,6 +1594,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 )
                 for i, res in zip(missing_idx, put_results):
                     io_results[i] = res
+            if session_id and self.session_membership:
+                # Include shared hits. Writer attribution alone does not add
+                # those keys to the new session. Never fail the offload on a hint.
+                from mooncake.session_hints import attach_written
+
+                attach_written(self.store, session_id, all_key_strs, io_results)
         else:
             io_results = self._get_batch_zero_copy_impl(
                 all_key_strs, all_ptrs, all_sizes
