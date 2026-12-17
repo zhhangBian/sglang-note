@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import logging
 import threading
 import time
@@ -276,6 +278,26 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.uniform_attn_keys,
             )
 
+        self.hint_receiver = None
+        if hints := extra_config.get("session_hints"):
+            if (
+                params.attn_cp_size > 1
+                or get_parallel().attn_dcp_size > 1
+                or kv_sharded
+            ):
+                raise ValueError("session_hints requires unsharded CP and DCP")
+            if tp_rank == 0 and params.pp_rank == 0:
+                from mooncake.session_hints import HintReceiver
+
+                with open(hints) as config_file:
+                    self.hint_receiver = HintReceiver(
+                        self.storage.store,
+                        json.load(config_file),
+                        self._hint_layout(params, tp_size),
+                        self.storage.config.tenant_id,
+                        backend="linker",
+                        prefetch=True,
+                    )
         self.register_buffers()
         self.mla_broadcaster = None
         self.tp_group = tp_group
@@ -340,6 +362,48 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-offload-tp{tp_rank}",
         )
         self.offload_thread.start()
+        if self.hint_receiver:
+            self.hint_receiver.start()
+
+    def _hint_layout(self, params, tp_size):
+        """Use the same writer selection and physical keys as offload."""
+        replicated = self.pool_group.rank_replicated
+        pools = {}
+        for name, pool in self.pools.items():
+            window = 0
+            if pool.indices_from_pool == PoolName.SWA:
+                window = math.ceil(params.swa_retain_window / self.page_size)
+            elif pool.indices_from_pool == PoolName.MAMBA:
+                window = 1
+            pools[name] = dict(pool=name, suffixes=[], trailing_pages=window)
+        for stage in range(params.pp_size):
+            for rank in range(1 if replicated else tp_size):
+                topology = dict(
+                    rank_replicated=replicated,
+                    tp_rank=rank,
+                    attn_cp_rank=params.attn_cp_rank,
+                    pp_rank=stage,
+                )
+                suffixes, owners, _ = _storage_sharing(
+                    self.pools,
+                    **topology,
+                    tp_size=tp_size,
+                    offload_owner=True,
+                    dcp_size=1,
+                    dcp_rank=0,
+                )
+                for name in owners:
+                    keys, _ = self.storage._get_hybrid_page_component_keys(
+                        [""],
+                        PoolTransfer(name=name),
+                        suffixes.get(name, _storage_suffix(**topology)),
+                    )
+                    pools[name]["suffixes"].extend(keys)
+        return dict(
+            page_size=self.page_size,
+            key_prefix=self.storage._tag_keys([""])[0],
+            pools=[pools[name] for name in sorted(pools)],
+        )
 
     def register_buffers(self) -> None:
         seen = set()
@@ -1063,6 +1127,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_thread.join()
         self.load_io_executor.shutdown()
         logger.info("Mooncake direct linker stats: %s", self.stats)
+        if self.hint_receiver:
+            self.hint_receiver.close()
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()
