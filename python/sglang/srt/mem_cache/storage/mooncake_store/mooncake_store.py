@@ -667,6 +667,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self.config = self._load_config(storage_config)
             self._validate_egm_store_pool(store_cls=MooncakeDistributedStore)
             extra_config = storage_config.extra_config
+            self._configure_hints(extra_config or {})
             self.enable_group_semantics = bool(
                 extra_config.get("enable_group_semantics", False)
                 if extra_config
@@ -744,13 +745,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     self._shared_mooncake_transfer_engine = None
                     logger.debug("Failed to reuse initialized mooncake transfer engine")
 
+                # The dictionary overload for SSD prefetch takes no shared engine.
                 # Only reuse the shared MooncakeTransferEngine when its
                 # configuration matches the one used by MooncakeStore.
                 # PD may already have created an NVLink engine even when
                 # storage opted out of sharing in order to use RDMA.
                 # A TENT engine has no classic engine object for the store to drive.
                 if (
-                    envs.SGLANG_HICACHE_MOONCAKE_REUSE_TE.get()
+                    not self.enable_ssd_prefetch
+                    and envs.SGLANG_HICACHE_MOONCAKE_REUSE_TE.get()
                     and isinstance(
                         self._shared_mooncake_transfer_engine, MooncakeTransferEngine
                     )
@@ -791,8 +794,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
 
-                if self.config.enable_egm_store_pool:
-                    ret_code = self._setup_egm_store_pool(
+                if self.enable_ssd_prefetch:
+                    setup_kwargs["enable_ssd_prefetch"] = True
+                if self.config.enable_egm_store_pool or self.enable_ssd_prefetch:
+                    ret_code = self._setup_with_config(
                         local_hostname=client_hostname,
                         device_name=device_name,
                         global_segment_size=per_rank_global_segment_size,
@@ -917,6 +922,29 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             logger.error("An error occurred while loading the configuration: %s", exc)
             raise
 
+    def _configure_hints(self, extra_config: dict) -> None:
+        hints = extra_config.get("session_hints")
+        membership = extra_config.get("session_membership", False)
+        self.session_membership = bool(hints or membership) and hasattr(
+            self.store, "attach_kv_session"
+        )
+        if membership and not self.session_membership:
+            raise ValueError("session_membership requires Mooncake attach_kv_session")
+
+        # A remote receiver delegates promotion to the client holding the SSD.
+        supports_prefetch = "enable_ssd_prefetch" in (self.store.setup.__doc__ or "")
+        self.enable_ssd_prefetch = extra_config.get(
+            "enable_ssd_prefetch",
+            supports_prefetch
+            and bool(hints or (membership and self.config.enable_ssd_offload)),
+        )
+        if self.enable_ssd_prefetch and (
+            not supports_prefetch or self.config.standalone_storage
+        ):
+            raise ValueError(
+                "SSD prefetch requires a Mooncake client with enable_ssd_prefetch support"
+            )
+
     def _validate_egm_store_pool(self, *, store_cls) -> None:
         if not self.config.enable_egm_store_pool:
             return
@@ -936,7 +964,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "Please upgrade Mooncake to 0.3.14 or later."
             )
 
-    def _setup_egm_store_pool(
+    def _setup_with_config(
         self,
         *,
         local_hostname: str,
@@ -944,8 +972,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         global_segment_size: int,
         setup_kwargs: dict,
     ) -> int:
-        # Only the setup(config) overload accepts the EGM keys; every value is
-        # passed as a string, matching Mooncake's ConfigDict.
+        # Only setup(config) accepts EGM and SSD prefetch keys.
+        # Mooncake's ConfigDict expects string values.
         setup_config = {
             "local_hostname": local_hostname,
             "metadata_server": self.config.metadata_server,
@@ -954,19 +982,22 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             "protocol": self.config.protocol,
             "rdma_devices": device_name,
             "master_server_addr": self.config.master_server_address,
-            "enable_egm_store_pool": "true",
-            "egm_numa_nodes": _resolve_egm_numa_nodes(self.config.egm_numa_nodes),
         }
+        if self.config.enable_egm_store_pool:
+            setup_config["enable_egm_store_pool"] = "true"
+            setup_config["egm_numa_nodes"] = _resolve_egm_numa_nodes(
+                self.config.egm_numa_nodes
+            )
+            logger.info(
+                "Setting up Mooncake store with an EGM-backed pool of %d bytes on "
+                "NUMA node(s) %s.",
+                global_segment_size,
+                setup_config["egm_numa_nodes"],
+            )
         for key, value in setup_kwargs.items():
             setup_config[key] = (
                 str(value).lower() if isinstance(value, bool) else str(value)
             )
-        logger.info(
-            "Setting up Mooncake store with an EGM-backed pool of %d bytes on "
-            "NUMA node(s) %s.",
-            global_segment_size,
-            setup_config["egm_numa_nodes"],
-        )
         return self.store.setup(setup_config)
 
     @staticmethod
@@ -1581,6 +1612,21 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 )
                 for i, res in zip(missing_idx, put_results):
                     io_results[i] = res
+            if session_id and self.session_membership:
+                # Shared hits skip put but still belong to this session.
+                keys = [key for key, code in zip(all_key_strs, io_results) if code == 0]
+                try:
+                    for start in range(0, len(keys), 1024):
+                        batch = keys[start : start + 1024]
+                        codes = self.store.attach_kv_session(session_id, batch)
+                        if len(codes) != len(batch) or any(codes):
+                            logger.warning(
+                                "Incomplete Mooncake KV session registration"
+                            )
+                except Exception:
+                    logger.warning(
+                        "Mooncake KV session registration failed", exc_info=True
+                    )
         else:
             io_results = self._get_batch_zero_copy_impl(
                 all_key_strs, all_ptrs, all_sizes
