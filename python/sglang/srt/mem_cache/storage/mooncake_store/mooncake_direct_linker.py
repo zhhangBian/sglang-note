@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import math
 import logging
+import math
 import threading
 import time
 from collections.abc import Sequence
@@ -287,17 +286,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             ):
                 raise ValueError("session_hints requires unsharded CP and DCP")
             if tp_rank == 0 and params.pp_rank == 0:
-                from mooncake.session_hints import HintReceiver
+                from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hints import (
+                    HintReceiver,
+                )
 
-                with open(hints) as config_file:
-                    self.hint_receiver = HintReceiver(
-                        self.storage.store,
-                        json.load(config_file),
-                        self._hint_layout(params, tp_size),
-                        self.storage.config.tenant_id,
-                        backend="linker",
-                        prefetch=True,
-                    )
+                self.hint_receiver = HintReceiver(
+                    self.storage, hints, self._hint_layout(params, tp_size)
+                )
         self.register_buffers()
         self.mla_broadcaster = None
         self.tp_group = tp_group
