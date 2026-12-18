@@ -1,12 +1,11 @@
 import itertools
-import json
 import sys
 import time
 import unittest
 from collections import deque
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import MagicMock, mock_open, patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -18,7 +17,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
     _storage_sharing,
 )
-from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hints import HintReceiver
+from sglang.srt.mem_cache.unified_cache.linker_hints import StorageHint
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
@@ -223,15 +222,8 @@ class TestOffloadAcks(CustomTestCase):
         linker.storage.batch_set_v2.assert_called_once_with([owned], None)
 
 
-class TestHintReceiver(CustomTestCase):
-    def receiver(self, *, prefetch, membership):
-        config = {
-            "endpoint": "tcp://127.0.0.1:1",
-            "workers": ["worker"],
-            "pool": "pool",
-            "namespace": "model",
-            "secret": "key",
-        }
+class TestStorageHints(CustomTestCase):
+    def linker(self, *, prefetch, membership):
         layout = {
             "page_size": 16,
             "key_prefix": "model_",
@@ -242,44 +234,44 @@ class TestHintReceiver(CustomTestCase):
         }
         methods = ["batch_probe_key", "batch_is_exist"] if prefetch else []
         if membership:
-            methods.extend(
-                [
-                    "attach_kv_session",
-                    "list_kv_session_keys",
-                    "pin_kv_session",
-                    "unpin_kv_session",
-                    "close_kv_session",
-                ]
-            )
+            methods += [
+                "attach_kv_session",
+                "list_kv_session_keys",
+                "pin_kv_session",
+                "unpin_kv_session",
+                "close_kv_session",
+            ]
         self.client = MagicMock(spec=methods)
         storage = SimpleNamespace(
             store=self.client,
             config=SimpleNamespace(tenant_id="default"),
+            use_probe_key=prefetch,
             enable_ssd_prefetch=prefetch,
             session_membership=membership,
         )
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.storage = storage
+        linker._hint_layout = layout
         sdk = SimpleNamespace(ExistOptions=SimpleNamespace)
-        with (
-            patch.dict(sys.modules, {"mooncake.store": sdk}),
-            patch("builtins.open", mock_open(read_data=json.dumps(config))),
-        ):
-            receiver = HintReceiver(storage, "receiver.json", layout)
+        with patch.dict(sys.modules, {"mooncake.store": sdk}):
+            self.actions = linker.hint_capabilities().actions
         self.request = {
-            "domain": receiver.domain,
+            "id": "test",
+            "domain": {},
             "session_id": "s",
             "pages": ["a" * 64, "b" * 64, "c" * 64],
             "max_objects": 12,
             "deadline_ms": time.time_ns() // 1_000_000 + 10000,
         }
-        return receiver
+        return linker
 
     def test_prefetch_uses_the_last_complete_tp_and_swa_boundary(self):
-        receiver = self.receiver(prefetch=True, membership=False)
-        self.assertEqual(receiver.registration["actions"], ["prefetch"])
+        linker = self.linker(prefetch=True, membership=False)
+        self.assertEqual(self.actions, ["prefetch"])
         self.client.batch_probe_key.side_effect = [[1, 1, 1, 1, 1, 0], [0, 1, 1]]
         self.client.batch_is_exist.return_value = [1] * 5
-        result = receiver._execute(dict(self.request, action="prefetch"))
-        self.assertEqual(result["submitted"], 5)
+        result = linker.handle_hint(StorageHint(**self.request, action="prefetch"))
+        self.assertEqual(result.submitted, 5)
         call = self.client.batch_is_exist.call_args
         first, second, _ = self.request["pages"]
         self.assertEqual(
@@ -290,29 +282,25 @@ class TestHintReceiver(CustomTestCase):
         self.assertTrue(call.kwargs["options"].prefetch_to_memory)
 
     def test_session_pin_never_substitutes_for_ttl_pin(self):
-        receiver = self.receiver(prefetch=False, membership=True)
-        for action in ("pin", "prefetch", "session_prefetch"):
-            result = receiver._execute(dict(self.request, action=action))
-            self.assertEqual(result["status"], "unsupported")
-        self.client.pin_kv_session.assert_not_called()
-        self.client.pin_kv_session.return_value = 0
-        result = receiver._execute(dict(self.request, action="session_pin"))
-        self.assertEqual(result["status"], "completed")
+        linker = self.linker(prefetch=False, membership=True)
+        self.assertCountEqual(self.actions, ["attach", "session_pin", "unpin", "close"])
+        result = linker.handle_hint(StorageHint(**self.request, action="session_pin"))
+        self.assertEqual(result.status, "completed")
         self.client.pin_kv_session.assert_called_once_with("s")
 
     def test_session_prefetch_filters_other_layouts(self):
-        receiver = self.receiver(prefetch=True, membership=True)
+        linker = self.linker(prefetch=True, membership=True)
         key = "model_" + self.request["pages"][0] + "_0"
         self.client.list_kv_session_keys.side_effect = [
             SimpleNamespace(keys=["other_" + key], next_cursor="next"),
             SimpleNamespace(keys=[key, key + "_extra"], next_cursor=""),
         ]
         self.client.batch_is_exist.return_value = [1]
-        result = receiver._execute(dict(self.request, action="session_prefetch"))
-        self.assertEqual(result["submitted"], 1)
-        self.client.batch_is_exist.assert_called_once_with(
-            [key], options=receiver.options
+        result = linker.handle_hint(
+            StorageHint(**self.request, action="session_prefetch")
         )
+        self.assertEqual(result.submitted, 1)
+        self.assertEqual(self.client.batch_is_exist.call_args.args[0], [key])
 
 
 class TestStorageSharing(CustomTestCase):
@@ -334,7 +322,7 @@ class TestStorageSharing(CustomTestCase):
             lambda keys, transfer, suffix: ([suffix], 1)
         )
         params = SimpleNamespace(pp_size=1, attn_cp_rank=0, swa_retain_window=17)
-        layout = linker._hint_layout(params, 2)
+        layout = linker._build_hint_layout(params, 2)
         self.assertEqual(layout["key_prefix"], "model_")
         kv, swa = layout["pools"]
         self.assertEqual(kv["suffixes"], ["tpshared_v1_cp0_pp0"])

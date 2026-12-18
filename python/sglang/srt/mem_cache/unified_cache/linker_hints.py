@@ -1,0 +1,181 @@
+"""Authenticated, out-of-band storage hints for external cache linkers."""
+
+from __future__ import annotations
+
+import hmac
+import logging
+import re
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from collections.abc import Callable
+
+import msgspec
+import zmq
+
+from sglang.srt.utils.network import zmq_connect
+
+logger = logging.getLogger(__name__)
+_MAX_RECEIPTS = 1024
+_PAGE = re.compile("[0-9a-f]{64}")
+
+
+class HintCapabilities(msgspec.Struct, kw_only=True):
+    """Advertise a stable physical layout ID and trailing page count per pool."""
+
+    backend: str
+    tenant: str
+    layout_id: str
+    page_size: int
+    windows: dict[str, int]
+    actions: list[str]
+    tiers: dict[str, str]
+
+
+class StorageHint(msgspec.Struct, kw_only=True):
+    """Pages are ordered SHA-256 storage hashes. Deadlines are Unix milliseconds."""
+
+    id: str
+    domain: dict
+    action: str
+    session_id: str
+    pages: list[str]
+    max_objects: int
+    deadline_ms: int
+    deadlines: dict[str, list[int]] | None = None
+
+    def expired(self) -> bool:
+        return time.time_ns() // 1_000_000 >= self.deadline_ms
+
+
+class HintResult(msgspec.Struct, omit_defaults=True):
+    status: str
+    code: str | None = None
+    submitted: int = 0
+    missing: int = 0
+    pinned: bool | None = None
+
+
+class HintReceiver:
+    """One DEALER per participating linker. Only this thread calls the handler."""
+
+    def __init__(
+        self,
+        config_path: str,
+        capabilities: HintCapabilities,
+        handler: Callable[[StorageHint], HintResult],
+    ):
+        with open(config_path, "rb") as config_file:
+            config = msgspec.json.decode(config_file.read())
+        self.endpoint = config["endpoint"]
+        self.secret = config["secret"].encode()
+        self.limit = int(config.get("max_objects", 65536))
+        if not self.endpoint.startswith("tcp://") or not self.secret or self.limit <= 0:
+            raise ValueError("Invalid session hint endpoint, secret or object limit")
+        actions = capabilities.actions
+        if "actions" in config:
+            actions = [action for action in actions if action in config["actions"]]
+        if not actions or not config["workers"]:
+            raise ValueError("Session hints require supported actions and workers")
+        self.domain = {
+            "pool": config["pool"],
+            "tenant": capabilities.tenant,
+            "namespace": config["namespace"],
+            "layout_id": capabilities.layout_id,
+            "page_size": capabilities.page_size,
+            "windows": capabilities.windows,
+        }
+        self.registration = {
+            "kind": "register",
+            "backend": capabilities.backend,
+            "role": "linker",
+            "workers": config["workers"],
+            "domain": self.domain,
+            "tiers": capabilities.tiers,
+            "actions": actions,
+        }
+        self.handler = handler
+        self.stop = threading.Event()
+        self._active: StorageHint | None = None
+        self.thread = threading.Thread(
+            target=self._run, name="linker-hints", daemon=True
+        )
+
+    def start(self):
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        # Stop between storage batches, before the linker releases its client.
+        active = self._active
+        if active is not None:
+            active.deadline_ms = 0
+        self.thread.join()
+
+    def _execute(self, hint: StorageHint) -> HintResult:
+        if (
+            hint.domain != self.domain
+            or hint.action not in self.registration["actions"]
+        ):
+            return HintResult("unsupported")
+        if hint.expired():
+            return HintResult("deferred", "expired")
+        if hint.action in ("prefetch", "attach", "pin") and not hint.pages:
+            return HintResult("failed", "invalid_pages")
+        if not all(_PAGE.fullmatch(page) for page in hint.pages):
+            return HintResult("failed", "invalid_pages")
+        hint.max_objects = min(self.limit, hint.max_objects)
+        if hint.max_objects <= 0:
+            return HintResult("deferred", "budget")
+        self._active = hint
+        try:
+            if self.stop.is_set():
+                return HintResult("deferred", "expired")
+            return self.handler(hint)
+        except Exception:
+            logger.warning("Storage hint failed", exc_info=True)
+            return HintResult("unknown", "storage_error")
+        finally:
+            self._active = None
+
+    def _run(self):
+        identity = uuid.uuid4().hex.encode()
+        replies = OrderedDict()
+
+        def sign(payload):
+            return hmac.digest(self.secret, identity + payload, "sha256")
+
+        def send(message):
+            payload = msgspec.json.encode(message)
+            socket.send_multipart([sign(payload), payload])
+
+        with zmq.Context.instance().socket(zmq.DEALER) as socket:
+            socket.identity = identity
+            socket.linger = 0
+            socket.immediate = 1
+            socket.sndtimeo = 100
+            socket.sndhwm = socket.rcvhwm = 32
+            socket.maxmsgsize = 8 << 20
+            zmq_connect(socket, self.endpoint)
+            next_register = 0
+            while not self.stop.is_set():
+                try:
+                    if time.monotonic() >= next_register:
+                        next_register = time.monotonic() + 1
+                        send(self.registration)
+                    if not socket.poll(100):
+                        continue
+                    signature, payload = socket.recv_multipart()
+                    if not hmac.compare_digest(signature, sign(payload)):
+                        continue
+                    hint = msgspec.json.decode(payload, type=StorageHint)
+                    if hint.id not in replies:
+                        replies[hint.id] = self._execute(hint)
+                        if len(replies) > _MAX_RECEIPTS:
+                            replies.popitem(last=False)
+                    send({"kind": "reply", "id": hint.id, "update": replies[hint.id]})
+                except zmq.Again:
+                    continue
+                except (ValueError, TypeError):
+                    logger.warning("Invalid Router hint", exc_info=True)
