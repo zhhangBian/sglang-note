@@ -23,7 +23,6 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
-    restorable_prefixes,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
@@ -32,6 +31,7 @@ from sglang.srt.mem_cache.unified_cache.linker_hints import (
     HintCapabilities,
     HintResult,
     StorageHint,
+    restorable_prefixes,
     select_hint_keys,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (

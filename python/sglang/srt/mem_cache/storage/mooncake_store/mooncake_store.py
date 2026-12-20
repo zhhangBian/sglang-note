@@ -25,7 +25,6 @@ from sglang.srt.mem_cache.hicache_storage import (
     SidecarPoolSpec,
     disabled_l3_layout,
     l3_page_span,
-    restorable_prefixes,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
 from sglang.srt.mem_cache.pool_host import HostKVCache, HostTensorAllocator
@@ -35,6 +34,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     parse_hbm_segment_size,
     resolve_hbm_segment_bytes,
 )
+from sglang.srt.mem_cache.unified_cache.linker_hints import restorable_prefixes
 from sglang.srt.observability.metrics_collector import StorageMetrics
 from sglang.srt.runtime_context import get_schedule
 

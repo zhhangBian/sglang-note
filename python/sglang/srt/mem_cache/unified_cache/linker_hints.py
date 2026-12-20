@@ -14,11 +14,7 @@ from collections.abc import Callable
 import msgspec
 import zmq
 
-from sglang.srt.mem_cache.hicache_storage import (
-    PoolHitPolicy,
-    PoolTransfer,
-    restorable_prefixes,
-)
+from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolTransfer
 from sglang.srt.utils.network import zmq_connect
 
 logger = logging.getLogger(__name__)
@@ -52,6 +48,36 @@ class StorageHint(msgspec.Struct, kw_only=True):
 
     def expired(self) -> bool:
         return time.time_ns() // 1_000_000 >= self.deadline_ms
+
+
+def restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> list[int]:
+    """Return every valid prefix length in pages, in increasing order.
+
+    Sliding windows can leave gaps, so consumers must intersect the candidate
+    lengths across pools and ranks before choosing the longest prefix.
+    """
+    if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+        end = page_exists.index(False) if False in page_exists else len(page_exists)
+        return list(range(1, end + 1))
+    if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+        window = max(1, len(transfer.keys or ()))
+        run = 0
+        ends = []
+        for end, present in enumerate(page_exists, start=1):
+            run = run + 1 if present else 0
+            if run >= min(end, window):
+                ends.append(end)
+        return ends
+    if transfer.hit_policy == PoolHitPolicy.BLOCK_GROUPS:
+        # A compressed block has one key at its final page.
+        block = max(1, int(transfer.block_pages))
+        ends = []
+        for end in range(block, len(page_exists) + 1, block):
+            if not page_exists[end - 1]:
+                break
+            ends.append(end)
+        return ends
+    raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
 
 
 def select_hint_keys(
