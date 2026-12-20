@@ -14,6 +14,11 @@ from collections.abc import Callable
 import msgspec
 import zmq
 
+from sglang.srt.mem_cache.hicache_storage import (
+    PoolHitPolicy,
+    PoolTransfer,
+    restorable_prefixes,
+)
 from sglang.srt.utils.network import zmq_connect
 
 logger = logging.getLogger(__name__)
@@ -47,6 +52,60 @@ class StorageHint(msgspec.Struct, kw_only=True):
 
     def expired(self) -> bool:
         return time.time_ns() // 1_000_000 >= self.deadline_ms
+
+
+def select_hint_keys(
+    hint: StorageHint,
+    widths: dict[str, int],
+    build_keys: Callable[[str, list[str]], list[str]],
+    *,
+    probe: Callable[[list[str]], list[int]] | None,
+    batch_size: int,
+) -> tuple[list[str], bool]:
+    """Select objects at the longest common restore point, reporting truncation.
+
+    Charge all writers before probing, including candidate window pages.
+    Each pool lists the objects of a page together, in page order.
+    """
+    if not widths or min(widths.values()) <= 0 or batch_size <= 0:
+        raise ValueError("Invalid hint pool width or batch size")
+    pages = hint.pages[: hint.max_objects // sum(widths.values())]
+    if not pages:
+        return [], True
+    ends = set(range(1, len(pages) + 1))
+    groups = []
+    for name, width in widths.items():
+        keys = build_keys(name, pages)
+        if len(keys) != len(pages) * width:
+            raise ValueError(f"Unexpected object count for pool {name}")
+        window = hint.domain["windows"][name]
+        groups.append((keys, width, window))
+        if probe is None:
+            continue
+        hits = []
+        for start in range(0, len(keys), batch_size):
+            if hint.expired():
+                return [], True
+            batch = keys[start : start + batch_size]
+            codes = probe(batch)
+            if len(codes) != len(batch) or any(code not in (0, 1) for code in codes):
+                raise ValueError("Invalid storage probe result")
+            hits.extend(codes)
+        exists = [all(hits[i : i + width]) for i in range(0, len(keys), width)]
+        transfer = PoolTransfer(name=name)
+        if window:
+            transfer.hit_policy = PoolHitPolicy.TRAILING_PAGES
+            transfer.keys = pages[-window:]
+        ends.intersection_update(restorable_prefixes(transfer, exists))
+        if not ends:
+            return [], False
+
+    end = max(ends)
+    selected = []
+    for keys, width, window in groups:
+        start = max(0, end - window) if window else 0
+        selected.extend(keys[start * width : end * width])
+    return selected, len(pages) < len(hint.pages)
 
 
 class HintResult(msgspec.Struct, omit_defaults=True):

@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     SidecarPoolSpec,
     disabled_l3_layout,
     l3_page_span,
+    restorable_prefixes,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
 from sglang.srt.mem_cache.pool_host import HostKVCache, HostTensorAllocator
@@ -630,6 +631,7 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+    SESSION_BATCH_SIZE = 1024
     replica_num: int = 1
     dfs_replica_num: int = 0
     _use_custom_replica_config: bool = False
@@ -1278,6 +1280,35 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             return None
         return [group_ids[i] for i in indices]
 
+    def describe_l3_pool(
+        self,
+        name: str,
+        source: str,
+        windows: Mapping[str, int],
+        *,
+        policy: PoolHitPolicy | None = None,
+        writers: Sequence[str | None] = (None,),
+    ) -> dict | None:
+        """Describe a pool using the keys written by the local or supplied ranks."""
+        if policy is None:
+            policy = (
+                PoolHitPolicy.TRAILING_PAGES
+                if source in windows
+                else PoolHitPolicy.ALL_PAGES
+            )
+        transfer = PoolTransfer(name=name)
+        suffixes = []
+        for writer in writers:
+            keys, _ = self._get_hybrid_page_component_keys([""], transfer, writer)
+            suffixes.extend(keys)
+        entry = {"pool": str(name), "suffixes": suffixes, "hit_policy": policy.value}
+        if policy == PoolHitPolicy.TRAILING_PAGES:
+            window = windows.get(source)
+            if window is None or window <= 0:
+                return None
+            entry["trailing_pages"] = window
+        return entry
+
     def describe_l3_object_layout(
         self,
         *,
@@ -1348,33 +1379,18 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if pool_name == PoolName.KV and kv_described:
                 continue
             spec = specs.get(pool_name)
-            policy = (
-                spec.hit_policy
-                if spec is not None
-                else (
-                    PoolHitPolicy.TRAILING_PAGES
-                    if pool_name in trailing_pages
-                    else PoolHitPolicy.ALL_PAGES
+            entry = self.describe_l3_pool(
+                pool_name,
+                spec.indices_from_pool if spec else pool_name,
+                trailing_pages,
+                policy=spec.hit_policy if spec else None,
+            )
+            if entry is None:
+                return disabled_l3_layout(
+                    f"Unknown or non-positive trailing-page window for pool {pool_name}",
+                    backend="mooncake",
+                    page_size=page_size,
                 )
-            )
-            suffixes, _ = self._get_hybrid_page_component_keys(
-                [""], PoolTransfer(name=pool_name)
-            )
-            entry = {
-                "pool": str(pool_name),
-                "suffixes": suffixes,
-                "hit_policy": policy.value,
-            }
-            if policy == PoolHitPolicy.TRAILING_PAGES:
-                source = spec.indices_from_pool if spec is not None else pool_name
-                window = trailing_pages.get(source)
-                if window is None or window <= 0:
-                    return disabled_l3_layout(
-                        f"Unknown or non-positive trailing-page window for pool {pool_name}",
-                        backend="mooncake",
-                        page_size=page_size,
-                    )
-                entry["trailing_pages"] = window
             pools.append(entry)
         draft_pool = self.registered_pools.get(PoolName.DRAFT)
         draft_swa_pool = self.registered_pools.get(PoolName.DRAFT_SWA)
@@ -1605,42 +1621,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 ]
             else:
                 page_exists = [False] * kv_pages
-            boundary = 0
-            pool_restorable = []
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                try:
-                    boundary = page_exists.index(False)
-                except ValueError:
-                    boundary = kv_pages
-                pool_restorable = list(range(1, boundary + 1))
-            elif transfer.hit_policy == PoolHitPolicy.BLOCK_GROUPS:
-                # Compressed-block pools (DeepSeek-V4 C128) keep one key per
-                # block. Only endpoints of leading complete blocks are valid
-                # restore boundaries; the query span starts on a block boundary.
-                block = max(1, int(transfer.block_pages))
-                complete = 0
-                for idx in range(block - 1, kv_pages, block):
-                    if not page_exists[idx]:
-                        break
-                    complete += 1
-                boundary = complete * block
-                pool_restorable = list(range(block, boundary + 1, block))
-            elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                # A stop point works when the window ending there is complete,
-                # so scan every one instead of stopping at the longest.
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                for prefix_len in range(kv_pages, 0, -1):
-                    if all(
-                        page_exists[i]
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        pool_restorable.append(prefix_len)
-                        if boundary == 0:
-                            boundary = prefix_len
-            else:
-                raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
-            if boundary:
-                hit_count[transfer.name] = boundary
+            pool_restorable = restorable_prefixes(transfer, page_exists)
+            if pool_restorable:
+                hit_count[transfer.name] = pool_restorable[-1]
             pool_restorable_set = set(pool_restorable)
             restorable = [p for p in restorable if p in pool_restorable_set]
 
@@ -1663,6 +1646,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         keys, pool_transfers, extra_info, probe=False
                     )
         return PoolTransferResult(final_pages, hit_count, restorable)
+
+    def attach_session_keys(self, session_id: str, keys: list[str]) -> int | None:
+        """Count successful associations, or report an incomplete batch reply."""
+        codes = self.store.attach_kv_session(session_id, keys)
+        return codes.count(0) if len(codes) == len(keys) else None
 
     def _batch_io_v2(
         self,
@@ -1756,10 +1744,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 # Shared hits skip put but still belong to this session.
                 keys = [key for key, code in zip(all_key_strs, io_results) if code == 0]
                 try:
-                    for start in range(0, len(keys), 1024):
-                        batch = keys[start : start + 1024]
-                        codes = self.store.attach_kv_session(session_id, batch)
-                        if len(codes) != len(batch) or any(codes):
+                    for start in range(0, len(keys), self.SESSION_BATCH_SIZE):
+                        batch = keys[start : start + self.SESSION_BATCH_SIZE]
+                        if self.attach_session_keys(session_id, batch) != len(batch):
                             logger.warning(
                                 "Incomplete Mooncake KV session registration"
                             )
