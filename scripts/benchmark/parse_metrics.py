@@ -500,6 +500,26 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
         if ssd_hit is not None and dram_hit is not None and (dram_hit + ssd_hit) > 0
         else None
     )
+    blk_w_delta = delta(blk_write)
+    proc_w_delta = delta(eng_disk_write)
+    # Mooncake 0.3.14 also counts write-through offload reads in mem_cache_hit_bytes_total.
+    write_through_bytes = blk_w_delta if blk_w_delta is not None else proc_w_delta
+    if ssd_hit is not None and dram_hit is not None and write_through_bytes is not None:
+        net_dram_hit = max(0.0, dram_hit - write_through_bytes)
+        net_denom = net_dram_hit + ssd_hit
+        ssd_hit_share_net = round(ssd_hit / net_denom, 4) if net_denom > 0 else None
+        ssd_hit_share_net_method = "file_cache_hit / (max(0, mem_cache_hit - write_bytes) + file_cache_hit)"
+    else:
+        net_dram_hit = None
+        ssd_hit_share_net = None
+        ssd_hit_share_net_method = None
+    proc_r_delta = delta(eng_disk_read)
+    blk_r_delta = delta(blk_read)
+    blk_read_ratio = (
+        round(blk_r_delta / proc_r_delta, 4)
+        if proc_r_delta is not None and proc_r_delta > 0 and blk_r_delta is not None
+        else None
+    )
 
     return {
         "available": True,
@@ -519,15 +539,19 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
         "linker_offload_duration_s": sum_worker_delta("sglang:linker_offload_duration_seconds_sum"),
         "tp0_input_overhead_s": tp0_overhead,
         "queue_wait_mean_s": round(q_sum / q_cnt, 4) if (q_sum is not None and q_cnt and q_cnt > 0) else None,
-        "process_io_read_bytes": delta(eng_disk_read),
-        "process_io_write_bytes": delta(eng_disk_write),
-        "block_device_read_bytes": delta(blk_read),
-        "block_device_write_bytes": delta(blk_write),
+        "process_io_read_bytes": proc_r_delta,
+        "process_io_write_bytes": proc_w_delta,
+        "block_device_read_bytes": blk_r_delta,
+        "block_device_write_bytes": blk_w_delta,
+        "block_device_read_ratio": blk_read_ratio,
         "master_ssd_read_bytes": delta(store_series.get("master_ssd_read_bytes_total", [])),
         "master_ssd_write_bytes": delta(store_series.get("master_ssd_write_bytes_total", [])),
         "master_dram_hit_bytes": dram_hit,
+        "master_dram_hit_bytes_net_inference": round(net_dram_hit, 4) if net_dram_hit is not None else None,
         "master_ssd_hit_bytes": ssd_hit,
         "ssd_hit_share_of_l2_l3": ssd_hit_share,
+        "ssd_hit_share_net_inference": ssd_hit_share_net,
+        "ssd_hit_share_net_inference_method": ssd_hit_share_net_method,
         "gpu_cache_hit_ratio": round(device_cached_tok / prompt_tok, 4) if (device_cached_tok is not None and prompt_tok and prompt_tok > 0) else None,
         "engine_cache_hit_ratio": round(cached_tok / prompt_tok, 4) if (cached_tok is not None and prompt_tok and prompt_tok > 0) else None,
         "recompute_ratio": round(eff_prefill / prompt_tok, 4) if (eff_prefill is not None and prompt_tok and prompt_tok > 0) else None,
@@ -719,11 +743,19 @@ def parse_run(run_dir: Path, duration: float | None, stabilize: float) -> dict[s
     discard_audit = parse_bucket_discard_logs(run_dir)
     control_audit = parse_lifecycle_control_audit(lifecycle_path)
 
+    proc_r = telemetry.get("process_io_read_bytes") or 0
+    blk_r = telemetry.get("block_device_read_bytes")
+    blk_ratio = telemetry.get("block_device_read_ratio")
+    physical_nvme_verified = bool(
+        (blk_ratio is not None and blk_ratio >= 0.85)
+        or (discard_audit["entries"] > 0 and discard_audit["failures"] == 0 and (blk_ratio is None or blk_ratio >= 0.85))
+    )
+
     eviction_policy = (meta.get("mooncake_environment") or {}).get("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY")
     if eviction_policy == "none":
         warnings.append("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY is 'none' (expected bounded fifo/lru)")
-    if aiperf_profile.is_file() and discard_audit["entries"] == 0:
-        warnings.append("No TOKENCAKE_BUCKET_DISCARD proof found in logs; verify preadv + POSIX_FADV_DONTNEED")
+    if aiperf_profile.is_file() and discard_audit["entries"] == 0 and not (blk_ratio is not None and blk_ratio >= 0.85):
+        warnings.append("No TOKENCAKE_BUCKET_DISCARD proof found and block_device_read_ratio < 0.85; verify preadv + POSIX_FADV_DONTNEED")
     if discard_audit["failures"] > 0:
         warnings.append(f"TOKENCAKE_BUCKET_DISCARD reported {discard_audit['failures']} fadvise failures")
     if control_audit["control_non_2xx"] > 0:
@@ -735,12 +767,10 @@ def parse_run(run_dir: Path, duration: float | None, stabilize: float) -> dict[s
         warnings.append(f"lifecycle.jsonl recorded {control_audit['control_errors']} control_error events")
     if control_audit["cleanup_errors"] > 0:
         warnings.append(f"lifecycle.jsonl recorded {control_audit['cleanup_errors']} cleanup_error events")
-    proc_r = telemetry.get("process_io_read_bytes") or 0
-    blk_r = telemetry.get("block_device_read_bytes")
-    if proc_r > (100 << 20) and blk_r is not None and blk_r < proc_r * 0.1:
+    if proc_r > (100 << 20) and blk_r is not None and (blk_ratio is None or blk_ratio < 0.85):
         warnings.append(
-            f"Process read_bytes ({proc_r:.0f}) >> block_device_read_bytes ({blk_r:.0f}); "
-            "check whether fuse2fs or OS page cache bypassed physical NVMe reads"
+            f"block_device_read_bytes ({blk_r:.0f}) / process_io_read_bytes ({proc_r:.0f}) = "
+            f"{(blk_ratio or 0.0):.2%} < 85%; check whether fuse2fs or OS page cache bypassed physical NVMe reads"
         )
 
     provenance = {
@@ -760,6 +790,8 @@ def parse_run(run_dir: Path, duration: float | None, stabilize: float) -> dict[s
         "storage_and_engine": telemetry,
         "fairness_audit": {
             "eviction_policy": eviction_policy,
+            "physical_nvme_verified": physical_nvme_verified,
+            "block_device_read_ratio": blk_ratio,
             "bucket_discard": discard_audit,
             "control_audit": control_audit,
             "warnings": warnings,
@@ -797,6 +829,9 @@ def write_csv_row(report: dict[str, Any], csv_path: Path, label: str) -> None:
         "process_io_write_bytes": s.get("process_io_write_bytes"),
         "block_device_read_bytes": s.get("block_device_read_bytes"),
         "block_device_write_bytes": s.get("block_device_write_bytes"),
+        "block_device_read_ratio": s.get("block_device_read_ratio"),
+        "ssd_hit_share_of_l2_l3": s.get("ssd_hit_share_of_l2_l3"),
+        "ssd_hit_share_net_inference": s.get("ssd_hit_share_net_inference"),
         "worker_load_skew_max_over_min": s.get("worker_load_skew_max_over_min"),
         "recompute_ratio": s.get("recompute_ratio"),
         "rl_step_time_mean_s": (rl.get("step_time_s") or {}).get("mean"),

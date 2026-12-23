@@ -270,10 +270,27 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
         assert report["storage_and_engine"]["consecutive_pairs"] == 2
         assert report["storage_and_engine"]["worker_switches"] == 1
         assert report["storage_and_engine"]["worker_switch_rate"] == 0.5
+        assert report["fairness_audit"]["physical_nvme_verified"] is False
         assert report["fairness_audit"]["control_audit"]["control_non_2xx"] == 1
         assert report["fairness_audit"]["control_audit"]["cleanup_errors"] == 1
         assert any("non-2xx" in w for w in report["fairness_audit"]["warnings"])
         assert any("cleanup_error" in w for w in report["fairness_audit"]["warnings"])
+
+        # Verify physical_nvme_verified passes via block_device_read_ratio >= 0.85 even without discard log flush,
+        # and verify net-inference ssd_hit_share subtracts write-through bytes.
+        (tmp / "worker.log").unlink()
+        trows = [json.loads(line) for line in (tmp / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()]
+        trows[0]["block_device_write_bytes"] = 0
+        trows[1]["block_device_read_bytes"] = 490_000_000  # 98% of 500_000_000
+        trows[1]["block_device_write_bytes"] = 100
+        (tmp / "telemetry.jsonl").write_text("\n".join(json.dumps(r) for r in trows) + "\n", encoding="utf-8")
+        nvme_rep = json.loads(subprocess.check_output([
+            sys.executable, str(SCRIPTS / "parse_metrics.py"), str(tmp), "--duration", "10",
+        ], text=True))
+        assert nvme_rep["fairness_audit"]["physical_nvme_verified"] is True
+        assert nvme_rep["storage_and_engine"]["block_device_read_ratio"] == 0.98
+        assert not any("POSIX_FADV_DONTNEED" in w for w in nvme_rep["fairness_audit"]["warnings"])
+        assert nvme_rep["storage_and_engine"]["ssd_hit_share_net_inference"] == 0.6667
         assert report["performance"]["ttft_ms"]["p50"] == 140.0
         assert report["performance"]["ttft_ms"]["p99"] == 190.0
         assert report["storage_and_engine"]["dram_evicted_tokens"] == 320.0
@@ -298,6 +315,10 @@ def test_baselines_config_valid() -> None:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert cfg["common"]["mooncake_eviction_policy"] in ("fifo", "lru")
     assert cfg["common"]["page_cache_discard"] is True
+    cal = cfg["workloads"]["agentx_128k_qwen3_32b"]["calibrated_2xtp2"]
+    assert cal["dram_gib_per_rank"] == 48
+    assert cal["concurrency"] == 24
+    assert cal["eviction_high_watermark"] == 0.85
     for name in (
         "sglang_naive",
         "sglang_rfc_base",
