@@ -314,7 +314,8 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         "--endpoint-type", "chat", "--use-server-token-count", "--streaming",
         "--extra-inputs", "ignore_eos:true", "--concurrency", str(args.concurrency),
         "--cache-bust", "first_turn_prefix", "--session-header", "x-sgl-routing-key",
-        "--trajectory-start-min-ratio", "0.0", "--trajectory-start-max-ratio", "1.0",
+        "--trajectory-start-min-ratio", str(args.trajectory_start_min_ratio),
+        "--trajectory-start-max-ratio", str(args.trajectory_start_max_ratio),
         "--burst-phase-starts",
         "--system-idle-gap-cap-seconds", str(args.idle_gap_cap_s),
         "--random-seed", str(args.seed),
@@ -611,6 +612,9 @@ def run_live(args: argparse.Namespace, plan: dict[str, Any]) -> None:
                 pass
         if job.poll() != 0:
             raise RuntimeError(f"AIPerf failed or timed out: rc={job.returncode}")
+        profile_export = out_dir / "agentx" / "profile_export.jsonl"
+        if not profile_export.is_file() or profile_export.stat().st_size == 0:
+            raise RuntimeError(f"AIPerf exited 0 but produced missing/empty export: {profile_export}")
 
     # Parse metrics after clean teardown (so worker destructor logs flush).
     parse_script = Path(__file__).resolve().parent / "parse_metrics.py"
@@ -683,6 +687,8 @@ def main() -> None:
     parser.add_argument("--stabilize", type=int, default=60)
     parser.add_argument("--wait-seconds", type=int, default=3600)
     parser.add_argument("--idle-gap-cap-s", type=int, default=10)
+    parser.add_argument("--trajectory-start-min-ratio", type=float, default=0.0)
+    parser.add_argument("--trajectory-start-max-ratio", type=float, default=0.0)
     parser.add_argument("--telemetry-interval-s", type=float, default=5.0)
     parser.add_argument("--seed", type=int, default=20261223)
     parser.add_argument("--append-csv", type=Path, default=None)

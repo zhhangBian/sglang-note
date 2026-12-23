@@ -140,7 +140,7 @@ def sum_by_base(
     vals = [
         v for k, v in samples.items()
         if k.split("{", 1)[0] == base
-        and (not tp_rank_zero_only or 'tp_rank="0"' in k or "{" not in k)
+        and (not tp_rank_zero_only or "tp_rank=" not in k or 'tp_rank="0"' in k)
         and (required_label is None or required_label in k)
     ]
     return sum(vals) if vals else None
@@ -430,6 +430,13 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
                 dev_cached = sum_by_base(em, "sglang:cached_tokens_total", tp_rank_zero_only=True, required_label='cache_source="device"')
                 if dev_cached is not None:
                     bucket.setdefault("sglang:cached_tokens_device", []).append(dev_cached)
+                for mode in ("input", "device_hit", "host_hit", "storage_hit"):
+                    mval = sum_by_base(
+                        em, "sglang:prefill_effective_tokens_total",
+                        tp_rank_zero_only=True, required_label=f'mode="{mode}"',
+                    )
+                    if mval is not None:
+                        bucket.setdefault(f"sglang:prefill_effective_{mode}", []).append(mval)
                 tp0_stage = sum_by_base(
                     em, "sglang:scheduler_stage_seconds_total",
                     tp_rank_zero_only=True, required_label='category="process_input_requests"',
@@ -449,9 +456,17 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
         prompt_tok = sum_worker_delta("sglang:prompt_tokens_total")
     cached_tok = sum_worker_delta("sglang:cached_tokens_total")
     device_cached_tok = sum_worker_delta("sglang:cached_tokens_device")
+    prefill_eff_input = sum_worker_delta("sglang:prefill_effective_input")
+    prefill_eff_dev = sum_worker_delta("sglang:prefill_effective_device_hit")
+    prefill_eff_host = sum_worker_delta("sglang:prefill_effective_host_hit")
+    prefill_eff_storage = sum_worker_delta("sglang:prefill_effective_storage_hit")
     eff_prefill = sum_worker_delta("sglang:uncached_prompt_tokens_histogram_sum")
     if eff_prefill is None:
-        eff_prefill = sum_worker_delta("sglang:prefill_effective_tokens_total")
+        eff_prefill = prefill_eff_input if prefill_eff_input is not None else sum_worker_delta("sglang:prefill_effective_tokens_total")
+    if device_cached_tok is None and prefill_eff_dev is not None:
+        device_cached_tok = prefill_eff_dev
+    if cached_tok is None and any(x is not None for x in (prefill_eff_dev, prefill_eff_host, prefill_eff_storage)):
+        cached_tok = sum(x or 0.0 for x in (prefill_eff_dev, prefill_eff_host, prefill_eff_storage))
     recompute_fallback = sum_worker_delta("sglang:recompute_fallback_tokens_total")
     q_sum = sum_worker_delta("sglang:queue_time_seconds_sum")
     q_cnt = sum_worker_delta("sglang:queue_time_seconds_count")

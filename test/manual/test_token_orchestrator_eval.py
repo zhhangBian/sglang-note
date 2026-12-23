@@ -209,6 +209,9 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
                     'sglang:queue_time_seconds_sum{tp_rank="0"} 0\n'
                     'sglang:queue_time_seconds_count{tp_rank="0"} 0\n'
                     'sglang:scheduler_stage_seconds_total{category="process_input_requests",tp_rank="0"} 0\n'
+                    'sglang:num_requests_total{engine_type="unified",is_streaming="true",model_name="qwen3-agentx"} 0\n'
+                    'sglang:prefill_effective_tokens_total{mode="input",tp_rank="0"} 0\n'
+                    'sglang:prefill_effective_tokens_total{mode="device_hit",tp_rank="0"} 0\n'
                 ),
                 "store_metrics": (
                     "mem_cache_hit_bytes_total 0\n"
@@ -234,6 +237,9 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
                     'sglang:queue_time_seconds_sum{tp_rank="0"} 20.0\n'
                     'sglang:queue_time_seconds_count{tp_rank="0"} 10\n'
                     'sglang:scheduler_stage_seconds_total{category="process_input_requests",tp_rank="0"} 1.2\n'
+                    'sglang:num_requests_total{engine_type="unified",is_streaming="true",model_name="qwen3-agentx"} 42\n'
+                    'sglang:prefill_effective_tokens_total{mode="input",tp_rank="0"} 2500\n'
+                    'sglang:prefill_effective_tokens_total{mode="device_hit",tp_rank="0"} 2000\n'
                 ),
                 "store_metrics": (
                     "mem_cache_hit_bytes_total 400\n"
@@ -261,6 +267,7 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
         assert report["storage_and_engine"]["block_device_read_bytes"] == 0.0
         assert report["storage_and_engine"]["recompute_ratio"] == 0.25
         assert report["storage_and_engine"]["ssd_hit_share_of_l2_l3"] == 0.6
+        assert report["storage_and_engine"]["worker_requests"]["0"] == 42.0
         assert report["fairness_audit"]["bucket_discard"]["reads"] == 10
         assert any("none" in w.lower() for w in report["fairness_audit"]["warnings"])
         assert any("fuse2fs" in w.lower() or "page cache" in w.lower() for w in report["fairness_audit"]["warnings"])
@@ -364,6 +371,8 @@ def test_run_agentx_linker_dry_run_and_guards() -> None:
         assert "--enable-unified-cache-external-linker" in wcmd
         assert "--enable-hierarchical-cache" not in wcmd
         assert "--kv-events-config" in wcmd
+        acmd = launch["aiperf_cmd"]
+        assert acmd[acmd.index("--trajectory-start-max-ratio") + 1] == "0.0"
         assert (out / "orchestrator.json").is_file()
         assert (out / "receiver-0.json").is_file()
         assert (out / "receiver-1.json").is_file()
