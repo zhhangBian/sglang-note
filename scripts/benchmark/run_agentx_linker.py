@@ -550,7 +550,9 @@ def run_live(args: argparse.Namespace, plan: dict[str, Any]) -> None:
 
         lifecycle_proc: subprocess.Popen[Any] | None = None
         if plan["lifecycle_script"]:
-            sock_path = tmp_dir / "agentx-events.sock"
+            sock_path = tmp_dir / f"ax-{os.getpid()}.sock"
+            sock_path.unlink(missing_ok=True)
+            stack.callback(lambda p=sock_path: p.unlink(missing_ok=True))
             lc_mode = map_lifecycle_mode(plan["rendered_configs"]["actions"])
             aiperf_env.update({
                 "AGENTX_ROUTER": f"http://127.0.0.1:{ports['router']}",
@@ -576,6 +578,8 @@ def run_live(args: argparse.Namespace, plan: dict[str, Any]) -> None:
                 15,
                 "agentx_lifecycle",
             )
+            if lifecycle_proc.poll() is not None:
+                raise RuntimeError(f"agentx_lifecycle exited prematurely with code {lifecycle_proc.returncode}")
 
         aiperf_log = stack.enter_context((out_dir / "agentx.log").open("w", encoding="utf-8"))
         telemetry_fp = stack.enter_context((out_dir / "telemetry.jsonl").open("w", encoding="utf-8"))

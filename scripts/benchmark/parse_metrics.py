@@ -702,6 +702,10 @@ def parse_run(run_dir: Path, duration: float | None, stabilize: float) -> dict[s
     warnings: list[str] = []
     if aiperf_profile.is_file():
         start_ns, stop_ns = parse_aiperf_window(lifecycle_path, duration, stabilize)
+        if not lifecycle_path.is_file() or lifecycle_path.stat().st_size == 0:
+            warnings.append("lifecycle.jsonl is missing or empty; steady-state window slicing and switch rate skipped")
+        elif duration is not None and start_ns is None:
+            warnings.append("lifecycle.jsonl has no 'phase_start' event for profiling phase")
         perf = parse_aiperf_profile(aiperf_profile, start_ns, stop_ns)
     elif rl_requests.is_file():
         perf = parse_rl_requests(rl_requests, rl_steps)

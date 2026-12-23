@@ -491,6 +491,7 @@ def test_compare_runs() -> None:
         ], text=True))
         assert acmp["consistency"]["matched_requests"] == 1
         assert acmp["consistency"]["prompt_token_mismatches"] == 0
+        assert any("lifecycle.jsonl is missing or empty" in w for w in acmp["baseline"]["fairness_audit"]["warnings"])
 
 
 if __name__ == "__main__":
