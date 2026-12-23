@@ -661,8 +661,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # Mooncake builds with ReplicateConfig.session_ids publish the writing
         # session on their stored KV events.
         self._supports_session_ids = self._replicate_config_supports("session_ids")
+        self._supports_soft_pin = self._replicate_config_supports("soft_pin_action")
+        self._supports_soft_pin_ttl = self._replicate_config_supports("soft_pin_ttl_ms")
+        (
+            self._exist_options_cls,
+            self._soft_pin_action_enum,
+            self._replica_status_enum,
+        ) = self._import_mooncake_hint_types()
         try:
             self.store = MooncakeDistributedStore()
+            self._supports_replica_desc = hasattr(self.store, "batch_get_replica_desc")
 
             self.config = self._load_config(storage_config)
             self._validate_egm_store_pool(store_cls=MooncakeDistributedStore)
@@ -798,12 +806,21 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
 
-                if extra_config and extra_config.get("session_hints"):
-                    if transfer_engine is not None:
+                if extra_config and (
+                    extra_config.get("session_hints")
+                    or extra_config.get("enable_ssd_prefetch")
+                ):
+                    if extra_config.get("session_hints") and transfer_engine is not None:
                         raise ValueError(
                             "session_hints requires a dedicated Mooncake client"
                         )
                     setup_kwargs["enable_ssd_prefetch"] = True
+                    for opt_key in (
+                        "ssd_prefetch_cooldown_sec",
+                        "ssd_prefetch_dedup_ttl_sec",
+                    ):
+                        if opt_key in extra_config and extra_config[opt_key] is not None:
+                            setup_kwargs[opt_key] = extra_config[opt_key]
                 if (
                     self.config.enable_egm_store_pool
                     or "enable_ssd_prefetch" in setup_kwargs
@@ -1511,11 +1528,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         transfers: List[PoolTransfer],
         is_set: bool,
         session_id: Optional[str] = None,
+        key_pin_policies: Optional[Mapping[str, Tuple[str, Optional[int]]]] = None,
     ):
         # Expand every pool first so one logical operation becomes one Mooncake
         # RPC rather than one RPC per hybrid-cache component.
         prepared = []
         all_key_strs = []
+        all_logical_keys = []
         all_ptrs = []
         all_sizes = []
         all_group_ids = []
@@ -1537,6 +1556,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             key_strs = self._tag_keys(key_strs)
             start = len(all_key_strs)
             all_key_strs.extend(key_strs)
+            if is_set and key_pin_policies:
+                for logical_key in keys:
+                    all_logical_keys.extend([logical_key] * key_multiplier)
             buffer_requests.append(
                 (host_pool, host_indices, key_strs, key_multiplier, start)
             )
@@ -1579,27 +1601,65 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             io_results = [0 if state == 1 else -1 for state in exist_result]
             missing_idx = [i for i, state in enumerate(exist_result) if state != 1]
             if missing_idx:
-                put_results = self._put_batch_zero_copy_impl(
-                    [all_key_strs[i] for i in missing_idx],
-                    [all_ptrs[i] for i in missing_idx],
-                    [all_sizes[i] for i in missing_idx],
-                    self._filter_group_ids(
-                        all_group_ids if all_group_ids else None, missing_idx
-                    ),
-                    session_ids=(
-                        [session_id] * len(missing_idx)
-                        if session_id and self._supports_session_ids
-                        else None
-                    ),
-                )
-                for i, res in zip(missing_idx, put_results):
-                    io_results[i] = res
+                if (
+                    key_pin_policies
+                    and all_logical_keys
+                    and getattr(self, "_supports_soft_pin", False)
+                ):
+                    grouped: dict[Tuple[str, Optional[int]], list[int]] = {}
+                    for idx in missing_idx:
+                        policy = key_pin_policies.get(
+                            all_logical_keys[idx], ("preserve", None)
+                        )
+                        grouped.setdefault(policy, []).append(idx)
+                    for (pin_action, pin_ttl_ms), group_idx in grouped.items():
+                        put_results = self._put_batch_zero_copy_impl(
+                            [all_key_strs[i] for i in group_idx],
+                            [all_ptrs[i] for i in group_idx],
+                            [all_sizes[i] for i in group_idx],
+                            self._filter_group_ids(
+                                all_group_ids if all_group_ids else None, group_idx
+                            ),
+                            session_ids=(
+                                [session_id] * len(group_idx)
+                                if session_id and self._supports_session_ids
+                                else None
+                            ),
+                            soft_pin_action=(
+                                pin_action if pin_action != "preserve" else None
+                            ),
+                            soft_pin_ttl_ms=pin_ttl_ms,
+                        )
+                        for i, res in zip(group_idx, put_results):
+                            io_results[i] = res
+                else:
+                    put_results = self._put_batch_zero_copy_impl(
+                        [all_key_strs[i] for i in missing_idx],
+                        [all_ptrs[i] for i in missing_idx],
+                        [all_sizes[i] for i in missing_idx],
+                        self._filter_group_ids(
+                            all_group_ids if all_group_ids else None, missing_idx
+                        ),
+                        session_ids=(
+                            [session_id] * len(missing_idx)
+                            if session_id and self._supports_session_ids
+                            else None
+                        ),
+                    )
+                    for i, res in zip(missing_idx, put_results):
+                        io_results[i] = res
             if session_id and self.session_membership:
                 # Include shared hits. Writer attribution alone does not add
                 # those keys to the new session. Never fail the offload on a hint.
-                from mooncake.session_hints import attach_written
-
-                attach_written(self.store, session_id, all_key_strs, io_results)
+                try:
+                    from mooncake.session_hints import attach_written
+                except ImportError:
+                    self.session_membership = False
+                    logger.debug(
+                        "mooncake.session_hints unavailable; skipping attach_written"
+                    )
+                else:
+                    attach_written(self.store, session_id, all_key_strs, io_results)
         else:
             io_results = self._get_batch_zero_copy_impl(
                 all_key_strs, all_ptrs, all_sizes
@@ -1682,10 +1742,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # Mooncake publishes ``session_id`` on stored KV events, while the backup
         # op's caller/trace ids correlate spans to their root.
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
-            session_id = (
-                (extra_info.extra_info or {}).get("session_id") if extra_info else None
+            ed = (extra_info.extra_info or {}) if extra_info else {}
+            session_id = ed.get("session_id")
+            key_pin_policies = ed.get("key_pin_policies")
+            return self._batch_io_v2(
+                transfers,
+                is_set=True,
+                session_id=session_id,
+                key_pin_policies=key_pin_policies,
             )
-            return self._batch_io_v2(transfers, is_set=True, session_id=session_id)
 
     def _get_mha_split_heads_buffer_meta(self, keys, indices):
         ptr_list, element_size_list = (
@@ -2120,6 +2185,110 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def clear(self) -> None:
         self.store.remove_all()
 
+    @staticmethod
+    def _import_mooncake_hint_types():
+        try:
+            import mooncake.store as ms
+
+            return (
+                getattr(ms, "ExistOptions", None),
+                getattr(ms, "SoftPinAction", None),
+                getattr(ms, "ReplicaStatus", None),
+            )
+        except Exception:
+            return None, None, None
+
+    def make_prefetch_exist_options(self):
+        cls = getattr(self, "_exist_options_cls", None)
+        if cls is None:
+            return None
+        try:
+            eo = cls()
+            eo.prefetch_to_memory = True
+            return eo
+        except Exception:
+            return None
+
+    def batch_exist_with_prefetch(self, key_strs: List[str]) -> List[int]:
+        if not key_strs:
+            return []
+        eo = self.make_prefetch_exist_options()
+        if eo is not None:
+            try:
+                return list(self.store.batch_is_exist(key_strs, eo))
+            except TypeError:
+                pass
+        return list(self.store.batch_is_exist(key_strs))
+
+    def batch_get_replica_residency(
+        self, key_strs: List[str]
+    ) -> dict[str, Tuple[bool, bool, int]]:
+        """Query per-key (in_dram, on_disk, object_size_bytes) via Mooncake replica descriptors."""
+        if not key_strs or not hasattr(self.store, "batch_get_replica_desc"):
+            return {}
+        try:
+            raw = self.store.batch_get_replica_desc(key_strs)
+        except Exception:
+            logger.debug("batch_get_replica_desc failed", exc_info=True)
+            return {}
+
+        complete_status = (
+            getattr(self._replica_status_enum, "COMPLETE", None)
+            if getattr(self, "_replica_status_enum", None) is not None
+            else None
+        )
+        residency: dict[str, Tuple[bool, bool, int]] = {}
+        for key in key_strs:
+            descs = raw.get(key) if isinstance(raw, dict) else None
+            if not descs:
+                residency[key] = (False, False, 0)
+                continue
+            in_dram = False
+            on_disk = False
+            size_bytes = 0
+            for desc in descs:
+                status = getattr(desc, "status", None)
+                if complete_status is not None and status is not None and status != complete_status:
+                    continue
+                is_mem = bool(
+                    desc.is_memory_replica()
+                    if hasattr(desc, "is_memory_replica")
+                    else False
+                )
+                is_disk = bool(
+                    (
+                        desc.is_local_disk_replica()
+                        if hasattr(desc, "is_local_disk_replica")
+                        else False
+                    )
+                    or (
+                        desc.is_disk_replica()
+                        if hasattr(desc, "is_disk_replica")
+                        else False
+                    )
+                )
+                if is_mem:
+                    in_dram = True
+                    if size_bytes == 0 and hasattr(desc, "get_memory_descriptor"):
+                        try:
+                            mem_d = desc.get_memory_descriptor()
+                            buf_d = getattr(mem_d, "buffer_descriptor", None)
+                            size_bytes = int(getattr(buf_d, "size_", 0) or getattr(buf_d, "size", 0) or 0)
+                        except Exception:
+                            pass
+                if is_disk:
+                    on_disk = True
+                    if hasattr(desc, "get_disk_descriptor"):
+                        try:
+                            disk_d = desc.get_disk_descriptor()
+                            disk_size = int(getattr(disk_d, "object_size", 0) or 0)
+                            if disk_size > 0:
+                                size_bytes = disk_size
+                        except Exception:
+                            pass
+            residency[key] = (in_dram, on_disk, size_bytes)
+        return residency
+
     def _put_batch_zero_copy_impl(
         self,
         key_strs: List[str],
@@ -2127,6 +2296,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         buffer_sizes: List[Any],
         group_ids: Optional[List[str]] = None,
         session_ids: Optional[List[str]] = None,
+        soft_pin_action: Optional[str] = None,
+        soft_pin_ttl_ms: Optional[int] = None,
     ) -> List[int]:
         config = None
         if self._can_use_group_semantics() and group_ids is not None:
@@ -2140,6 +2311,24 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if session_ids is not None:
             config = config or self._replicate_config_cls()
             config.session_ids = session_ids
+        if (
+            soft_pin_action in ("enable", "disable")
+            and getattr(self, "_supports_soft_pin", False)
+            and getattr(self, "_soft_pin_action_enum", None) is not None
+            and self._replicate_config_cls is not None
+        ):
+            config = config or self._replicate_config_cls()
+            config.soft_pin_action = (
+                self._soft_pin_action_enum.ENABLE
+                if soft_pin_action == "enable"
+                else self._soft_pin_action_enum.DISABLE
+            )
+            if (
+                soft_pin_action == "enable"
+                and soft_pin_ttl_ms is not None
+                and getattr(self, "_supports_soft_pin_ttl", False)
+            ):
+                config.soft_pin_ttl_ms = max(1, int(soft_pin_ttl_ms))
 
         if self._uses_multi_buffer(buffer_ptrs):
             config = config or self._replicate_config_cls()

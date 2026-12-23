@@ -26,6 +26,19 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.linker_hint_receiver import (
+    LinkerHintReceiver,
+    LocalPolicyBroadcaster,
+    LocalPolicySubscriber,
+)
+from sglang.srt.mem_cache.storage.mooncake_store.token_orchestrator_policy import (
+    DEFAULT_EST_OBJECT_BYTES,
+    DEFAULT_MAX_TTL_MS,
+    BoundedPolicyTable,
+    LinkerTelemetryCollector,
+    MasterMetricsScraper,
+    sample_inprocess_sglang_gauges,
+)
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
@@ -279,6 +292,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             )
 
         self.hint_receiver = None
+        self._policy_subscriber = None
+        hint_cfg = None
         if hints := extra_config.get("session_hints"):
             if (
                 params.attn_cp_size > 1
@@ -286,18 +301,28 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 or kv_sharded
             ):
                 raise ValueError("session_hints requires unsharded CP and DCP")
-            if tp_rank == 0 and params.pp_rank == 0:
-                from mooncake.session_hints import HintReceiver
-
-                with open(hints) as config_file:
-                    self.hint_receiver = HintReceiver(
-                        self.storage.store,
-                        json.load(config_file),
-                        self._hint_layout(params, tp_size),
-                        self.storage.config.tenant_id,
-                        backend="linker",
-                        prefetch=True,
-                    )
+            with open(hints) as config_file:
+                hint_cfg = json.load(config_file)
+            if not hint_cfg.get("workers"):
+                host = getattr(server_args, "host", "127.0.0.1") or "127.0.0.1"
+                if host in ("0.0.0.0", "::"):
+                    host = "127.0.0.1"
+                port = getattr(server_args, "port", 30000)
+                hint_cfg["workers"] = [f"http://{host}:{port}"]
+            if not hint_cfg.get("namespace"):
+                hint_cfg["namespace"] = (
+                    getattr(server_args, "served_model_name", None)
+                    or get_model().model_path
+                    or "default"
+                )
+        max_ttl_ms = int(
+            (hint_cfg or {}).get(
+                "max_ttl_ms",
+                extra_config.get("max_ttl_ms", DEFAULT_MAX_TTL_MS),
+            )
+        )
+        self.policy_table = BoundedPolicyTable(max_ttl_ms=max_ttl_ms)
+        self._est_page_bytes = self._estimate_page_bytes()
         self.register_buffers()
         self.mla_broadcaster = None
         self.tp_group = tp_group
@@ -321,6 +346,66 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.num_layers,
             self._broadcast_loaded_layers if self.mla_broadcaster else None,
         )
+        master_scraper = None
+        engine_sampler = None
+        if hint_cfg is not None and tp_rank == 0 and params.pp_rank == 0:
+            master_addr = getattr(self.storage.config, "master_server_address", "")
+            metrics_port = getattr(self.storage.config, "master_metrics_port", 0)
+            if master_addr and metrics_port:
+                master_ip = master_addr.split(":")[0]
+                master_scraper = MasterMetricsScraper(
+                    f"http://{master_ip}:{metrics_port}/metrics"
+                )
+            engine_sampler = sample_inprocess_sglang_gauges
+        dram_capacity = int(getattr(self.storage.config, "global_segment_size", 0) or 0)
+        self.telemetry = LinkerTelemetryCollector(
+            master_scraper=master_scraper,
+            engine_gauge_sampler=engine_sampler,
+            layer_done_counter=self.layer_done_counter,
+            dram_capacity_bytes=dram_capacity,
+        )
+        if hint_cfg is not None:
+            if "est_object_bytes" not in hint_cfg and self._est_page_bytes > 0:
+                hint_cfg["est_object_bytes"] = self._est_page_bytes
+            broadcaster = None
+            pub_endpoint: list[str | None] = [None]
+            if tp_rank == 0 and params.pp_rank == 0:
+                if (
+                    tp_size > 1
+                    and torch.distributed.is_available()
+                    and torch.distributed.is_initialized()
+                ):
+                    broadcaster = LocalPolicyBroadcaster(str(hint_cfg["secret"]))
+                    pub_endpoint[0] = broadcaster.endpoint
+                self.hint_receiver = LinkerHintReceiver(
+                    storage=self.storage,
+                    config=hint_cfg,
+                    layout=self._hint_layout(params, tp_size),
+                    tenant_id=self.storage.config.tenant_id,
+                    policy_table=self.policy_table,
+                    telemetry=self.telemetry,
+                    policy_broadcaster=broadcaster,
+                )
+            if (
+                params.pp_rank == 0
+                and tp_size > 1
+                and torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+            ):
+                src_rank = (
+                    torch.distributed.get_process_group_ranks(tp_group)[0]
+                    if tp_group is not None
+                    else 0
+                )
+                torch.distributed.broadcast_object_list(
+                    pub_endpoint, src=src_rank, group=tp_group
+                )
+                if tp_rank > 0 and pub_endpoint[0]:
+                    self._policy_subscriber = LocalPolicySubscriber(
+                        pub_endpoint[0],
+                        str(hint_cfg["secret"]),
+                        self.policy_table,
+                    )
         self.pending_loads: dict[str, list[PoolTransfer]] = {}
         self.gc_frozen = False
         self.lookup_queue: Queue[
@@ -364,6 +449,25 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_thread.start()
         if self.hint_receiver:
             self.hint_receiver.start()
+        if self._policy_subscriber:
+            self._policy_subscriber.start()
+
+    def _estimate_page_bytes(self) -> int:
+        """Best-effort per-page byte estimate for local KV pool telemetry."""
+        try:
+            kv_pool = self.pools.get(PoolName.KV)
+            if kv_pool is None:
+                return DEFAULT_EST_OBJECT_BYTES
+            buffers = kv_pool.get_hybrid_pool_buffer()
+            if not buffers:
+                return DEFAULT_EST_OBJECT_BYTES
+            total_bytes = sum(int(b.untyped_storage().nbytes()) for b in buffers)
+            first_dim = int(buffers[0].shape[0]) if buffers[0].ndim > 0 else 0
+            if first_dim > 0 and total_bytes > 0:
+                return max(1, int(total_bytes // first_dim) * self.page_size)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            logger.debug("Could not infer KV page bytes; using fallback estimate")
+        return DEFAULT_EST_OBJECT_BYTES
 
     def _hint_layout(self, params, tp_size):
         """Use the same writer selection and physical keys as offload."""
@@ -511,8 +615,70 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return []
         result = self.storage.batch_exists_v2(page_keys, expanded)
         restorable = result.restorable_prefix_pages or []
+        policy_table = getattr(self, "policy_table", None)
+        if (
+            restorable
+            and policy_table is not None
+            and policy_table.has_active_recompute_advice
+        ):
+            restorable = self._apply_recompute_advice(
+                rid=rid,
+                kv_transfer=kv,
+                page_keys=page_keys,
+                restorable=restorable,
+            )
         self._record_lookup(rid, restorable)
         return restorable
+
+    def _apply_recompute_advice(
+        self,
+        *,
+        rid: str,
+        kv_transfer: PoolTransfer,
+        page_keys: list[str],
+        restorable: list[int],
+    ) -> list[int]:
+        """Truncate SSD-only suffix under active RECOMPUTE_ADVICE while keeping
+        contiguous DRAM-hot prefix intact (zero L1 Radix Tree intrusion)."""
+        policy_table = self.policy_table
+
+        def _replica_is_dram(pages: list[str]) -> list[bool]:
+            comp_keys, mult = self.storage._get_hybrid_page_component_keys(
+                pages, kv_transfer
+            )
+            tagged = self.storage._tag_keys(comp_keys)
+            residency = self.storage.batch_get_replica_residency(tagged)
+            if not residency:
+                return [True] * len(pages)
+            out: list[bool] = []
+            for idx in range(len(pages)):
+                group = tagged[idx * mult : (idx + 1) * mult]
+                out.append(all(residency.get(k, (True, False, 0))[0] for k in group))
+            return out
+
+        # Note: UnifiedCacheLinker.lookup() receives request `rid` rather than
+        # Router `session_id`. Worker-wide `worker_threshold` and explicit
+        # page-hash `recompute_skip_pages` match regardless of session_id;
+        # per-session `dram_only_from_token` matches when `rid == session_id`.
+        new_restorable, skipped_tokens = policy_table.evaluate_recompute_truncation(
+            page_keys,
+            restorable,
+            page_size=self.page_size,
+            replica_is_dram_fn=_replica_is_dram,
+            session_id=rid,
+        )
+        if skipped_tokens > 0:
+            telemetry = getattr(self, "telemetry", None)
+            if telemetry is not None:
+                telemetry.on_recompute_fallback(skipped_tokens)
+            logger.debug(
+                "RECOMPUTE_ADVICE truncated rid=%s from %d to %d pages (skipped_tokens=%d)",
+                rid,
+                restorable[-1],
+                new_restorable[-1] if new_restorable else 0,
+                skipped_tokens,
+            )
+        return new_restorable
 
     def lookup_coverage(
         self,
@@ -599,45 +765,63 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return future
 
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
-        if self.staging is not None:
-            batches = {
-                t.name: (
-                    self.storage._tag_keys(
-                        self.storage._get_hybrid_page_component_keys(list(t.keys), t)[0]
-                    ),
-                    self.pools[t.name].prepare_locations(t.host_indices),
+        telemetry = getattr(self, "telemetry", None)
+        est_page_b = getattr(self, "_est_page_bytes", DEFAULT_EST_OBJECT_BYTES)
+        est_bytes = sum(len(t.keys) * est_page_b for t in transfers)
+        bytes_read = 0
+        t0 = time.perf_counter()
+        if telemetry is not None:
+            telemetry.on_demand_load_start(est_bytes)
+        try:
+            if self.staging is not None:
+                batches = {
+                    t.name: (
+                        self.storage._tag_keys(
+                            self.storage._get_hybrid_page_component_keys(
+                                list(t.keys), t
+                            )[0]
+                        ),
+                        self.pools[t.name].prepare_locations(t.host_indices),
+                    )
+                    for t in transfers
+                }
+                keys = [key for pool_keys, _ in batches.values() for key in pool_keys]
+                # Ranged reads need a get session, like the layer-wise path.
+                if list(self.storage.store.batch_get_session_start(keys)) != [0] * len(
+                    keys
+                ):
+                    self.storage.store.batch_get_session_end(keys)
+                    return False
+                try:
+                    self._load_staged(batches)
+                    bytes_read = est_bytes
+                finally:
+                    self.storage.store.batch_get_session_end(keys)
+                return True
+            for transfer in transfers:
+                keys, multiplier = self.storage._get_hybrid_page_component_keys(
+                    list(transfer.keys), transfer
                 )
-                for t in transfers
-            }
-            keys = [key for pool_keys, _ in batches.values() for key in pool_keys]
-            # Ranged reads need a get session, like the layer-wise path.
-            if list(self.storage.store.batch_get_session_start(keys)) != [0] * len(
-                keys
-            ):
-                self.storage.store.batch_get_session_end(keys)
-                return False
-            try:
-                self._load_staged(batches)
-            finally:
-                self.storage.store.batch_get_session_end(keys)
+                keys = self.storage._tag_keys(keys)
+                ptrs, sizes = self.storage._build_pool_buffer_meta(
+                    self.pools[transfer.name],
+                    transfer.host_indices,
+                    keys,
+                    multiplier,
+                    None,
+                )
+                received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
+                expected = [sum(s) if isinstance(s, list) else s for s in sizes]
+                # Require every byte of every layer, including short reads.
+                if list(received) != expected:
+                    return False
+                bytes_read += sum(expected)
             return True
-        for transfer in transfers:
-            keys, multiplier = self.storage._get_hybrid_page_component_keys(
-                list(transfer.keys), transfer
-            )
-            keys = self.storage._tag_keys(keys)
-            ptrs, sizes = self.storage._build_pool_buffer_meta(
-                self.pools[transfer.name],
-                transfer.host_indices,
-                keys,
-                multiplier,
-                None,
-            )
-            received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
-            # Require every byte of every layer, including short reads.
-            if list(received) != [sum(s) if isinstance(s, list) else s for s in sizes]:
-                return False
-        return True
+        finally:
+            if telemetry is not None:
+                telemetry.on_demand_load_end(
+                    est_bytes, bytes_read, time.perf_counter() - t0
+                )
 
     def cancel_queued_load(self, rid: str) -> bool:
         return self.pending_loads.pop(rid, None) is not None
@@ -779,6 +963,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     ) -> None:
         session_keys = []
         futures: list[list[Future]] = []
+        telemetry = getattr(self, "telemetry", None)
+        est_page_b = getattr(self, "_est_page_bytes", DEFAULT_EST_OBJECT_BYTES)
+        est_bytes = sum(
+            len(t.keys) * est_page_b
+            for transfers in request_transfers
+            for t in transfers
+        )
+        load_started = False
+        load_succeeded = False
+        t0 = 0.0
         try:
             batches: dict[PoolName, tuple[list[str], list[int]]] = {}
             for transfers in request_transfers:
@@ -825,6 +1019,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 ready_event.synchronize()
             # Track every submitted key: a failed batch can still open some sessions.
             session_keys = [key for keys, _ in batches.values() for key in keys]
+            if telemetry is not None and session_keys:
+                t0 = time.perf_counter()
+                telemetry.on_demand_load_start(est_bytes)
+                load_started = True
             if session_keys:
                 result = self.storage.store.batch_get_session_start(session_keys)
                 if list(result) != [0] * len(session_keys):
@@ -836,6 +1034,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self._load_staged(batches)
                 for layer in range(self.num_layers):
                     self.layer_done_counter.complete(counter_index, layer)
+                load_succeeded = True
                 return
             completed = 0
             for group_reads in reads:
@@ -852,6 +1051,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     counter_index, groups, futures, completed, block=False
                 )
             self._complete_groups(counter_index, groups, futures, completed, block=True)
+            load_succeeded = True
         except BaseException as error:
             # Failure wakes consumers, which may release the destination rows.
             # Stop every submitted write before publishing it.
@@ -862,6 +1062,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.layer_done_counter.fail(counter_index, error)
             logger.exception("Mooncake layer-wise load batch failed")
         finally:
+            if load_started and telemetry is not None:
+                telemetry.on_demand_load_end(
+                    est_bytes,
+                    est_bytes if load_succeeded else 0,
+                    time.perf_counter() - t0,
+                )
             if session_keys:
                 try:
                     self.storage.store.batch_get_session_end(session_keys)
@@ -1073,17 +1279,107 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     return
                 expanded, tokens, ready, session_id = task
                 ready.synchronize()
-                extra_info = (
-                    HiCacheStorageExtraInfo(extra_info={"session_id": session_id})
-                    if session_id
-                    else None
-                )
                 # A shard rank may own none of the pages; it still ACKs in order.
                 expanded = [transfer for transfer in expanded if transfer.keys]
+                policy_table = getattr(self, "policy_table", None)
+                telemetry = getattr(self, "telemetry", None)
+                est_page_b = getattr(self, "_est_page_bytes", DEFAULT_EST_OBJECT_BYTES)
+                suppressed_bytes = 0
+
+                if (
+                    expanded
+                    and policy_table is not None
+                    and policy_table.has_active_suppress
+                ):
+                    logical_keys = [k for t in expanded for k in t.keys]
+                    suppress_all, suppressed_keys = (
+                        policy_table.should_suppress_l3_write(session_id, logical_keys)
+                    )
+                    if suppress_all:
+                        suppressed_bytes = sum(len(t.keys) * est_page_b for t in expanded)
+                        expanded = []
+                    elif suppressed_keys:
+                        kept_transfers = []
+                        for t in expanded:
+                            keep_idx = [
+                                i
+                                for i, k in enumerate(t.keys)
+                                if k not in suppressed_keys
+                            ]
+                            if not keep_idx:
+                                suppressed_bytes += len(t.keys) * est_page_b
+                                continue
+                            if len(keep_idx) == len(t.keys):
+                                kept_transfers.append(t)
+                            else:
+                                page_span = (
+                                    len(t.host_indices) // len(t.keys)
+                                    if t.host_indices is not None and len(t.keys) > 0
+                                    else 0
+                                )
+                                if page_span > 0 and t.host_indices is not None:
+                                    suppressed_bytes += (
+                                        len(t.keys) - len(keep_idx)
+                                    ) * est_page_b
+                                    idx_tensor = (
+                                        t.host_indices.reshape(len(t.keys), page_span)[
+                                            keep_idx
+                                        ].reshape(-1)
+                                    )
+                                    kept_transfers.append(
+                                        PoolTransfer(
+                                            name=t.name,
+                                            host_indices=idx_tensor,
+                                            device_indices=t.device_indices,
+                                            keys=[t.keys[i] for i in keep_idx],
+                                            hit_policy=t.hit_policy,
+                                            block_pages=t.block_pages,
+                                            start_owner=t.start_owner,
+                                        )
+                                    )
+                                else:
+                                    # Fallback keeps the whole transfer intact;
+                                    # do not charge unsuppressed bytes.
+                                    kept_transfers.append(t)
+                        expanded = kept_transfers
+
+                extra_dict: dict = {}
+                if session_id:
+                    extra_dict["session_id"] = session_id
+                if (
+                    expanded
+                    and policy_table is not None
+                    and policy_table.has_active_tier_policies
+                ):
+                    logical_keys = list(dict.fromkeys(k for t in expanded for k in t.keys))
+                    pin_list = policy_table.write_pin_policies_for_pages(
+                        session_id, logical_keys
+                    )
+                    if pin_list is not None:
+                        extra_dict["key_pin_policies"] = dict(
+                            zip(logical_keys, pin_list)
+                        )
+                extra_info = (
+                    HiCacheStorageExtraInfo(extra_info=extra_dict)
+                    if extra_dict
+                    else None
+                )
+
+                t0 = time.perf_counter()
                 results = (
                     self.storage.batch_set_v2(expanded, extra_info) if expanded else {}
                 )
+                elapsed_s = time.perf_counter() - t0
                 success = all(all(pool_results) for pool_results in results.values())
+                if telemetry is not None:
+                    written_bytes = (
+                        sum(len(t.keys) * est_page_b for t in expanded)
+                        if success
+                        else 0
+                    )
+                    telemetry.on_offload_complete(
+                        written_bytes, elapsed_s, suppressed_bytes=suppressed_bytes
+                    )
                 if success:
                     self.stats["offload"] += 1
                     if self.stats["offload"] == 1:
@@ -1129,6 +1425,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         logger.info("Mooncake direct linker stats: %s", self.stats)
         if self.hint_receiver:
             self.hint_receiver.close()
+        if getattr(self, "_policy_subscriber", None):
+            self._policy_subscriber.close()
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()

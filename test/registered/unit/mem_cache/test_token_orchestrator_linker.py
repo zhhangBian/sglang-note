@@ -1,0 +1,1181 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for TokenOrchestrator Linker Mode policy engine, prefetch scheduler,
+recompute-advice fallback, telemetry, Mooncake 0.3.14 adapter, and ZMQ HintReceiver."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+import time
+import unittest
+from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import torch
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheStorageExtraInfo,
+    PoolName,
+    PoolTransfer,
+)
+from sglang.srt.mem_cache.storage.mooncake_store.linker_hint_receiver import (
+    LinkerHintReceiver,
+    LocalPolicyBroadcaster,
+    LocalPolicySubscriber,
+    build_domain,
+    compute_layout_id,
+    sign_frame,
+    verify_frame,
+)
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+    MooncakeDirectLinker,
+)
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+from sglang.srt.mem_cache.storage.mooncake_store.token_orchestrator_policy import (
+    BoundedPolicyTable,
+    LinkerTelemetryCollector,
+    PrefetchScheduler,
+    expand_layout_keys,
+    parse_prometheus_text,
+)
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    LayerWiseLoadCounter,
+)
+
+
+def _page_hash(i: int) -> str:
+    return hashlib.sha256(f"page-{i}".encode()).hexdigest()
+
+
+class _FakeClock:
+    def __init__(self, start: float = 1000.0) -> None:
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, dt: float) -> None:
+        self.t += dt
+
+
+class _StrictExistOptions:
+    """Mimics Mooncake 0.3.14 pybind ExistOptions: no kwargs in __init__, attribute only."""
+
+    def __init__(self) -> None:
+        self.prefetch_to_memory = False
+
+
+class _FakeSoftPinAction:
+    DISABLE = "DISABLE"
+    ENABLE = "ENABLE"
+    PRESERVE = "PRESERVE"
+
+
+class _FakeReplicateConfig:
+    def __init__(self) -> None:
+        self.group_ids = None
+        self.session_ids = None
+        self.soft_pin_action = _FakeSoftPinAction.PRESERVE
+        self.soft_pin_ttl_ms = None
+
+
+class _FakeReplicaStatus:
+    COMPLETE = 1
+    PROCESSING = 2
+
+
+class _FakeReplicaDesc:
+    def __init__(
+        self,
+        *,
+        memory: bool = False,
+        disk: bool = False,
+        size: int = 0,
+        status: int = _FakeReplicaStatus.COMPLETE,
+    ) -> None:
+        self._memory = memory
+        self._disk = disk
+        self._size = size
+        self.status = status
+
+    def is_memory_replica(self) -> bool:
+        return self._memory
+
+    def is_local_disk_replica(self) -> bool:
+        return self._disk
+
+    def is_disk_replica(self) -> bool:
+        return self._disk
+
+    def get_disk_descriptor(self):
+        return SimpleNamespace(object_size=self._size)
+
+    def get_memory_descriptor(self):
+        return SimpleNamespace(buffer_descriptor=SimpleNamespace(size=self._size))
+
+
+class _MockMooncakeStoreWrapper:
+    """Minimal MooncakeStore-compatible mock exercising Mooncake 0.3.14 semantics."""
+
+    def __init__(self) -> None:
+        self.config_prefix = "model"
+        self._exist_options_cls = _StrictExistOptions
+        self._soft_pin_action_enum = _FakeSoftPinAction
+        self._replica_status_enum = _FakeReplicaStatus
+        self._supports_soft_pin = True
+        self._supports_soft_pin_ttl = True
+        self._supports_replica_desc = True
+        self.residency: dict[str, tuple[bool, bool, int]] = {}
+        self.prefetch_calls: list[tuple[list[str], bool]] = []
+        self.removed_keys: list[tuple[list[str], bool]] = []
+        self.exist_probe_calls: list[list[str]] = []
+
+        outer = self
+
+        class _Store:
+            def batch_is_exist(self, keys, options=None):
+                pf = bool(getattr(options, "prefetch_to_memory", False))
+                if pf:
+                    outer.prefetch_calls.append((list(keys), pf))
+                else:
+                    outer.exist_probe_calls.append(list(keys))
+                out = []
+                for k in keys:
+                    in_dram, on_disk, _ = outer.residency.get(k, (False, False, 0))
+                    out.append(1 if (in_dram or on_disk) else 0)
+                return out
+
+            def batch_get_replica_desc(self, keys):
+                result = {}
+                for k in keys:
+                    in_dram, on_disk, sz = outer.residency.get(k, (False, False, 0))
+                    descs = []
+                    if in_dram:
+                        descs.append(_FakeReplicaDesc(memory=True, size=sz))
+                    if on_disk:
+                        descs.append(_FakeReplicaDesc(disk=True, size=sz))
+                    result[k] = descs
+                return result
+
+            def batch_remove(self, keys, force=False):
+                outer.removed_keys.append((list(keys), force))
+                for k in keys:
+                    outer.residency.pop(k, None)
+                return [0] * len(keys)
+
+        self.store = _Store()
+
+    def make_prefetch_exist_options(self):
+        return MooncakeStore.make_prefetch_exist_options(self)
+
+    def batch_exist_with_prefetch(self, keys):
+        return MooncakeStore.batch_exist_with_prefetch(self, keys)
+
+    def batch_get_replica_residency(self, keys):
+        return MooncakeStore.batch_get_replica_residency(self, keys)
+
+
+class TestBoundedPolicyTable(unittest.TestCase):
+    def test_tier_policy_clamped_ttl_and_auto_expiry(self):
+        clock = _FakeClock()
+        table = BoundedPolicyTable(max_ttl_ms=5_000, clock=clock)
+        h0, h1 = _page_hash(0), _page_hash(1)
+
+        # Excessive TTL must be clamped to max_ttl_ms (no permanent priority).
+        affected, err = table.apply_tier_policy(
+            scope="segment",
+            mode="prefer_dram",
+            ttl_ms=999_999,
+            session_id="s1",
+            segment_id="seg1",
+            pages=[h0, h1],
+            priority_score=10.0,
+            revision=2,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(affected, 2)
+        self.assertTrue(table.has_active_tier_policies)
+
+        # Stale revision must be rejected.
+        affected_stale, err_stale = table.apply_tier_policy(
+            scope="segment",
+            mode="deprioritize_l2",
+            ttl_ms=1000,
+            session_id="s1",
+            segment_id="seg1",
+            pages=[h0],
+            revision=1,
+        )
+        self.assertEqual(affected_stale, 0)
+        self.assertEqual(err_stale, "stale_revision")
+
+        policies = table.write_pin_policies_for_pages("s1", [h0, h1, _page_hash(2)])
+        self.assertIsNotNone(policies)
+        self.assertEqual(policies[0][0], "enable")
+        self.assertLessEqual(policies[0][1], 5_000)
+        self.assertEqual(policies[2], ("preserve", None))
+
+        # After 5.1s TTL expires automatically without external unpin.
+        clock.advance(5.1)
+        self.assertIsNone(table.write_pin_policies_for_pages("s1", [h0, h1]))
+        self.assertFalse(table.has_active_tier_policies)
+
+    def test_suppress_l3_write_segment_session_and_pool_scopes(self):
+        clock = _FakeClock()
+        table = BoundedPolicyTable(max_ttl_ms=10_000, clock=clock)
+        h0, h1 = _page_hash(0), _page_hash(1)
+
+        # Fast path when empty.
+        self.assertFalse(table.has_active_suppress)
+        sup_all, sup_set = table.should_suppress_l3_write("s1", [h0, h1])
+        self.assertFalse(sup_all)
+        self.assertEqual(len(sup_set), 0)
+
+        # Segment-level suppression on h0 only.
+        table.apply_tier_policy(
+            scope="segment",
+            mode="suppress_l3_write",
+            ttl_ms=2000,
+            session_id="s1",
+            segment_id="tail",
+            pages=[h0],
+        )
+        sup_all, sup_set = table.should_suppress_l3_write("s1", [h0, h1])
+        self.assertFalse(sup_all)
+        self.assertEqual(sup_set, {h0})
+
+        # Pool-wide suppression (RL end-of-step before weight_update).
+        table.apply_tier_policy(
+            scope="pool",
+            mode="suppress_l3_write",
+            ttl_ms=3000,
+            reason="rl_weight_update",
+        )
+        sup_all, _ = table.should_suppress_l3_write("other-session", [h1])
+        self.assertTrue(sup_all)
+
+        # Clearing pool suppression via mode="normal".
+        table.apply_tier_policy(scope="pool", mode="normal", ttl_ms=1000)
+        sup_all, _ = table.should_suppress_l3_write("other-session", [h1])
+        self.assertFalse(sup_all)
+
+        # Auto-expiry clears segment suppression.
+        clock.advance(2.5)
+        sup_all, sup_set = table.should_suppress_l3_write("s1", [h0, h1])
+        self.assertFalse(sup_all)
+        self.assertEqual(len(sup_set), 0)
+        self.assertFalse(table.has_active_suppress)
+
+    def test_release_segment_clears_policies_and_recompute_entries(self):
+        clock = _FakeClock()
+        table = BoundedPolicyTable(clock=clock)
+        h0, h1 = _page_hash(0), _page_hash(1)
+
+        table.apply_tier_policy(
+            scope="segment",
+            mode="prefer_dram",
+            ttl_ms=5000,
+            session_id="s1",
+            segment_id="seg-a",
+            pages=[h0, h1],
+        )
+        table.apply_recompute_advice(
+            scope="segment",
+            decision="skip_l3_read",
+            ttl_ms=5000,
+            session_id="s1",
+            pages=[h1],
+        )
+        released = table.release_segment(session_id="s1", segment_id="seg-a")
+        self.assertEqual(set(released), {h0, h1})
+        self.assertFalse(table.has_active_tier_policies)
+        self.assertFalse(table.has_active_recompute_advice)
+
+
+class TestRecomputeAdviceFallback(unittest.TestCase):
+    def test_inactive_fast_path_skips_replica_probe(self):
+        table = BoundedPolicyTable()
+        probe = MagicMock()
+        pages = [_page_hash(i) for i in range(4)]
+        out, skipped = table.evaluate_recompute_truncation(
+            pages, [1, 2, 3, 4], page_size=64, replica_is_dram_fn=probe
+        )
+        self.assertEqual(out, [1, 2, 3, 4])
+        self.assertEqual(skipped, 0)
+        probe.assert_not_called()
+
+    def test_worker_threshold_truncates_short_ssd_tail_never_dram_and_never_leaves_holes(
+        self,
+    ):
+        clock = _FakeClock()
+        table = BoundedPolicyTable(clock=clock)
+        pages = [_page_hash(i) for i in range(6)]
+        table.apply_recompute_advice(
+            scope="worker_threshold",
+            decision="skip_l3_read",
+            ttl_ms=5000,
+            max_recompute_tokens=256,  # 4 pages * 64 tokens
+        )
+
+        # Case 1: pages [0, 1] in DRAM, [2, 3] on SSD (128 tok <= 256) -> truncate to [1, 2].
+        out, skipped = table.evaluate_recompute_truncation(
+            pages[:4],
+            [1, 2, 3, 4],
+            page_size=64,
+            replica_is_dram_fn=lambda _: [True, True, False, False],
+        )
+        self.assertEqual(out, [1, 2])
+        self.assertEqual(skipped, 128)
+
+        # Case 2: ALL pages in DRAM -> NEVER skip fast DRAM loads!
+        out, skipped = table.evaluate_recompute_truncation(
+            pages[:4],
+            [1, 2, 3, 4],
+            page_size=64,
+            replica_is_dram_fn=lambda _: [True, True, True, True],
+        )
+        self.assertEqual(out, [1, 2, 3, 4])
+        self.assertEqual(skipped, 0)
+
+        # Case 3: Mid-prefix hole [DRAM, SSD, DRAM, SSD]: l_dram=1, tail=192<=256 -> truncate to [1] (no hole!).
+        out, skipped = table.evaluate_recompute_truncation(
+            pages[:4],
+            [1, 2, 3, 4],
+            page_size=64,
+            replica_is_dram_fn=lambda _: [True, False, True, False],
+        )
+        self.assertEqual(out, [1])
+        self.assertEqual(skipped, 192)
+
+        # Case 4: Long SSD tail (5 pages = 320 tok > 256) -> keep full SSD load!
+        out, skipped = table.evaluate_recompute_truncation(
+            pages,
+            [1, 2, 3, 4, 5, 6],
+            page_size=64,
+            replica_is_dram_fn=lambda _: [True, False, False, False, False, False],
+        )
+        self.assertEqual(out, [1, 2, 3, 4, 5, 6])
+        self.assertEqual(skipped, 0)
+
+        # Case 5: Latency formula fallback (t_io_queue_ms >= t_recompute_ms).
+        table.apply_recompute_advice(
+            scope="worker_threshold",
+            decision="skip_l3_read",
+            ttl_ms=5000,
+            max_recompute_tokens=0,
+            t_io_queue_ms=200.0,
+            prefill_tok_per_sec=2000.0,  # 320 tok recomputes in 160ms < 200ms!
+        )
+        out, skipped = table.evaluate_recompute_truncation(
+            pages,
+            [1, 2, 3, 4, 5, 6],
+            page_size=64,
+            replica_is_dram_fn=lambda _: [True, False, False, False, False, False],
+        )
+        self.assertEqual(out, [1])
+        self.assertEqual(skipped, 320)
+
+        # Case 6: Expiry cleanly disables advice.
+        clock.advance(5.5)
+        probe = MagicMock()
+        out, skipped = table.evaluate_recompute_truncation(
+            pages, [1, 2, 3, 4, 5, 6], page_size=64, replica_is_dram_fn=probe
+        )
+        self.assertEqual(out, [1, 2, 3, 4, 5, 6])
+        self.assertEqual(skipped, 0)
+        probe.assert_not_called()
+
+    def test_segment_recompute_advice_and_allow_l3_read_clear(self):
+        clock = _FakeClock()
+        table = BoundedPolicyTable(clock=clock)
+        pages = [_page_hash(i) for i in range(4)]
+        # Segment-scoped dram_only_from_token=128 (page 2 onward).
+        table.apply_recompute_advice(
+            scope="segment",
+            decision="skip_l3_read",
+            ttl_ms=5000,
+            session_id="sess-cut",
+            pages=[],
+            dram_only_from_token=128,
+        )
+        # Pages 0,1 on SSD (before cutoff 128 -> allowed), page 2 DRAM, page 3 SSD -> truncate at 3!
+        out, skipped = table.evaluate_recompute_truncation(
+            pages,
+            [1, 2, 3, 4],
+            page_size=64,
+            replica_is_dram_fn=lambda _: [False, False, True, False],
+            session_id="sess-cut",
+        )
+        self.assertEqual(out, [1, 2, 3])
+        self.assertEqual(skipped, 64)
+
+        # allow_l3_read restores full external reads.
+        table.apply_recompute_advice(
+            scope="segment",
+            decision="allow_l3_read",
+            ttl_ms=5000,
+            session_id="sess-cut",
+        )
+        self.assertFalse(table.has_active_recompute_advice)
+
+    def test_linker_lookup_integration_records_recompute_telemetry(self):
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.pp_stage_suffixes = None
+        linker.pp_rank = 0
+        linker.page_size = 64
+        linker.stats = {"lookup": 0, "load": 0, "offload": 0}
+        linker.policy_table = BoundedPolicyTable()
+        linker.telemetry = LinkerTelemetryCollector()
+
+        h0, h1, h2 = _page_hash(0), _page_hash(1), _page_hash(2)
+        kv_t = PoolTransfer(name=PoolName.KV, keys=[h0, h1, h2])
+        linker.pool_group = SimpleNamespace(resolve_transfers=lambda ts: list(ts))
+
+        storage = _MockMooncakeStoreWrapper()
+        storage.residency = {
+            f"model_{h0}_tp0_cp0_pp0_k": (True, True, 16 << 20),
+            f"model_{h1}_tp0_cp0_pp0_k": (False, True, 16 << 20),
+            f"model_{h2}_tp0_cp0_pp0_k": (False, True, 16 << 20),
+        }
+        storage.batch_exists_v2 = MagicMock(
+            return_value=SimpleNamespace(restorable_prefix_pages=[1, 2, 3])
+        )
+        storage._get_hybrid_page_component_keys = lambda keys, transfer: (
+            [f"{k}_tp0_cp0_pp0_k" for k in keys],
+            1,
+        )
+        storage._tag_keys = lambda keys: [f"model_{k}" for k in keys]
+        linker.storage = storage
+
+        linker.policy_table.apply_recompute_advice(
+            scope="worker_threshold",
+            decision="skip_l3_read",
+            ttl_ms=5000,
+            max_recompute_tokens=256,
+        )
+        res = linker.lookup("req-1", [kv_t])
+        self.assertEqual(res, [1])
+        snap = linker.telemetry.snapshot_and_reset_deltas()
+        self.assertEqual(snap["recompute_fallback_count_delta"], 1)
+        self.assertEqual(snap["recompute_fallback_tokens_delta"], 128)
+
+
+class TestPrefetchScheduler(unittest.TestCase):
+    def _layout(self):
+        return {
+            "page_size": 64,
+            "key_prefix": "model_",
+            "pools": [
+                {
+                    "pool": "kv",
+                    "suffixes": ["_tp0_cp0_pp0_k", "_tp1_cp0_pp0_k"],
+                    "trailing_pages": 0,
+                },
+                {
+                    "pool": "swa",
+                    "suffixes": ["_tp0_cp0_pp0_swa"],
+                    "trailing_pages": 1,
+                },
+            ],
+        }
+
+    def test_expand_layout_keys_prefix_order_and_trailing_window(self):
+        h0, h1, h2 = _page_hash(0), _page_hash(1), _page_hash(2)
+        pairs = expand_layout_keys(self._layout(), [h0, h1, h2])
+        keys = [k for _, k in pairs]
+        # Page 0 & 1 have only KV (2 TP shards each); page 2 also includes SWA trailing window!
+        self.assertEqual(
+            keys,
+            [
+                f"model_{h0}_tp0_cp0_pp0_k",
+                f"model_{h0}_tp1_cp0_pp0_k",
+                f"model_{h1}_tp0_cp0_pp0_k",
+                f"model_{h1}_tp1_cp0_pp0_k",
+                f"model_{h2}_tp0_cp0_pp0_k",
+                f"model_{h2}_tp1_cp0_pp0_k",
+                f"model_{h2}_tp0_cp0_pp0_swa",
+            ],
+        )
+
+    def test_budget_already_dram_skip_and_exist_options_compatibility(self):
+        storage = _MockMooncakeStoreWrapper()
+        layout = {
+            "page_size": 64,
+            "key_prefix": "model_",
+            "pools": [{"pool": "kv", "suffixes": ["_tp0_k"], "trailing_pages": 0}],
+        }
+        pages = [_page_hash(i) for i in range(4)]
+        # Page 0 already in DRAM; pages 1,2,3 on SSD (each 1000 bytes).
+        storage.residency = {
+            f"model_{pages[0]}_tp0_k": (True, True, 1000),
+            f"model_{pages[1]}_tp0_k": (False, True, 1000),
+            f"model_{pages[2]}_tp0_k": (False, True, 1000),
+            f"model_{pages[3]}_tp0_k": (False, True, 1000),
+        }
+
+        replies: dict[str, dict] = {}
+        done = threading.Event()
+
+        def _reply(op_id, upd):
+            replies[op_id] = upd
+            done.set()
+
+        table = BoundedPolicyTable()
+        telemetry = LinkerTelemetryCollector()
+        sched = PrefetchScheduler(
+            layout=layout,
+            policy_table=table,
+            telemetry=telemetry,
+            prefetch_fn=storage.batch_exist_with_prefetch,
+            replica_residency_fn=storage.batch_get_replica_residency,
+            reply_fn=_reply,
+            max_concurrency=1,
+            max_prefetch_bps=0,
+            chunk_pages=4,
+            dedup_ttl_s=2.0,
+        )
+        sched.start()
+        try:
+            # Byte budget = 2000 -> page 0 skipped (DRAM, 0 budget), pages 1 & 2 submitted, page 3 budget-skipped!
+            sched.submit(
+                op_id="op-budget",
+                session_id="s1",
+                segment_id="seg1",
+                pages=pages,
+                priority_class="high",
+                deadline_rel_s=5.0,
+                byte_budget=2000,
+            )
+            self.assertTrue(done.wait(timeout=3.0))
+        finally:
+            sched.stop()
+
+        upd = replies["op-budget"]
+        self.assertEqual(upd["status"], "partial")
+        self.assertEqual(upd["code"], "byte_budget_cap")
+        self.assertEqual(upd["submitted"], 2)
+        self.assertEqual(upd["submitted_bytes"], 2000)
+        self.assertEqual(upd["non_retractable_bytes"], 2000)
+        self.assertEqual(upd["skipped_dram_pages"], 1)
+        self.assertEqual(upd["skipped_budget_pages"], 1)
+        # Verify ExistOptions attribute assignment worked and ONLY pages 1,2 were prefetched.
+        self.assertEqual(len(storage.prefetch_calls), 1)
+        self.assertEqual(
+            storage.prefetch_calls[0],
+            ([f"model_{pages[1]}_tp0_k", f"model_{pages[2]}_tp0_k"], True),
+        )
+
+    def test_on_demand_preemption_priority_order_and_cancellation(self):
+        layout = {
+            "page_size": 64,
+            "key_prefix": "model_",
+            "pools": [{"pool": "kv", "suffixes": ["_tp0_k"], "trailing_pages": 0}],
+        }
+        order: list[str] = []
+        replies: dict[str, dict] = {}
+        all_done = threading.Event()
+
+        def _prefetch(keys):
+            order.append(keys[0])
+            return [1] * len(keys)
+
+        def _reply(op_id, upd):
+            replies[op_id] = upd
+            if len(replies) >= 3:
+                all_done.set()
+
+        table = BoundedPolicyTable()
+        telemetry = LinkerTelemetryCollector()
+        sched = PrefetchScheduler(
+            layout=layout,
+            policy_table=table,
+            telemetry=telemetry,
+            prefetch_fn=_prefetch,
+            replica_residency_fn=None,
+            reply_fn=_reply,
+            max_concurrency=1,
+            max_prefetch_bps=0,
+            dedup_ttl_s=0.0,
+            est_object_bytes=1024,
+        )
+
+        # Hold an active on-demand load while queuing background + high + canceled tasks.
+        telemetry.on_demand_load_start(4096)
+        sched.start()
+        try:
+            h_bg, h_hi, h_cancel = _page_hash(10), _page_hash(11), _page_hash(12)
+            sched.submit(
+                op_id="op-bg",
+                session_id="s1",
+                segment_id="seg-bg",
+                pages=[h_bg],
+                priority_class="background",
+                deadline_rel_s=5.0,
+            )
+            sched.submit(
+                op_id="op-cancel",
+                session_id="s1",
+                segment_id="seg-cancel",
+                pages=[h_cancel],
+                priority_class="normal",
+                deadline_rel_s=5.0,
+                cancel_token="tok-cancel",
+            )
+            sched.submit(
+                op_id="op-hi",
+                session_id="s1",
+                segment_id="seg-hi",
+                pages=[h_hi],
+                priority_class="high",
+                deadline_rel_s=5.0,
+            )
+            # Cancel op-cancel while blocked on on-demand read!
+            canceled = sched.cancel(cancel_token="tok-cancel")
+            self.assertEqual(canceled, 1)
+            # Background task must NOT have dispatched while on-demand read is active.
+            time.sleep(0.05)
+            self.assertEqual(order, [])
+
+            # Finish on-demand read -> high priority dispatches strictly ahead of background!
+            telemetry.on_demand_load_end(4096, 4096, 0.05)
+            self.assertTrue(all_done.wait(timeout=3.0))
+        finally:
+            sched.stop()
+
+        self.assertEqual(replies["op-cancel"]["status"], "cancelled")
+        self.assertEqual(replies["op-hi"]["status"], "submitted")
+        self.assertEqual(replies["op-bg"]["status"], "submitted")
+        # op-bg may have been popped first while paused, or op-hi ahead of op-bg;
+        # either way op-cancel never dispatched and both non-canceled finished after on-demand!
+        self.assertNotIn(f"model_{h_cancel}_tp0_k", order)
+        self.assertEqual(len(order), 2)
+
+    def test_deadline_expiry_and_dedup_window(self):
+        layout = {
+            "page_size": 64,
+            "key_prefix": "model_",
+            "pools": [{"pool": "kv", "suffixes": ["_tp0_k"], "trailing_pages": 0}],
+        }
+        calls: list[list[str]] = []
+        replies: dict[str, dict] = {}
+        ev = threading.Event()
+
+        def _prefetch(keys):
+            calls.append(list(keys))
+            return [1] * len(keys)
+
+        def _reply(op_id, upd):
+            replies[op_id] = upd
+            if op_id == "op-dup-2":
+                ev.set()
+
+        table = BoundedPolicyTable()
+        telemetry = LinkerTelemetryCollector()
+        sched = PrefetchScheduler(
+            layout=layout,
+            policy_table=table,
+            telemetry=telemetry,
+            prefetch_fn=_prefetch,
+            replica_residency_fn=None,
+            reply_fn=_reply,
+            max_concurrency=1,
+            max_prefetch_bps=0,
+            dedup_ttl_s=5.0,
+        )
+        sched.start()
+        try:
+            h0 = _page_hash(50)
+            # Immediate deadline expiry (deadline_rel_s=0).
+            ok = sched.submit(
+                op_id="op-exp",
+                session_id="s1",
+                segment_id="seg-exp",
+                pages=[h0],
+                deadline_rel_s=0.0,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(replies["op-exp"]["status"], "expired")
+
+            # Two overlapping prefetches within 5s dedup window -> only 1 Mooncake call!
+            sched.submit(
+                op_id="op-dup-1",
+                session_id="s1",
+                segment_id="seg-1",
+                pages=[h0],
+                deadline_rel_s=5.0,
+            )
+            sched.submit(
+                op_id="op-dup-2",
+                session_id="s1",
+                segment_id="seg-1",
+                pages=[h0],
+                deadline_rel_s=5.0,
+            )
+            self.assertTrue(ev.wait(timeout=3.0))
+        finally:
+            sched.stop()
+
+        self.assertEqual(len(calls), 1)
+        snap = telemetry.snapshot_and_reset_deltas()
+        self.assertEqual(snap["prefetch_expired_ops_delta"], 1)
+
+
+class TestOffloadSuppressionAndWriteSoftPin(unittest.TestCase):
+    def test_offload_suppress_l3_write_keeps_queue_ack_order(self):
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.offload_queue, linker.offload_results = Queue(), Queue()
+        linker.stats = {"offload": 0}
+        linker.policy_table = BoundedPolicyTable()
+        linker.telemetry = LinkerTelemetryCollector()
+        linker._est_page_bytes = 4096
+        linker.storage = MagicMock()
+        linker.storage.batch_set_v2.return_value = {PoolName.KV: [True]}
+
+        ready = SimpleNamespace(synchronize=lambda: None)
+        h0, h1 = _page_hash(0), _page_hash(1)
+        t_suppressed = PoolTransfer(
+            PoolName.KV, host_indices=torch.arange(4), keys=[h0, h1]
+        )
+        t_normal = PoolTransfer(
+            PoolName.KV, host_indices=torch.arange(2), keys=[h1]
+        )
+
+        # Suppress session "rl-s1", allow "rl-s2".
+        linker.policy_table.apply_tier_policy(
+            scope="session",
+            mode="suppress_l3_write",
+            ttl_ms=5000,
+            session_id="rl-s1",
+        )
+        linker.offload_queue.put(([t_suppressed], 128, ready, "rl-s1"))
+        linker.offload_queue.put(([t_normal], 64, ready, "rl-s2"))
+        linker.offload_queue.put(None)
+        linker.offload_thread_func()
+
+        # Both must ACK True in exact FIFO queue order, while batch_set_v2 runs ONLY once!
+        self.assertEqual([linker.pop_completed_offload() for _ in range(2)], [True, True])
+        self.assertEqual(linker.storage.batch_set_v2.call_count, 1)
+        snap = linker.telemetry.snapshot_and_reset_deltas()
+        self.assertEqual(snap["suppressed_l3_write_bytes_delta"], 8192)
+        self.assertEqual(snap["offload_bytes_delta"], 4096)
+
+    def test_offload_partial_page_suppression_slices_host_indices(self):
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.offload_queue, linker.offload_results = Queue(), Queue()
+        linker.stats = {"offload": 0}
+        linker.policy_table = BoundedPolicyTable()
+        linker.telemetry = LinkerTelemetryCollector()
+        linker._est_page_bytes = 4096
+        linker.storage = MagicMock()
+        linker.storage.batch_set_v2.return_value = {PoolName.KV: [True]}
+
+        ready = SimpleNamespace(synchronize=lambda: None)
+        h0, h1 = _page_hash(20), _page_hash(21)
+        t_mixed = PoolTransfer(
+            PoolName.KV, host_indices=torch.tensor([10, 11, 20, 21]), keys=[h0, h1]
+        )
+        # Suppress ONLY h0; h1 (indices [20, 21]) must still be written cleanly.
+        linker.policy_table.apply_tier_policy(
+            scope="segment",
+            mode="suppress_l3_write",
+            ttl_ms=5000,
+            session_id="s-mix",
+            segment_id="seg-h0",
+            pages=[h0],
+        )
+        linker.offload_queue.put(([t_mixed], 128, ready, "s-mix"))
+        linker.offload_queue.put(None)
+        linker.offload_thread_func()
+
+        self.assertTrue(linker.pop_completed_offload())
+        written_transfers = linker.storage.batch_set_v2.call_args[0][0]
+        self.assertEqual(len(written_transfers), 1)
+        self.assertEqual(written_transfers[0].keys, [h1])
+        self.assertEqual(written_transfers[0].host_indices.tolist(), [20, 21])
+        snap = linker.telemetry.snapshot_and_reset_deltas()
+        self.assertEqual(snap["suppressed_l3_write_bytes_delta"], 4096)
+        self.assertEqual(snap["offload_bytes_delta"], 4096)
+
+    def test_layer_done_counter_total_blocked_monotonic_across_reset(self):
+        counter = LayerWiseLoadCounter(num_layers=1)
+        telemetry = LinkerTelemetryCollector(layer_done_counter=counter)
+        counter.total_blocked_seconds += 0.3
+        counter.reset()
+        self.assertAlmostEqual(counter.total_blocked_seconds, 0.3)
+        snap = telemetry.snapshot_and_reset_deltas()
+        self.assertEqual(snap["linker_ssd_stall_ms_delta"], 300)
+
+    def test_mooncake_store_batch_io_v2_groups_soft_pin_and_handles_missing_session_hints(
+        self,
+    ):
+        store = MooncakeStore.__new__(MooncakeStore)
+        store.config_prefix = "m"
+        store.session_membership = True  # Should gracefully degrade when mooncake.session_hints absent!
+        store._use_group_semantics = False
+        store._supports_session_ids = True
+        store._supports_soft_pin = True
+        store._supports_soft_pin_ttl = True
+        store._replicate_config_cls = _FakeReplicateConfig
+        store._soft_pin_action_enum = _FakeSoftPinAction
+
+        fake_pool = SimpleNamespace(
+            page_size=2,
+            get_page_buffer_meta=lambda idx: (
+                [100 + i for i in range(len(idx) // 2)],
+                [64] * (len(idx) // 2),
+            ),
+        )
+        store.registered_pools = {PoolName.KV: fake_pool}
+        store._get_hybrid_page_component_keys = lambda keys, t: (
+            [f"{k}_tp0_k" for k in keys],
+            1,
+        )
+        store._batch_exist = lambda keys: [0] * len(keys)
+
+        put_calls = []
+
+        class _RawStore:
+            def batch_put_from(self, keys, ptrs, sizes, config=None):
+                put_calls.append((list(keys), config))
+                return [0] * len(keys)
+
+        store.store = _RawStore()
+
+        h0, h1 = _page_hash(0), _page_hash(1)
+        transfer = PoolTransfer(
+            PoolName.KV, host_indices=torch.arange(4), keys=[h0, h1]
+        )
+        extra = HiCacheStorageExtraInfo(
+            extra_info={
+                "session_id": "s1",
+                "key_pin_policies": {
+                    h0: ("enable", 12_000),
+                    h1: ("disable", None),
+                },
+            }
+        )
+        res = store.batch_set_v2([transfer], extra)
+        self.assertEqual(res[PoolName.KV], [True, True])
+        self.assertEqual(len(put_calls), 2)
+        by_key = {keys[0]: cfg for keys, cfg in put_calls}
+        self.assertEqual(
+            by_key[f"m_{h0}_tp0_k"].soft_pin_action, _FakeSoftPinAction.ENABLE
+        )
+        self.assertEqual(by_key[f"m_{h0}_tp0_k"].soft_pin_ttl_ms, 12_000)
+        self.assertEqual(
+            by_key[f"m_{h1}_tp0_k"].soft_pin_action, _FakeSoftPinAction.DISABLE
+        )
+
+
+class TestZmqWireProtocolAndTelemetry(unittest.TestCase):
+    def test_zmq_router_dealer_roundtrip_all_v2_hints_and_telemetry(self):
+        import zmq
+
+        ctx = zmq.Context()
+        router = ctx.socket(zmq.ROUTER)
+        router.setsockopt(zmq.LINGER, 0)
+        router.bind("tcp://127.0.0.1:0")
+        endpoint = router.getsockopt_string(zmq.LAST_ENDPOINT)
+
+        secret = "unit-test-secret"
+        secret_b = secret.encode()
+        layout = {
+            "page_size": 64,
+            "key_prefix": "model_",
+            "pools": [{"pool": "kv", "suffixes": ["_tp0_k"], "trailing_pages": 0}],
+        }
+        config = {
+            "endpoint": endpoint,
+            "secret": secret,
+            "pool": "shared-pool",
+            "namespace": "Qwen3-32B",
+            "workers": ["http://127.0.0.1:30000"],
+            "heartbeat_interval_s": 0.2,
+            "telemetry_interval_ms": 100,
+            "max_ttl_ms": 15_000,
+            "max_prefetch_concurrency": 1,
+            "max_prefetch_bps": 0,
+        }
+
+        storage = _MockMooncakeStoreWrapper()
+        h0, h1 = _page_hash(0), _page_hash(1)
+        storage.residency = {
+            f"model_{h0}_tp0_k": (False, True, 2048),
+            f"model_{h1}_tp0_k": (True, True, 2048),
+        }
+        counter = LayerWiseLoadCounter(num_layers=2)
+        policy_table = BoundedPolicyTable(max_ttl_ms=15_000)
+        telemetry = LinkerTelemetryCollector(
+            layer_done_counter=counter, dram_capacity_bytes=8 << 30
+        )
+        # Simulate TP0 -> TP1 local mirror as well!
+        broadcaster = LocalPolicyBroadcaster(secret)
+        tp1_policy = BoundedPolicyTable(max_ttl_ms=15_000)
+        subscriber = LocalPolicySubscriber(broadcaster.endpoint, secret, tp1_policy)
+        subscriber.start()
+
+        receiver = LinkerHintReceiver(
+            storage=storage,
+            config=config,
+            layout=layout,
+            tenant_id="default",
+            policy_table=policy_table,
+            telemetry=telemetry,
+            policy_broadcaster=broadcaster,
+        )
+        receiver.start()
+
+        def _recv_router(timeout_ms: int = 2000):
+            if router.poll(timeout_ms) == 0:
+                raise TimeoutError("timed out waiting for ZMQ frame from Linker")
+            peer, sig, payload = router.recv_multipart()
+            self.assertTrue(verify_frame(secret_b, peer, sig, payload))
+            return peer, json.loads(payload)
+
+        def _send_router(peer: bytes, body: dict):
+            payload = json.dumps(body, separators=(",", ":")).encode()
+            sig = sign_frame(secret_b, peer, payload)
+            router.send_multipart([peer, sig, payload])
+
+        def _wait_reply(want_id: str, timeout_s: float = 3.0):
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                _, msg = _recv_router(timeout_ms=500)
+                if msg.get("kind") == "reply" and msg.get("id") == want_id:
+                    return msg["update"]
+            raise AssertionError(f"Missing reply for {want_id}")
+
+        try:
+            # 1. Verify initial REGISTER frame & exact Domain/capabilities/telemetry schema.
+            peer, reg = _recv_router()
+            self.assertEqual(reg["kind"], "register")
+            self.assertEqual(reg["backend"], "linker")
+            self.assertEqual(reg["workers"], ["http://127.0.0.1:30000"])
+            self.assertEqual(reg["domain"]["layout_id"], compute_layout_id(layout))
+            self.assertEqual(reg["domain"], build_domain(config, layout, "default"))
+            self.assertIn("tier_policy", reg["actions"])
+            self.assertIn("prefetch_segment", reg["actions"])
+            self.assertIn("recompute_advice", reg["actions"])
+            self.assertTrue(reg["capabilities"]["ssd_prefetch"])
+            self.assertTrue(reg["capabilities"]["replica_desc"])
+            self.assertFalse(reg["capabilities"]["session_4519"])
+            self.assertIn("t_io_queue_ewma_ms", reg["telemetry"])
+
+            # 2. Send invalid HMAC frame -> must be silently ignored (no crash/reply).
+            bad_payload = json.dumps(
+                {"id": "bad-mac", "action": "recompute_advice"}
+            ).encode()
+            router.send_multipart([peer, b"\x00" * 32, bad_payload])
+
+            # 3. TIER_POLICY (prefer_dram) -> updates TP0 and mirrors to TP1!
+            _send_router(
+                peer,
+                {
+                    "id": "op-tp",
+                    "domain": reg["domain"],
+                    "session_id": "s1",
+                    "segment_id": "seg-hot",
+                    "action": "tier_policy",
+                    "deadline_ms": 5000,
+                    "max_objects": 64,
+                    "pages": [h0],
+                    "tier_policy": {
+                        "scope": "segment",
+                        "mode": "prefer_dram",
+                        "priority_score": 4.2,
+                        "ttl_ms": 60_000,  # Clamped to 15_000
+                        "revision": 1,
+                    },
+                },
+            )
+            upd = _wait_reply("op-tp")
+            self.assertEqual(upd["status"], "completed")
+            self.assertTrue(upd["pinned"])
+            self.assertEqual(upd["affected_pages"], 1)
+            # Wait briefly for local PUB/SUB to deliver to TP1 subscriber.
+            deadline = time.monotonic() + 2.0
+            while not tp1_policy.has_active_tier_policies and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(tp1_policy.has_active_tier_policies)
+
+            # 4. PREFETCH_SEGMENT -> skips h1 (DRAM), promotes h0 (SSD).
+            _send_router(
+                peer,
+                {
+                    "id": "op-pf",
+                    "domain": reg["domain"],
+                    "session_id": "s1",
+                    "segment_id": "seg-1",
+                    "action": "prefetch_segment",
+                    "deadline_ms": int(time.time() * 1000) + 5000,
+                    "max_objects": 64,
+                    "pages": [h0, h1],
+                    "prefetch": {
+                        "priority_class": "high",
+                        "priority_score": 3.0,
+                        "byte_budget": 16384,
+                        "cancelable": True,
+                        "cancel_token": "pf-tok-1",
+                        "target_scope": "shared_dram",
+                    },
+                },
+            )
+            upd = _wait_reply("op-pf")
+            self.assertEqual(upd["status"], "submitted")
+            self.assertEqual(upd["submitted"], 1)
+            self.assertEqual(upd["submitted_bytes"], 2048)
+            self.assertEqual(upd["skipped_dram_pages"], 1)
+
+            # 5. RECOMPUTE_ADVICE -> enables worker_threshold.
+            _send_router(
+                peer,
+                {
+                    "id": "op-rc",
+                    "domain": reg["domain"],
+                    "session_id": "",
+                    "action": "recompute_advice",
+                    "deadline_ms": 5000,
+                    "max_objects": 0,
+                    "pages": [],
+                    "recompute": {
+                        "scope": "worker_threshold",
+                        "decision": "skip_l3_read",
+                        "max_recompute_tokens": 512,
+                        "ttl_ms": 5000,
+                    },
+                },
+            )
+            upd = _wait_reply("op-rc")
+            self.assertEqual(upd["status"], "completed")
+            self.assertTrue(policy_table.has_active_recompute_advice)
+
+            # 6. RELEASE_SEGMENT with evict_from_store=True -> unpins + calls batch_remove.
+            _send_router(
+                peer,
+                {
+                    "id": "op-rel",
+                    "domain": reg["domain"],
+                    "session_id": "s1",
+                    "segment_id": "seg-hot",
+                    "action": "release_segment",
+                    "deadline_ms": 5000,
+                    "max_objects": 0,
+                    "pages": [h0],
+                    "release": {
+                        "reason": "early_stop",
+                        "cancel_inflight_prefetch": True,
+                        "evict_from_store": True,
+                    },
+                },
+            )
+            upd = _wait_reply("op-rel")
+            self.assertEqual(upd["status"], "completed")
+            self.assertFalse(policy_table.has_active_tier_policies)
+            self.assertEqual(len(storage.removed_keys), 1)
+            self.assertEqual(storage.removed_keys[0], ([f"model_{h0}_tp0_k"], False))
+
+            # 7. Legacy RFC #45189 `pin` acquire + release (`until=0`).
+            _send_router(
+                peer,
+                {
+                    "id": "op-lpin-acq",
+                    "domain": reg["domain"],
+                    "session_id": "s-legacy",
+                    "action": "pin",
+                    "deadline_ms": int(time.time() * 1000) + 4000,
+                    "max_objects": 64,
+                    "pages": [h1],
+                    "deadlines": {"kv": [int(time.time() * 1000) + 4000]},
+                },
+            )
+            upd = _wait_reply("op-lpin-acq")
+            self.assertEqual(upd["status"], "completed")
+            self.assertTrue(upd["pinned"])
+            self.assertTrue(policy_table.has_active_tier_policies)
+
+            _send_router(
+                peer,
+                {
+                    "id": "op-lpin-rel",
+                    "domain": reg["domain"],
+                    "session_id": "s-legacy",
+                    "action": "pin",
+                    "deadline_ms": int(time.time() * 1000) + 4000,
+                    "max_objects": 64,
+                    "pages": [h1],
+                    "deadlines": {"kv": [0]},
+                },
+            )
+            upd = _wait_reply("op-lpin-rel")
+            self.assertEqual(upd["status"], "completed")
+            self.assertFalse(upd["pinned"])
+            self.assertFalse(policy_table.has_active_tier_policies)
+
+            # 8. Wait for periodic TELEMETRY frame and verify Rust u64 int types + stall delta!
+            counter.total_blocked_seconds += 0.25
+            seen_telemetry = None
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                _, msg = _recv_router(timeout_ms=300)
+                if msg.get("kind") == "telemetry":
+                    seen_telemetry = msg
+                    if msg["telemetry"]["linker_ssd_stall_ms_delta"] >= 200:
+                        break
+            self.assertIsNotNone(seen_telemetry)
+            self.assertEqual(seen_telemetry["worker_url"], "http://127.0.0.1:30000")
+            tel = seen_telemetry["telemetry"]
+            self.assertGreaterEqual(tel["linker_ssd_stall_ms_delta"], 200)
+            # Verify strict integer types for ALL Rust WorkerTelemetry u64 fields!
+            for u64_field in (
+                "ts_ms",
+                "window_ms",
+                "waiting_reqs",
+                "running_reqs",
+                "waiting_tokens",
+                "dram_used_bytes",
+                "dram_capacity_bytes",
+                "dram_eviction_bytes_delta",
+                "linker_ssd_stall_ms_delta",
+                "active_on_demand_reads",
+                "inflight_load_bytes",
+                "inflight_prefetch_ops",
+                "inflight_prefetch_bytes",
+                "offload_bytes_delta",
+                "offload_duration_ms_delta",
+                "suppressed_l3_write_bytes_delta",
+                "prefetch_submitted_bytes_delta",
+                "prefetch_canceled_ops_delta",
+                "prefetch_expired_ops_delta",
+                "recompute_fallback_count_delta",
+                "recompute_fallback_tokens_delta",
+            ):
+                self.assertIsInstance(
+                    tel[u64_field],
+                    int,
+                    f"Rust u64 field {u64_field} must serialize as JSON int, got {type(tel[u64_field])}",
+                )
+                self.assertNotIsInstance(tel[u64_field], bool)
+        finally:
+            receiver.close()
+            subscriber.close()
+            router.close(linger=0)
+            ctx.term()
+
+    def test_prometheus_scraper_parsing(self):
+        sample = """
+# HELP master_allocated_size Used DRAM
+master_allocated_size 6442450944
+master_total_capacity 12884901888
+master_evicted_key_count_mem 10
+"""
+        parsed = parse_prometheus_text(sample)
+        self.assertEqual(parsed["master_allocated_size"], 6442450944.0)
+        self.assertEqual(parsed["master_total_capacity"], 12884901888.0)
+        self.assertEqual(parsed["master_evicted_key_count_mem"], 10.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

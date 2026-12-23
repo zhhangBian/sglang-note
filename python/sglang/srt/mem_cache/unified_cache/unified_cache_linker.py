@@ -109,6 +109,8 @@ class LayerWiseLoadCounter:
         self.futures: dict[int, list[Future]] = {}
         # Seconds the consumer spent blocked on unfinished layers, per batch.
         self.blocked_seconds: dict[int, float] = {}
+        # Monotonic total forward-wait seconds for lock-free telemetry deltas.
+        self.total_blocked_seconds: float = 0.0
 
     def update_producer(self) -> int:
         self.producer_index += 1
@@ -138,9 +140,9 @@ class LayerWiseLoadCounter:
         else:
             start = time.perf_counter()
             future.exception()
-            self.blocked_seconds[index] = (
-                self.blocked_seconds.get(index, 0.0) + time.perf_counter() - start
-            )
+            waited = time.perf_counter() - start
+            self.blocked_seconds[index] = self.blocked_seconds.get(index, 0.0) + waited
+            self.total_blocked_seconds += waited
         # Runs on failure too: an MLA dedup source must still issue the layer
         # broadcast its peers are waiting for.
         if self.on_layer_ready is not None:
