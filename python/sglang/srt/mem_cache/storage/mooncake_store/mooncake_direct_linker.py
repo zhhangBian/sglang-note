@@ -349,13 +349,17 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         master_scraper = None
         engine_sampler = None
         if hint_cfg is not None and tp_rank == 0 and params.pp_rank == 0:
-            master_addr = getattr(self.storage.config, "master_server_address", "")
-            metrics_port = getattr(self.storage.config, "master_metrics_port", 0)
-            if master_addr and metrics_port:
-                master_ip = master_addr.split(":")[0]
-                master_scraper = MasterMetricsScraper(
-                    f"http://{master_ip}:{metrics_port}/metrics"
-                )
+            explicit_metrics_url = hint_cfg.get("master_metrics_url")
+            if explicit_metrics_url:
+                master_scraper = MasterMetricsScraper(str(explicit_metrics_url))
+            else:
+                master_addr = getattr(self.storage.config, "master_server_address", "")
+                metrics_port = getattr(self.storage.config, "master_metrics_port", 0)
+                if master_addr and metrics_port:
+                    master_ip = master_addr.split(":")[0]
+                    master_scraper = MasterMetricsScraper(
+                        f"http://{master_ip}:{metrics_port}/metrics"
+                    )
             engine_sampler = sample_inprocess_sglang_gauges
         dram_capacity = int(getattr(self.storage.config, "global_segment_size", 0) or 0)
         self.telemetry = LinkerTelemetryCollector(
@@ -453,15 +457,22 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self._policy_subscriber.start()
 
     def _estimate_page_bytes(self) -> int:
-        """Best-effort per-page byte estimate for local KV pool telemetry."""
+        """Exact per-rank KV object bytes per page (falls back to heuristic if unavailable)."""
         try:
             kv_pool = self.pools.get(PoolName.KV)
             if kv_pool is None:
                 return DEFAULT_EST_OBJECT_BYTES
+            buffer_meta = getattr(kv_pool, "buffer_meta", None)
+            if buffer_meta:
+                exact_bytes = sum(
+                    int(size) for component in buffer_meta for _, _, size in component
+                )
+                if exact_bytes > 0:
+                    return exact_bytes
             buffers = kv_pool.get_hybrid_pool_buffer()
             if not buffers:
                 return DEFAULT_EST_OBJECT_BYTES
-            total_bytes = sum(int(b.untyped_storage().nbytes()) for b in buffers)
+            total_bytes = sum(int(b.nbytes) for b in buffers)
             first_dim = int(buffers[0].shape[0]) if buffers[0].ndim > 0 else 0
             if first_dim > 0 and total_bytes > 0:
                 return max(1, int(total_bytes // first_dim) * self.page_size)

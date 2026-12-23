@@ -37,6 +37,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeS
 from sglang.srt.mem_cache.storage.mooncake_store.token_orchestrator_policy import (
     BoundedPolicyTable,
     LinkerTelemetryCollector,
+    MasterMetricsScraper,
     PrefetchScheduler,
     expand_layout_keys,
     parse_prometheus_text,
@@ -351,6 +352,24 @@ class TestRecomputeAdviceFallback(unittest.TestCase):
         self.assertEqual(skipped, 192)
 
         # Case 4: Long SSD tail (5 pages = 320 tok > 256) -> keep full SSD load!
+        out, skipped = table.evaluate_recompute_truncation(
+            pages,
+            [1, 2, 3, 4, 5, 6],
+            page_size=64,
+            replica_is_dram_fn=lambda _: [True, False, False, False, False, False],
+        )
+        self.assertEqual(out, [1, 2, 3, 4, 5, 6])
+        self.assertEqual(skipped, 0)
+
+        # Case 4b: max_recompute_tokens acts as a strict cap even when t_io_queue_ms is also set.
+        table.apply_recompute_advice(
+            scope="worker_threshold",
+            decision="skip_l3_read",
+            ttl_ms=5000,
+            max_recompute_tokens=256,
+            t_io_queue_ms=5000.0,
+            prefill_tok_per_sec=2000.0,
+        )
         out, skipped = table.evaluate_recompute_truncation(
             pages,
             [1, 2, 3, 4, 5, 6],
@@ -1166,15 +1185,153 @@ class TestZmqWireProtocolAndTelemetry(unittest.TestCase):
 
     def test_prometheus_scraper_parsing(self):
         sample = """
-# HELP master_allocated_size Used DRAM
-master_allocated_size 6442450944
-master_total_capacity 12884901888
-master_evicted_key_count_mem 10
+# HELP master_allocated_bytes Used DRAM
+master_allocated_bytes 174239776768
+master_total_capacity_bytes 206158430208
+master_evicted_size_bytes_mem 376027758592
 """
         parsed = parse_prometheus_text(sample)
-        self.assertEqual(parsed["master_allocated_size"], 6442450944.0)
-        self.assertEqual(parsed["master_total_capacity"], 12884901888.0)
-        self.assertEqual(parsed["master_evicted_key_count_mem"], 10.0)
+        self.assertEqual(parsed["master_allocated_bytes"], 174239776768.0)
+        self.assertEqual(parsed["master_total_capacity_bytes"], 206158430208.0)
+        self.assertEqual(parsed["master_evicted_size_bytes_mem"], 376027758592.0)
+
+        # Exercise MasterMetricsScraper.sample() across two windows with mocked urlopen.
+        from unittest.mock import patch
+
+        class _Resp:
+            def __init__(self, body: str) -> None:
+                self._body = body.encode()
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        sample2 = """
+master_allocated_bytes 174239776768
+master_total_capacity_bytes 206158430208
+master_evicted_size_bytes_mem 386027758592
+"""
+        scraper = MasterMetricsScraper("http://127.0.0.1:28742/metrics")
+        with patch(
+            "urllib.request.urlopen", side_effect=[_Resp(sample), _Resp(sample2)]
+        ):
+            first = scraper.sample(window_s=0.5)
+            second = scraper.sample(window_s=0.5)
+        self.assertEqual(first["dram_used_bytes"], 174239776768)
+        self.assertEqual(first["dram_capacity_bytes"], 206158430208)
+        self.assertAlmostEqual(first["dram_occupancy"], 174239776768 / 206158430208, places=4)
+        self.assertEqual(second["dram_eviction_bytes_delta"], 10_000_000_000)
+        self.assertAlmostEqual(second["dram_eviction_rate_bps"], 20_000_000_000.0)
+
+    def test_telemetry_retains_queue_ewma_and_computes_live_prefill_tps(self):
+        clock = _FakeClock()
+        samples = iter(
+            [
+                {
+                    "sglang:num_queue_reqs": 6.0,
+                    "sglang:num_running_reqs": 4.0,
+                    "sglang:token_usage": 0.72,
+                    "sglang:queue_time_seconds_sum": 100.0,
+                    "sglang:queue_time_seconds_count": 2.0,
+                    "sglang:prefill_input_tokens_total": 10_000.0,
+                    "sglang:run_batch_seconds_total": 10.0,
+                },
+                {
+                    "sglang:num_queue_reqs": 5.0,
+                    "sglang:num_running_reqs": 4.0,
+                    "sglang:token_usage": 0.75,
+                    "sglang:queue_time_seconds_sum": 180.0,
+                    "sglang:queue_time_seconds_count": 3.0,
+                    "sglang:prefill_input_tokens_total": 14_000.0,
+                    "sglang:run_batch_seconds_total": 10.5,
+                },
+                # Window with no new dequeue and no new prefill tokens -> EWMA retained!
+                {
+                    "sglang:num_queue_reqs": 5.0,
+                    "sglang:num_running_reqs": 4.0,
+                    "sglang:token_usage": 0.76,
+                    "sglang:queue_time_seconds_sum": 180.0,
+                    "sglang:queue_time_seconds_count": 3.0,
+                    "sglang:prefill_input_tokens_total": 14_000.0,
+                    "sglang:run_batch_seconds_total": 11.0,
+                },
+                # Idle engine -> queue EWMA resets to 0.0.
+                {
+                    "sglang:num_queue_reqs": 0.0,
+                    "sglang:num_running_reqs": 0.0,
+                    "sglang:token_usage": 0.0,
+                    "sglang:queue_time_seconds_sum": 180.0,
+                    "sglang:queue_time_seconds_count": 3.0,
+                    "sglang:prefill_input_tokens_total": 14_000.0,
+                    "sglang:run_batch_seconds_total": 11.0,
+                },
+            ]
+        )
+        telemetry = LinkerTelemetryCollector(
+            clock=clock,
+            engine_gauge_sampler=lambda: next(samples),
+        )
+        clock.advance(0.5)
+        telemetry.snapshot_and_reset_deltas()
+        clock.advance(0.5)
+        s2 = telemetry.snapshot_and_reset_deltas()
+        self.assertAlmostEqual(s2["t_queue_est_ms"], 80_000.0, places=1)
+        self.assertAlmostEqual(s2["prefill_tok_per_sec"], 8_000.0, places=1)
+        clock.advance(0.5)
+        s3 = telemetry.snapshot_and_reset_deltas()
+        self.assertAlmostEqual(s3["t_queue_est_ms"], 80_000.0, places=1)
+        self.assertAlmostEqual(s3["prefill_tok_per_sec"], 8_000.0, places=1)
+        clock.advance(0.5)
+        s4 = telemetry.snapshot_and_reset_deltas()
+        self.assertEqual(s4["t_queue_est_ms"], 0.0)
+
+    def test_replica_residency_probes_before_desc_and_estimates_exact_page_bytes(self):
+        # Missing keys must be filtered by batch_probe_key so batch_get_replica_desc is not spammed.
+        desc_queries: list[list[str]] = []
+
+        class _LocalDiskDesc:
+            status = _FakeReplicaStatus.COMPLETE
+
+            def is_memory_replica(self):
+                return False
+
+            def is_local_disk_replica(self):
+                return True
+
+            def is_disk_replica(self):
+                return False
+
+            def get_disk_descriptor(self):
+                raise AssertionError("LOCAL_DISK replica must not call get_disk_descriptor()")
+
+        store = MooncakeStore.__new__(MooncakeStore)
+        store._replica_status_enum = _FakeReplicaStatus
+        store.use_probe_key = True
+        store.store = SimpleNamespace(
+            batch_probe_key=lambda keys: [1 if k == "k_hit" else 0 for k in keys],
+            batch_get_replica_desc=lambda keys: (
+                desc_queries.append(list(keys)) or {"k_hit": [_LocalDiskDesc()]}
+            ),
+        )
+        res = store.batch_get_replica_residency(["k_hit", "k_miss"])
+        self.assertEqual(desc_queries, [["k_hit"]])
+        self.assertEqual(res["k_hit"], (False, True, 0))
+        self.assertEqual(res["k_miss"], (False, False, 0))
+
+        # Exact per-rank page bytes from DevicePoolEntry.buffer_meta (8 MiB on Qwen3-32B TP2).
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.page_size = 64
+        linker.pools = {
+            PoolName.KV: SimpleNamespace(
+                buffer_meta=[[(0, 0, 4 << 20), (0, 0, 4 << 20)]]
+            )
+        }
+        self.assertEqual(linker._estimate_page_bytes(), 8 << 20)
 
 
 if __name__ == "__main__":

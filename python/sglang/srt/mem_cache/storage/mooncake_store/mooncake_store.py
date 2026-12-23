@@ -2223,22 +2223,47 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def batch_get_replica_residency(
         self, key_strs: List[str]
     ) -> dict[str, Tuple[bool, bool, int]]:
-        """Query per-key (in_dram, on_disk, object_size_bytes) via Mooncake replica descriptors."""
+        """Query per-key (in_dram, on_disk, object_size_bytes) via Mooncake replica descriptors.
+
+        Uses lease-free `batch_probe_key` first when available so missing keys do
+        not trigger C++ `OBJECT_NOT_FOUND` error logging in `batch_get_replica_desc`.
+        """
         if not key_strs or not hasattr(self.store, "batch_get_replica_desc"):
             return {}
+
+        residency: dict[str, Tuple[bool, bool, int]] = {}
+        query_keys = list(key_strs)
+        if getattr(self, "use_probe_key", True) and hasattr(
+            self.store, "batch_probe_key"
+        ):
+            try:
+                probed = self.store.batch_probe_key(query_keys)
+                if len(probed) == len(query_keys):
+                    existing: List[str] = []
+                    for key, state in zip(query_keys, probed):
+                        if state == 1:
+                            existing.append(key)
+                        else:
+                            residency[key] = (False, False, 0)
+                    query_keys = existing
+            except Exception:
+                logger.debug("batch_probe_key pre-filter failed", exc_info=True)
+
+        if not query_keys:
+            return residency
+
         try:
-            raw = self.store.batch_get_replica_desc(key_strs)
+            raw = self.store.batch_get_replica_desc(query_keys)
         except Exception:
             logger.debug("batch_get_replica_desc failed", exc_info=True)
-            return {}
+            return residency
 
         complete_status = (
             getattr(self._replica_status_enum, "COMPLETE", None)
             if getattr(self, "_replica_status_enum", None) is not None
             else None
         )
-        residency: dict[str, Tuple[bool, bool, int]] = {}
-        for key in key_strs:
+        for key in query_keys:
             descs = raw.get(key) if isinstance(raw, dict) else None
             if not descs:
                 residency[key] = (False, False, 0)
@@ -2248,24 +2273,26 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             size_bytes = 0
             for desc in descs:
                 status = getattr(desc, "status", None)
-                if complete_status is not None and status is not None and status != complete_status:
+                if (
+                    complete_status is not None
+                    and status is not None
+                    and status != complete_status
+                ):
                     continue
                 is_mem = bool(
                     desc.is_memory_replica()
                     if hasattr(desc, "is_memory_replica")
                     else False
                 )
-                is_disk = bool(
-                    (
-                        desc.is_local_disk_replica()
-                        if hasattr(desc, "is_local_disk_replica")
-                        else False
-                    )
-                    or (
-                        desc.is_disk_replica()
-                        if hasattr(desc, "is_disk_replica")
-                        else False
-                    )
+                is_local_disk = bool(
+                    desc.is_local_disk_replica()
+                    if hasattr(desc, "is_local_disk_replica")
+                    else False
+                )
+                is_nfs_disk = bool(
+                    desc.is_disk_replica()
+                    if hasattr(desc, "is_disk_replica")
+                    else False
                 )
                 if is_mem:
                     in_dram = True
@@ -2273,12 +2300,18 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         try:
                             mem_d = desc.get_memory_descriptor()
                             buf_d = getattr(mem_d, "buffer_descriptor", None)
-                            size_bytes = int(getattr(buf_d, "size_", 0) or getattr(buf_d, "size", 0) or 0)
+                            size_bytes = int(
+                                getattr(buf_d, "size", 0)
+                                or getattr(buf_d, "size_", 0)
+                                or 0
+                            )
                         except Exception:
                             pass
-                if is_disk:
+                if is_local_disk or is_nfs_disk:
                     on_disk = True
-                    if hasattr(desc, "get_disk_descriptor"):
+                    # Only call get_disk_descriptor() for NFS disk replicas;
+                    # LOCAL_DISK replicas raise on get_disk_descriptor() in 0.3.14.
+                    if is_nfs_disk and hasattr(desc, "get_disk_descriptor"):
                         try:
                             disk_d = desc.get_disk_descriptor()
                             disk_size = int(getattr(disk_d, "object_size", 0) or 0)

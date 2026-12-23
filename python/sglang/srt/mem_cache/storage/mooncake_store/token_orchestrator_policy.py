@@ -605,11 +605,9 @@ class BoundedPolicyTable:
         if worker_thresh is not None:
             ssd_tail_tokens = (max_hit - l_dram) * page_size
             should_skip = False
-            if (
-                worker_thresh.max_recompute_tokens > 0
-                and ssd_tail_tokens <= worker_thresh.max_recompute_tokens
-            ):
-                should_skip = True
+            if worker_thresh.max_recompute_tokens > 0:
+                # Router solved `T_io_queue + T_xfer_ssd(L) >= T_recompute(L)` for cap L.
+                should_skip = ssd_tail_tokens <= worker_thresh.max_recompute_tokens
             elif (
                 worker_thresh.t_io_queue_ms > 0.0
                 and worker_thresh.prefill_tok_per_sec > 0.0
@@ -687,6 +685,7 @@ class MasterMetricsScraper:
         used = _first_present(
             parsed,
             (
+                "master_allocated_bytes",
                 "master_allocated_size",
                 "master_memory_usage",
                 "mem_pool_used_bytes",
@@ -696,6 +695,7 @@ class MasterMetricsScraper:
         capacity = _first_present(
             parsed,
             (
+                "master_total_capacity_bytes",
                 "master_total_capacity",
                 "master_memory_capacity",
                 "mem_pool_capacity_bytes",
@@ -705,6 +705,8 @@ class MasterMetricsScraper:
         evicted_bytes = _first_present(
             parsed,
             (
+                "master_evicted_size_bytes_mem",
+                "master_evicted_size_bytes",
                 "master_evicted_size_total",
                 "master_evicted_bytes_mem",
                 "master_evicted_bytes_total",
@@ -760,6 +762,10 @@ def sample_inprocess_sglang_gauges() -> dict[str, Any]:
         "sglang:token_usage",
         "sglang:queue_time_seconds",
         "sglang:prompt_tokens_histogram",
+        "sglang:prefill_effective_tokens",
+        "sglang:prefill_effective_tokens_total",
+        "sglang:scheduler_stage_seconds",
+        "sglang:scheduler_stage_seconds_total",
     }
     try:
         for collector in list(REGISTRY._collector_to_names):
@@ -769,16 +775,29 @@ def sample_inprocess_sglang_gauges() -> dict[str, Any]:
             ):
                 continue
             for metric in collector.collect():
-                if metric.name not in targets:
+                m_base = metric.name.removesuffix("_total")
+                if metric.name not in targets and m_base not in targets:
                     continue
                 for sample in metric.samples:
+                    if sample.name.endswith("_bucket") or sample.name.endswith(
+                        "_created"
+                    ):
+                        continue
                     # Prefer TP0 when tp_rank label is present.
                     tp_label = sample.labels.get("tp_rank")
                     if tp_label is not None and tp_label != "0":
                         continue
-                    result[sample.name] = result.get(sample.name, 0.0) + float(
-                        sample.value
-                    )
+                    if m_base == "sglang:prefill_effective_tokens":
+                        if sample.labels.get("mode") != "input":
+                            continue
+                        key = "sglang:prefill_input_tokens_total"
+                    elif m_base == "sglang:scheduler_stage_seconds":
+                        if sample.labels.get("category") != "run_batch":
+                            continue
+                        key = "sglang:run_batch_seconds_total"
+                    else:
+                        key = sample.name
+                    result[key] = result.get(key, 0.0) + float(sample.value)
     except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
         return {}
     return result
@@ -832,10 +851,14 @@ class LinkerTelemetryCollector:
         self._recompute_fallback_count_delta: int = 0
         self._recompute_fallback_tokens_delta: int = 0
 
-        # Previous engine counter snapshots for rate deltas.
+        # Previous engine counter snapshots for rate deltas & EWMA smoothing.
         self._last_queue_sum: float | None = None
         self._last_queue_cnt: float | None = None
+        self._queue_wait_ewma_ms: float = 0.0
         self._last_prompt_sum: float | None = None
+        self._last_prefill_input_sum: float | None = None
+        self._last_run_batch_s: float | None = None
+        self._prefill_tps_ewma: float | None = None
 
     def on_demand_load_start(self, est_bytes: int) -> None:
         est = max(0, int(est_bytes))
@@ -1000,21 +1023,66 @@ class LinkerTelemetryCollector:
                 and self._last_queue_cnt is not None
                 and q_cnt > self._last_queue_cnt
             ):
-                t_queue_est_ms = max(
+                inst_q_ms = max(
                     0.0,
                     (q_sum - self._last_queue_sum)
                     / (q_cnt - self._last_queue_cnt)
                     * 1000.0,
                 )
+                self._queue_wait_ewma_ms = (
+                    inst_q_ms
+                    if self._queue_wait_ewma_ms == 0.0
+                    else 0.6 * self._queue_wait_ewma_ms + 0.4 * inst_q_ms
+                )
+            elif waiting_reqs == 0 and running_reqs == 0:
+                self._queue_wait_ewma_ms = 0.0
             self._last_queue_sum = q_sum
             self._last_queue_cnt = q_cnt
+            t_queue_est_ms = self._queue_wait_ewma_ms
 
-        prefill_tps: float | None = None
-        p_sum = engine_raw.get("sglang:prompt_tokens_histogram_sum")
-        if p_sum is not None:
-            if self._last_prompt_sum is not None and p_sum >= self._last_prompt_sum:
-                prefill_tps = (p_sum - self._last_prompt_sum) / window_s
-            self._last_prompt_sum = p_sum
+        prefill_in = engine_raw.get("sglang:prefill_input_tokens_total")
+        run_batch_s = engine_raw.get("sglang:run_batch_seconds_total")
+        if prefill_in is not None:
+            if (
+                self._last_prefill_input_sum is not None
+                and prefill_in > self._last_prefill_input_sum
+            ):
+                delta_tok = prefill_in - self._last_prefill_input_sum
+                active_s = window_s
+                if (
+                    run_batch_s is not None
+                    and self._last_run_batch_s is not None
+                    and run_batch_s > self._last_run_batch_s
+                ):
+                    net_compute_s = (
+                        (run_batch_s - self._last_run_batch_s) - stall_ms_delta / 1000.0
+                    )
+                    if net_compute_s >= 0.01:
+                        active_s = net_compute_s
+                inst_tps = min(200_000.0, max(100.0, delta_tok / max(1e-3, active_s)))
+                self._prefill_tps_ewma = (
+                    inst_tps
+                    if self._prefill_tps_ewma is None
+                    else 0.7 * self._prefill_tps_ewma + 0.3 * inst_tps
+                )
+            self._last_prefill_input_sum = prefill_in
+            if run_batch_s is not None:
+                self._last_run_batch_s = run_batch_s
+        else:
+            p_sum = engine_raw.get("sglang:prompt_tokens_histogram_sum")
+            if p_sum is not None:
+                if self._last_prompt_sum is not None and p_sum > self._last_prompt_sum:
+                    inst_tps = min(
+                        200_000.0,
+                        max(100.0, (p_sum - self._last_prompt_sum) / window_s),
+                    )
+                    self._prefill_tps_ewma = (
+                        inst_tps
+                        if self._prefill_tps_ewma is None
+                        else 0.7 * self._prefill_tps_ewma + 0.3 * inst_tps
+                    )
+                self._last_prompt_sum = p_sum
+        prefill_tps: float | None = self._prefill_tps_ewma
 
         dram_cap = master_info.get(
             "dram_capacity_bytes", self._default_dram_capacity_bytes
