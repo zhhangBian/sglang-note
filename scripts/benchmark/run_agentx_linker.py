@@ -202,6 +202,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
 
     # Shared Mooncake environment defaults (each worker overrides FILE_STORAGE_PATH to worker-{idx}).
     mooncake_env = {
+        "OMP_NUM_THREADS": "4",
         "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "bucket_storage_backend",
         "MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE": str(args.ssd_max_gb << 30),
         "MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES": str(args.ssd_max_gb << 30),
@@ -210,6 +211,11 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         "MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS": "1",
         "MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS": "true",
         "MOONCAKE_OFFLOAD_USE_URING": "true" if common.get("mooncake_use_uring") else "false",
+        "MC_NUM_TCP_IO_THREADS": "16",
+        "MC_TCP_LANES_PER_PEER": "16",
+        "MC_TCP_ADMISSION_TIMEOUT_MS": "30000",
+        "MC_TCP_STATUS_TIMEOUT_SEC": "120",
+        "MC_TCP_PROGRESS_TIMEOUT_SEC": "120",
     }
 
     if args.page_cache_discard and not args.discard_so:
@@ -324,6 +330,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         "--request-timeout-seconds", str(args.wait_seconds),
         "--agentic-warmup-grace-period", str(args.wait_seconds),
         "--output-artifact-dir", str(args.out_dir / "agentx"),
+        "--no-gpu-telemetry",
         "--ui", "simple",
     ]
 
@@ -667,7 +674,7 @@ def main() -> None:
     parser.add_argument("--mooncake-local-host", default="127.0.0.1")
     parser.add_argument("--mooncake-device", default="")
     parser.add_argument("--ssd-max-gb", type=int, default=224)
-    parser.add_argument("--ssd-buffer-gb", type=int, default=2)
+    parser.add_argument("--ssd-buffer-gb", type=int, default=16)
     parser.add_argument("--eviction-policy", choices=("fifo", "lru", "none"), default="fifo")
     parser.add_argument("--unsafe-allow-unbounded-ssd", action="store_true")
     parser.add_argument("--kv-lease-ttl-s", type=int, default=5)

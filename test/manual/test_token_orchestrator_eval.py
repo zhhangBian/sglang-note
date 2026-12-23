@@ -249,11 +249,25 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
             }),
         ]) + "\n", encoding="utf-8")
         (tmp / "worker.log").write_text("TOKENCAKE_BUCKET_DISCARD pid=123 reads=10 bytes=1048576 failures=0\n", encoding="utf-8")
+        (tmp / "router.log").write_text(
+            "\x1b[32mINFO\x1b[0m request_id=r1 method=POST path=/v1/chat/completions worker=\"http://127.0.0.1:28744\"\n"
+            "\x1b[32mINFO\x1b[0m request_id=r2 method=POST path=/v1/chat/completions worker=\"http://127.0.0.1:28745\"\n"
+            "\x1b[32mINFO\x1b[0m request_id=r3 method=POST path=/v1/chat/completions worker=\"http://127.0.0.1:28745\"\n",
+            encoding="utf-8",
+        )
+        with (tmp / "lifecycle.jsonl").open("a", encoding="utf-8") as lf:
+            lf.write(json.dumps({"kind": "dispatch", "context": {"request_id": "r1", "session_id": "s1"}}) + "\n")
+            lf.write(json.dumps({"kind": "dispatch", "context": {"request_id": "r2", "session_id": "s1"}}) + "\n")
+            lf.write(json.dumps({"kind": "dispatch", "context": {"request_id": "r3", "session_id": "s1"}}) + "\n")
 
         report_json = subprocess.check_output([
             sys.executable, str(SCRIPTS / "parse_metrics.py"), str(tmp), "--duration", "10",
         ], text=True)
         report = json.loads(report_json)
+        assert report["storage_and_engine"]["worker_switch_source"] == "router.log+lifecycle.jsonl"
+        assert report["storage_and_engine"]["consecutive_pairs"] == 2
+        assert report["storage_and_engine"]["worker_switches"] == 1
+        assert report["storage_and_engine"]["worker_switch_rate"] == 0.5
         assert report["performance"]["ttft_ms"]["p50"] == 140.0
         assert report["performance"]["ttft_ms"]["p99"] == 190.0
         assert report["storage_and_engine"]["dram_evicted_tokens"] == 320.0
@@ -362,6 +376,9 @@ def test_run_agentx_linker_dry_run_and_guards() -> None:
         assert "--enable_offload=true" in launch["master_cmd"]
         assert "--promotion_admission_threshold=2" in launch["master_cmd"]
         assert "--promotion_max_per_heartbeat=1" in launch["master_cmd"]
+        assert launch["mooncake_environment"]["MC_TCP_LANES_PER_PEER"] == "16"
+        assert launch["mooncake_environment"]["MC_TCP_STATUS_TIMEOUT_SEC"] == "120"
+        assert "--no-gpu-telemetry" in launch["aiperf_cmd"]
         assert "--chat-routing" in launch["router_cmd"]
         assert "--stream-idle-timeout-secs" in launch["router_cmd"]
         assert launch["worker_cmds"][0]["ssd_dir"].endswith("worker-0")

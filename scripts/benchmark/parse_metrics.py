@@ -555,13 +555,24 @@ def parse_bucket_discard_logs(run_dir: Path) -> dict[str, Any]:
     return {"entries": entries, "reads": reads, "bytes": bytes_total, "failures": failures}
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+ROUTER_ROUTE_RE = re.compile(
+    r'request_id=(\S+)\s+method=POST\s+path=/v1/chat/completions.*?worker="(http://[^"]+)"'
+)
+
+
 def parse_worker_switch_rate(run_dir: Path) -> dict[str, Any]:
-    """Compute consecutive-turn worker switch rate from router.log / events.jsonl when available."""
+    """Compute consecutive-turn worker switch rate from events.jsonl or router.log + lifecycle.jsonl."""
     events_path = run_dir / "events.jsonl"
+    router_log = run_dir / "router.log"
+    lifecycle_path = run_dir / "lifecycle.jsonl"
     last_worker: dict[str, str] = {}
     pairs = 0
     switches = 0
+    source = None
+
     if events_path.is_file():
+        source = "events.jsonl"
         with events_path.open("r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 line = line.strip()
@@ -581,7 +592,39 @@ def parse_worker_switch_rate(run_dir: Path) -> dict[str, Any]:
                     if last_worker[sid_s] != wid_s:
                         switches += 1
                 last_worker[sid_s] = wid_s
+
+    if pairs == 0 and router_log.is_file() and lifecycle_path.is_file():
+        source = "router.log+lifecycle.jsonl"
+        clean_log = ANSI_RE.sub("", router_log.read_text(encoding="utf-8", errors="ignore"))
+        routes = dict(ROUTER_ROUTE_RE.findall(clean_log))
+        if routes:
+            last_worker.clear()
+            with lifecycle_path.open("r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("kind") != "dispatch":
+                        continue
+                    ctx = ev.get("context") or {}
+                    rid = ctx.get("request_id") or ev.get("request_id")
+                    sid = ctx.get("session_id") or ev.get("session_id") or ev.get("tree_key")
+                    if not rid or not sid or str(rid) not in routes:
+                        continue
+                    sid_s = str(sid)
+                    wid_s = routes[str(rid)]
+                    if sid_s in last_worker:
+                        pairs += 1
+                        if last_worker[sid_s] != wid_s:
+                            switches += 1
+                    last_worker[sid_s] = wid_s
+
     return {
+        "worker_switch_source": source if pairs > 0 else None,
         "consecutive_pairs": pairs,
         "worker_switches": switches,
         "worker_switch_rate": round(switches / pairs, 4) if pairs > 0 else None,
