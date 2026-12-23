@@ -36,7 +36,10 @@ PROM_NAMES = {
     "sglang:num_running_reqs",
     "sglang:num_used_tokens",
     "sglang:prompt_tokens_total",
+    "sglang:prompt_tokens_histogram_sum",
+    "sglang:uncached_prompt_tokens_histogram_sum",
     "sglang:generation_tokens_total",
+    "sglang:generation_tokens_histogram_sum",
     "sglang:num_requests_total",
     "sglang:cached_tokens_total",
     "sglang:prefill_effective_tokens_total",
@@ -50,11 +53,20 @@ PROM_NAMES = {
     "sglang:storage_prefetch_unfulfilled_tokens_total",
     "sglang:storage_prefetch_hit_tokens_total",
     "sglang:linker_ssd_stall_seconds_total",
+    "sglang:linker_forward_wait_seconds_sum",
+    "sglang:linker_forward_wait_seconds_count",
+    "sglang:linker_offload_duration_seconds_sum",
+    "sglang:linker_offload_duration_seconds_count",
     "sglang:hicache_duplicate_reclaimed_tokens_total",
     "sglang:recompute_fallback_tokens_total",
     "sglang:queue_wait_seconds_sum",
     "sglang:queue_wait_seconds_count",
+    "sglang:queue_time_seconds_sum",
+    "sglang:queue_time_seconds_count",
+    "sglang:request_time_per_output_token_seconds_sum",
+    "sglang:request_time_per_output_token_seconds_count",
     "sglang:tp0_input_processing_seconds_total",
+    "sglang:scheduler_stage_seconds_total",
     "master_offload_enqueued_total",
     "master_offload_completed_total",
     "master_dram_evicted_bytes_total",
@@ -62,6 +74,15 @@ PROM_NAMES = {
     "master_ssd_write_bytes_total",
     "master_dram_hit_bytes_total",
     "master_ssd_hit_bytes_total",
+    "mem_cache_hit_bytes_total",
+    "file_cache_hit_bytes_total",
+    "mem_cache_hit_nums_",
+    "file_cache_hit_nums_",
+    "master_successful_evictions_total",
+    "master_evicted_key_count_mem",
+    "master_evicted_key_count",
+    "master_evict_disk_replica_requests_total",
+    "master_promotion_completed_bytes_total",
 }
 
 
@@ -110,10 +131,17 @@ def parse_prom(raw: str) -> dict[str, float]:
     return out
 
 
-def sum_by_base(samples: dict[str, float], base: str, tp_rank_zero_only: bool = False) -> float | None:
+def sum_by_base(
+    samples: dict[str, float],
+    base: str,
+    tp_rank_zero_only: bool = False,
+    required_label: str | None = None,
+) -> float | None:
     vals = [
         v for k, v in samples.items()
-        if k.split("{", 1)[0] == base and (not tp_rank_zero_only or 'tp_rank="0"' in k or "{" not in k)
+        if k.split("{", 1)[0] == base
+        and (not tp_rank_zero_only or 'tp_rank="0"' in k or "{" not in k)
+        and (required_label is None or required_label in k)
     ]
     return sum(vals) if vals else None
 
@@ -295,6 +323,7 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
         return {"available": False}
     samples = 0
     errors = 0
+    router_samples = 0
     dram_utils: list[float] = []
     worker_series: dict[str, dict[str, list[float]]] = {}
     store_series: dict[str, list[float]] = {}
@@ -322,6 +351,8 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
                 blk_read.append(float(row["block_device_read_bytes"]))
             if "block_device_write_bytes" in row:
                 blk_write.append(float(row["block_device_write_bytes"]))
+            if "router_metrics" in row:
+                router_samples += 1
             if "engine_disk_read_bytes" in row:
                 eng_disk_read.append(float(row["engine_disk_read_bytes"]))
             if "engine_disk_write_bytes" in row:
@@ -335,6 +366,15 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
                     "master_ssd_write_bytes_total",
                     "master_dram_hit_bytes_total",
                     "master_ssd_hit_bytes_total",
+                    "mem_cache_hit_bytes_total",
+                    "file_cache_hit_bytes_total",
+                    "mem_cache_hit_nums_",
+                    "file_cache_hit_nums_",
+                    "master_successful_evictions_total",
+                    "master_evicted_key_count_mem",
+                    "master_evicted_key_count",
+                    "master_evict_disk_replica_requests_total",
+                    "master_promotion_completed_bytes_total",
                     "master_offload_enqueued_total",
                     "master_offload_completed_total",
                 ):
@@ -355,26 +395,47 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
                     dram_utils.append(used / total)
                 for base in (
                     "sglang:prompt_tokens_total",
+                    "sglang:prompt_tokens_histogram_sum",
+                    "sglang:uncached_prompt_tokens_histogram_sum",
+                    "sglang:generation_tokens_histogram_sum",
                     "sglang:cached_tokens_total",
                     "sglang:prefill_effective_tokens_total",
                     "sglang:evicted_tokens_total",
                     "sglang:prefetched_tokens_total",
                     "sglang:load_back_tokens_total",
                     "sglang:linker_ssd_stall_seconds_total",
+                    "sglang:linker_forward_wait_seconds_sum",
+                    "sglang:linker_forward_wait_seconds_count",
+                    "sglang:linker_offload_duration_seconds_sum",
+                    "sglang:linker_offload_duration_seconds_count",
                     "sglang:hicache_duplicate_reclaimed_tokens_total",
                     "sglang:recompute_fallback_tokens_total",
                     "sglang:queue_wait_seconds_sum",
                     "sglang:queue_wait_seconds_count",
+                    "sglang:queue_time_seconds_sum",
+                    "sglang:queue_time_seconds_count",
+                    "sglang:request_time_per_output_token_seconds_sum",
+                    "sglang:request_time_per_output_token_seconds_count",
                     "sglang:tp0_input_processing_seconds_total",
                     "sglang:num_requests_total",
                 ):
                     val = sum_by_base(em, base, tp_rank_zero_only=True)
                     if val is not None:
                         bucket.setdefault(base, []).append(val)
-                    if base == "sglang:linker_ssd_stall_seconds_total":
+                    if base in ("sglang:linker_ssd_stall_seconds_total", "sglang:linker_forward_wait_seconds_sum"):
                         rank_sum = sum_by_base(em, base, tp_rank_zero_only=False)
                         if rank_sum is not None:
                             bucket.setdefault(base + "_rank_sum", []).append(rank_sum)
+                # Label-filtered engine counters (direct Linker / TP0 input overhead).
+                dev_cached = sum_by_base(em, "sglang:cached_tokens_total", tp_rank_zero_only=True, required_label='cache_source="device"')
+                if dev_cached is not None:
+                    bucket.setdefault("sglang:cached_tokens_device", []).append(dev_cached)
+                tp0_stage = sum_by_base(
+                    em, "sglang:scheduler_stage_seconds_total",
+                    tp_rank_zero_only=True, required_label='category="process_input_requests"',
+                )
+                if tp0_stage is not None:
+                    bucket.setdefault("sglang:scheduler_stage_process_input_tp0", []).append(tp0_stage)
 
     def delta(series: list[float]) -> float | None:
         return round(series[-1] - series[0], 4) if len(series) >= 2 else None
@@ -383,12 +444,28 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
         vals = [d for w in worker_series.values() if (d := delta(w.get(base, []))) is not None]
         return round(sum(vals), 4) if vals else None
 
-    prompt_tok = sum_worker_delta("sglang:prompt_tokens_total")
+    prompt_tok = sum_worker_delta("sglang:prompt_tokens_histogram_sum")
+    if prompt_tok is None:
+        prompt_tok = sum_worker_delta("sglang:prompt_tokens_total")
     cached_tok = sum_worker_delta("sglang:cached_tokens_total")
-    eff_prefill = sum_worker_delta("sglang:prefill_effective_tokens_total")
+    device_cached_tok = sum_worker_delta("sglang:cached_tokens_device")
+    eff_prefill = sum_worker_delta("sglang:uncached_prompt_tokens_histogram_sum")
+    if eff_prefill is None:
+        eff_prefill = sum_worker_delta("sglang:prefill_effective_tokens_total")
     recompute_fallback = sum_worker_delta("sglang:recompute_fallback_tokens_total")
-    q_sum = sum_worker_delta("sglang:queue_wait_seconds_sum")
-    q_cnt = sum_worker_delta("sglang:queue_wait_seconds_count")
+    q_sum = sum_worker_delta("sglang:queue_time_seconds_sum")
+    q_cnt = sum_worker_delta("sglang:queue_time_seconds_count")
+    if q_sum is None or q_cnt is None:
+        q_sum = sum_worker_delta("sglang:queue_wait_seconds_sum")
+        q_cnt = sum_worker_delta("sglang:queue_wait_seconds_count")
+    tp0_overhead = sum_worker_delta("sglang:scheduler_stage_process_input_tp0")
+    if tp0_overhead is None:
+        tp0_overhead = sum_worker_delta("sglang:tp0_input_processing_seconds_total")
+    linker_wait = sum_worker_delta("sglang:linker_forward_wait_seconds_sum")
+    linker_wait_rank_sum = sum_worker_delta("sglang:linker_forward_wait_seconds_sum_rank_sum")
+    if linker_wait is None:
+        linker_wait = sum_worker_delta("sglang:linker_ssd_stall_seconds_total")
+        linker_wait_rank_sum = sum_worker_delta("sglang:linker_ssd_stall_seconds_total_rank_sum")
 
     worker_reqs = {
         wid: delta(w.get("sglang:num_requests_total", []))
@@ -397,8 +474,12 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
     valid_wreqs = [v for v in worker_reqs.values() if v is not None and v > 0]
     load_skew = round(max(valid_wreqs) / min(valid_wreqs), 3) if len(valid_wreqs) >= 2 else None
 
-    dram_hit = delta(store_series.get("master_dram_hit_bytes_total", []))
-    ssd_hit = delta(store_series.get("master_ssd_hit_bytes_total", []))
+    dram_hit = delta(store_series.get("mem_cache_hit_bytes_total", []))
+    if dram_hit is None:
+        dram_hit = delta(store_series.get("master_dram_hit_bytes_total", []))
+    ssd_hit = delta(store_series.get("file_cache_hit_bytes_total", []))
+    if ssd_hit is None:
+        ssd_hit = delta(store_series.get("master_ssd_hit_bytes_total", []))
     ssd_hit_share = (
         round(ssd_hit / (dram_hit + ssd_hit), 4)
         if ssd_hit is not None and dram_hit is not None and (dram_hit + ssd_hit) > 0
@@ -408,14 +489,20 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
     return {
         "available": True,
         "sample_count": samples,
+        "router_metric_samples": router_samples,
         "collection_errors": errors,
         "dram_utilization": dist_stats(dram_utils),
         "dram_evicted_tokens": sum_worker_delta("sglang:evicted_tokens_total"),
         "dram_evicted_bytes": delta(store_series.get("master_dram_evicted_bytes_total", [])),
+        "master_successful_evictions": delta(store_series.get("master_successful_evictions_total", [])),
+        "master_evicted_keys_mem": delta(store_series.get("master_evicted_key_count_mem", [])),
+        "master_evicted_keys_total": delta(store_series.get("master_evicted_key_count", [])),
+        "master_promotion_completed_bytes": delta(store_series.get("master_promotion_completed_bytes_total", [])),
         "l2_duplicate_reclaim_tokens": sum_worker_delta("sglang:hicache_duplicate_reclaimed_tokens_total"),
-        "linker_ssd_stall_s": sum_worker_delta("sglang:linker_ssd_stall_seconds_total"),
-        "linker_ssd_stall_s_rank_sum": sum_worker_delta("sglang:linker_ssd_stall_seconds_total_rank_sum"),
-        "tp0_input_overhead_s": sum_worker_delta("sglang:tp0_input_processing_seconds_total"),
+        "linker_ssd_stall_s": linker_wait,
+        "linker_ssd_stall_s_rank_sum": linker_wait_rank_sum,
+        "linker_offload_duration_s": sum_worker_delta("sglang:linker_offload_duration_seconds_sum"),
+        "tp0_input_overhead_s": tp0_overhead,
         "queue_wait_mean_s": round(q_sum / q_cnt, 4) if (q_sum is not None and q_cnt and q_cnt > 0) else None,
         "process_io_read_bytes": delta(eng_disk_read),
         "process_io_write_bytes": delta(eng_disk_write),
@@ -426,6 +513,7 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
         "master_dram_hit_bytes": dram_hit,
         "master_ssd_hit_bytes": ssd_hit,
         "ssd_hit_share_of_l2_l3": ssd_hit_share,
+        "gpu_cache_hit_ratio": round(device_cached_tok / prompt_tok, 4) if (device_cached_tok is not None and prompt_tok and prompt_tok > 0) else None,
         "engine_cache_hit_ratio": round(cached_tok / prompt_tok, 4) if (cached_tok is not None and prompt_tok and prompt_tok > 0) else None,
         "recompute_ratio": round(eff_prefill / prompt_tok, 4) if (eff_prefill is not None and prompt_tok and prompt_tok > 0) else None,
         "recompute_fallback_ratio": round(recompute_fallback / prompt_tok, 4) if (recompute_fallback is not None and prompt_tok and prompt_tok > 0) else None,
@@ -450,6 +538,39 @@ def parse_bucket_discard_logs(run_dir: Path) -> dict[str, Any]:
             bytes_total += int(m.group(3))
             failures += int(m.group(4))
     return {"entries": entries, "reads": reads, "bytes": bytes_total, "failures": failures}
+
+
+def parse_worker_switch_rate(run_dir: Path) -> dict[str, Any]:
+    """Compute consecutive-turn worker switch rate from router.log / events.jsonl when available."""
+    events_path = run_dir / "events.jsonl"
+    last_worker: dict[str, str] = {}
+    pairs = 0
+    switches = 0
+    if events_path.is_file():
+        with events_path.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                sid = ev.get("session_id") or ev.get("routing_key")
+                wid = ev.get("worker_url") or ev.get("worker")
+                if not sid or not wid:
+                    continue
+                sid_s, wid_s = str(sid), str(wid)
+                if sid_s in last_worker:
+                    pairs += 1
+                    if last_worker[sid_s] != wid_s:
+                        switches += 1
+                last_worker[sid_s] = wid_s
+    return {
+        "consecutive_pairs": pairs,
+        "worker_switches": switches,
+        "worker_switch_rate": round(switches / pairs, 4) if pairs > 0 else None,
+    }
 
 
 def parse_run(run_dir: Path, duration: float | None, stabilize: float) -> dict[str, Any]:
@@ -478,6 +599,8 @@ def parse_run(run_dir: Path, duration: float | None, stabilize: float) -> dict[s
         raise FileNotFoundError(f"No recognized export (agentx/profile_export.jsonl or rl_requests.jsonl) in {run_dir}")
 
     telemetry = parse_telemetry(telemetry_path, start_ns, stop_ns)
+    if telemetry.get("available"):
+        telemetry.update(parse_worker_switch_rate(run_dir))
     discard_audit = parse_bucket_discard_logs(run_dir)
 
     eviction_policy = (meta.get("mooncake_environment") or {}).get("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY")

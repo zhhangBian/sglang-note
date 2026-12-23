@@ -198,15 +198,23 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
                 "engine_metrics": (
                     'sglang:hicache_host_used_tokens{tp_rank="0"} 50\n'
                     'sglang:hicache_host_total_tokens{tp_rank="0"} 100\n'
-                    'sglang:prompt_tokens_total{tp_rank="0"} 0\n'
-                    'sglang:prompt_tokens_total{tp_rank="1"} 0\n'
-                    'sglang:prefill_effective_tokens_total{tp_rank="0"} 0\n'
+                    'sglang:prompt_tokens_histogram_sum{tp_rank="0"} 0\n'
+                    'sglang:prompt_tokens_histogram_sum{tp_rank="1"} 0\n'
+                    'sglang:uncached_prompt_tokens_histogram_sum{tp_rank="0"} 0\n'
+                    'sglang:cached_tokens_total{cache_source="device",tp_rank="0"} 0\n'
                     'sglang:evicted_tokens_total{tp_rank="0"} 0\n'
                     'sglang:evicted_tokens_total{tp_rank="1"} 0\n'
-                    'sglang:linker_ssd_stall_seconds_total{tp_rank="0"} 0\n'
-                    'sglang:linker_ssd_stall_seconds_total{tp_rank="1"} 0\n'
+                    'sglang:linker_forward_wait_seconds_sum{tp_rank="0"} 0\n'
+                    'sglang:linker_forward_wait_seconds_sum{tp_rank="1"} 0\n'
+                    'sglang:queue_time_seconds_sum{tp_rank="0"} 0\n'
+                    'sglang:queue_time_seconds_count{tp_rank="0"} 0\n'
+                    'sglang:scheduler_stage_seconds_total{category="process_input_requests",tp_rank="0"} 0\n'
                 ),
-                "store_metrics": "master_dram_hit_bytes_total 0\nmaster_ssd_hit_bytes_total 0\n",
+                "store_metrics": (
+                    "mem_cache_hit_bytes_total 0\n"
+                    "file_cache_hit_bytes_total 0\n"
+                    "master_promotion_completed_bytes_total 0\n"
+                ),
             }),
             json.dumps({
                 "unix_ns": 9_000_000_000,
@@ -215,15 +223,23 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
                 "engine_metrics": (
                     'sglang:hicache_host_used_tokens{tp_rank="0"} 80\n'
                     'sglang:hicache_host_total_tokens{tp_rank="0"} 100\n'
-                    'sglang:prompt_tokens_total{tp_rank="0"} 10000\n'
-                    'sglang:prompt_tokens_total{tp_rank="1"} 10000\n'
-                    'sglang:prefill_effective_tokens_total{tp_rank="0"} 2500\n'
+                    'sglang:prompt_tokens_histogram_sum{tp_rank="0"} 10000\n'
+                    'sglang:prompt_tokens_histogram_sum{tp_rank="1"} 10000\n'
+                    'sglang:uncached_prompt_tokens_histogram_sum{tp_rank="0"} 2500\n'
+                    'sglang:cached_tokens_total{cache_source="device",tp_rank="0"} 2000\n'
                     'sglang:evicted_tokens_total{tp_rank="0"} 320\n'
                     'sglang:evicted_tokens_total{tp_rank="1"} 320\n'
-                    'sglang:linker_ssd_stall_seconds_total{tp_rank="0"} 12.5\n'
-                    'sglang:linker_ssd_stall_seconds_total{tp_rank="1"} 11.5\n'
+                    'sglang:linker_forward_wait_seconds_sum{tp_rank="0"} 12.5\n'
+                    'sglang:linker_forward_wait_seconds_sum{tp_rank="1"} 11.5\n'
+                    'sglang:queue_time_seconds_sum{tp_rank="0"} 20.0\n'
+                    'sglang:queue_time_seconds_count{tp_rank="0"} 10\n'
+                    'sglang:scheduler_stage_seconds_total{category="process_input_requests",tp_rank="0"} 1.2\n'
                 ),
-                "store_metrics": "master_dram_hit_bytes_total 400\nmaster_ssd_hit_bytes_total 600\n",
+                "store_metrics": (
+                    "mem_cache_hit_bytes_total 400\n"
+                    "file_cache_hit_bytes_total 600\n"
+                    "master_promotion_completed_bytes_total 128\n"
+                ),
             }),
         ]) + "\n", encoding="utf-8")
         (tmp / "worker.log").write_text("TOKENCAKE_BUCKET_DISCARD pid=123 reads=10 bytes=1048576 failures=0\n", encoding="utf-8")
@@ -237,6 +253,10 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
         assert report["storage_and_engine"]["dram_evicted_tokens"] == 320.0
         assert report["storage_and_engine"]["linker_ssd_stall_s"] == 12.5
         assert report["storage_and_engine"]["linker_ssd_stall_s_rank_sum"] == 24.0
+        assert report["storage_and_engine"]["queue_wait_mean_s"] == 2.0
+        assert report["storage_and_engine"]["tp0_input_overhead_s"] == 1.2
+        assert report["storage_and_engine"]["gpu_cache_hit_ratio"] == 0.2
+        assert report["storage_and_engine"]["master_promotion_completed_bytes"] == 128.0
         assert report["storage_and_engine"]["process_io_read_bytes"] == 500_000_000.0
         assert report["storage_and_engine"]["block_device_read_bytes"] == 0.0
         assert report["storage_and_engine"]["recompute_ratio"] == 0.25
@@ -263,10 +283,151 @@ def test_baselines_config_valid() -> None:
         assert name in cfg["baselines"]
 
 
+def test_render_configs_and_ideal_timing_guard() -> None:
+    cfg_path = REPO_ROOT / "experiments" / "configs" / "baselines.json"
+    mod = _load_module("render_orchestrator_config", SCRIPTS / "render_orchestrator_config.py")
+    cfg = mod.load_baselines(cfg_path)
+    required_orch_keys = {
+        "caller_id", "control_bearer", "hint_endpoint", "hint_secret",
+        "max_prefetch_objects", "queue_capacity", "max_operations", "max_workers",
+        "max_engine_bytes", "rpc_timeout_ms", "poll_ms", "operation_ttl_ms",
+        "session_idle_ms", "limits", "token_orchestrator",
+    }
+    for name in cfg["baselines"]:
+        rendered = mod.render_configs(cfg, name, "tcp://127.0.0.1:29500", ["http://127.0.0.1:30001", "http://127.0.0.1:30002"])
+        if name == "sglang_naive":
+            assert rendered["orchestrator_config"] is None
+            assert rendered["receiver_configs"] == []
+        else:
+            oc = rendered["orchestrator_config"]
+            assert set(oc.keys()) == required_orch_keys
+            assert len(rendered["receiver_configs"]) == 2
+            assert rendered["receiver_configs"][0]["workers"] == ["http://127.0.0.1:30001"]
+            assert rendered["receiver_configs"][1]["workers"] == ["http://127.0.0.1:30002"]
+            assert rendered["receiver_configs"][0]["pool"] == "mooncake-shared"
+            assert rendered["receiver_configs"][0]["namespace"] == "default"
+            to = oc["token_orchestrator"]
+            if name == "token_orchestrator_ideal_timing":
+                assert to["allow_ideal_timing"] is True
+            else:
+                assert to["allow_ideal_timing"] is False
+            if name == "triplekv_style":
+                assert to["shadow_cost_gating_enabled"] is False
+                assert to["l3_throttle_enabled"] is False
+            if name == "flatcake_style":
+                assert to["dynamic_prefetch_enabled"] is False
+                assert to["static_dram_max_tokens"] == 32768
+    # Verify safety guard rejects allow_ideal_timing on non-ideal baseline.
+    bad_cfg = json.loads(json.dumps(cfg))
+    bad_cfg["baselines"]["token_orchestrator_online"]["token_orchestrator"]["allow_ideal_timing"] = True
+    try:
+        mod.render_configs(bad_cfg, "token_orchestrator_online", "tcp://127.0.0.1:29500", ["http://127.0.0.1:30001"])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError for allow_ideal_timing on online baseline")
+
+
+def test_run_agentx_linker_dry_run_and_guards() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        out = tmp / "dry"
+        subprocess.check_call([
+            sys.executable, str(SCRIPTS / "run_agentx_linker.py"),
+            "--workload", "long_context_256k_512k_qwen3_8b",
+            "--baseline", "token_orchestrator_online",
+            "--out-dir", str(out),
+            "--model-path", str(tmp / "Qwen3-8B"),
+            "--pool-dir", str(tmp / "pool"),
+            "--router-bin", str(tmp / "sgl-router"),
+            "--mooncake-master", str(tmp / "mooncake_master"),
+            "--discard-so", str(tmp / "discard-bucket-pages.so"),
+            "--ssd-dir", str(tmp / "ssd_tmp"),
+            "--gpus", "0,1", "--tp", "1", "--workers", "2",
+            "--dram-gib-per-rank", "12",
+            "--dry-run",
+        ])
+        launch = json.loads((out / "launch.json").read_text(encoding="utf-8"))
+        assert launch["mooncake_environment"]["MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY"] == "fifo"
+        assert launch["page_cache_discard"] is True
+        assert launch["context_length"] == 524288
+        assert launch["global_segment_bytes"] == (12 * 1 << 30)
+        assert "--enable_offload=true" in launch["master_cmd"]
+        assert "--promotion_admission_threshold=2" in launch["master_cmd"]
+        assert "--promotion_max_per_heartbeat=1" in launch["master_cmd"]
+        assert "--chat-routing" in launch["router_cmd"]
+        assert "--stream-idle-timeout-secs" in launch["router_cmd"]
+        assert launch["worker_cmds"][0]["ssd_dir"].endswith("worker-0")
+        assert launch["worker_cmds"][1]["ssd_dir"].endswith("worker-1")
+        wcmd = launch["worker_cmds"][0]["cmd"]
+        assert "--enable-session-radix-cache" in wcmd
+        assert "--enable-unified-cache-external-linker" in wcmd
+        assert "--enable-hierarchical-cache" not in wcmd
+        assert "--kv-events-config" in wcmd
+        assert (out / "orchestrator.json").is_file()
+        assert (out / "receiver-0.json").is_file()
+        assert (out / "receiver-1.json").is_file()
+
+        # Verify unbounded eviction policy is rejected by default.
+        res = subprocess.run([
+            sys.executable, str(SCRIPTS / "run_agentx_linker.py"),
+            "--workload", "agentx_128k_qwen3_32b",
+            "--baseline", "sglang_naive",
+            "--out-dir", str(tmp / "bad"),
+            "--model-path", str(tmp / "Qwen3-32B"),
+            "--pool-dir", str(tmp / "pool"),
+            "--router-bin", str(tmp / "sgl-router"),
+            "--mooncake-master", str(tmp / "mooncake_master"),
+            "--discard-so", str(tmp / "discard-bucket-pages.so"),
+            "--ssd-dir", str(tmp / "ssd_tmp"),
+            "--gpus", "0,1,2,3", "--tp", "2", "--workers", "2",
+            "--eviction-policy", "none",
+            "--dry-run",
+        ], capture_output=True, text=True)
+        assert res.returncode != 0
+
+
+def test_compare_runs() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        pool = tmp / "rl_pool.jsonl"
+        pool.write_text(json.dumps({
+            "group_id": "grp-0000", "instance_id": "repo__issue-0", "repo": "org/repo",
+            "shared_prefix_tokens": 1024, "rollout_count": 2,
+            "trajectories": [
+                {
+                    "traj_id": f"0000-r{r:02d}", "source_trajectory_id": f"s-{r}",
+                    "resolved": True, "exit_status": "submit", "early_stop": False,
+                    "shared_prefix_tokens": 1024, "peak_context_tokens": 2048,
+                    "turns": [{"turn_idx": 0, "new_input_tokens": 128, "output_tokens": 32, "tool_kind": "editor", "tool_wait_s": 0.05}],
+                }
+                for r in range(2)
+            ],
+        }) + "\n", encoding="utf-8")
+        d1, d2 = tmp / "base", tmp / "cand"
+        for d, mode in ((d1, "passive"), (d2, "feedback")):
+            subprocess.check_call([
+                sys.executable, str(SCRIPTS / "rl_rollout_replay.py"),
+                "--pool", str(pool), "--out", str(d), "--mode", mode,
+                "--dry-run", "--steps", "1", "--groups-per-step", "1", "--rollouts-per-group", "2",
+            ])
+        out = subprocess.check_output([
+            sys.executable, str(SCRIPTS / "compare_runs.py"), str(d1), str(d2),
+        ], text=True)
+        cmp_data = json.loads(out)
+        assert cmp_data["consistency"]["matched_requests"] == 2
+        assert cmp_data["consistency"]["prompt_token_mismatches"] == 0
+        assert cmp_data["consistency"]["completion_token_mismatches"] == 0
+        assert cmp_data["fairness_check"]["fair"] is True
+
+
 if __name__ == "__main__":
     test_long_context_generator()
     test_split_feedback_headers()
     test_rl_replay_and_metrics_parser()
     test_aiperf_metrics_and_fairness_audit()
     test_baselines_config_valid()
+    test_render_configs_and_ideal_timing_guard()
+    test_run_agentx_linker_dry_run_and_guards()
+    test_compare_runs()
     print("ALL TESTS PASSED")

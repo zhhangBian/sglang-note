@@ -1,99 +1,240 @@
 {
-  "schema_version": 1,
+  "schema_version": 3,
   "common": {
-    "model_online": "Qwen3-32B",
-    "model_long_context": "Qwen3-8B",
     "page_size": 64,
     "hicache_io_backend": "direct",
     "hicache_mem_layout": "page_first_direct",
     "hicache_write_policy": "write_through",
     "hicache_storage_backend": "mooncake",
+    "hicache_storage_prefetch_policy": "wait_complete",
     "mooncake_eviction_policy": "fifo",
     "mooncake_use_uring": false,
-    "page_cache_discard": true
+    "page_cache_discard": true,
+    "segment_chunk_tokens": 16384,
+    "max_session_tokens": 524288
+  },
+  "workloads": {
+    "agentx_128k_qwen3_32b": {
+      "model_name": "Qwen3-32B",
+      "served_model_name": "qwen3-agentx",
+      "context_length": 131072,
+      "bytes_per_token": 262144,
+      "rope_scaling": {
+        "max_position_embeddings": 131072,
+        "rope_scaling": {
+          "rope_type": "yarn",
+          "type": "yarn",
+          "factor": 4.0,
+          "original_max_position_embeddings": 32768
+        }
+      },
+      "default_tp": 2,
+      "default_workers": 2,
+      "dataset_subdir": "pools/development-qualified"
+    },
+    "agentx_128k_qwen3_30b_a3b": {
+      "model_name": "Qwen3-30B-A3B",
+      "served_model_name": "qwen3-moe-agentx",
+      "context_length": 131072,
+      "bytes_per_token": 98304,
+      "rope_scaling": {
+        "max_position_embeddings": 131072,
+        "rope_scaling": {
+          "rope_type": "yarn",
+          "type": "yarn",
+          "factor": 4.0,
+          "original_max_position_embeddings": 32768
+        }
+      },
+      "default_tp": 2,
+      "default_workers": 2,
+      "dataset_subdir": "pools/development-qualified"
+    },
+    "long_context_256k_512k_qwen3_8b": {
+      "model_name": "Qwen3-8B",
+      "served_model_name": "qwen3-8b-long",
+      "context_length": 524288,
+      "bytes_per_token": 147456,
+      "rope_scaling": {
+        "max_position_embeddings": 524288,
+        "rope_scaling": {
+          "rope_type": "yarn",
+          "type": "yarn",
+          "factor": 16.0,
+          "original_max_position_embeddings": 32768
+        }
+      },
+      "default_tp": 1,
+      "default_workers": 2,
+      "dataset_subdir": "datasets/long_context_256k_512k/development"
+    },
+    "rl_rollout_swerebench_qwen3_32b": {
+      "model_name": "Qwen3-32B",
+      "served_model_name": "qwen3-agentx",
+      "context_length": 131072,
+      "bytes_per_token": 262144,
+      "rope_scaling": {
+        "max_position_embeddings": 131072,
+        "rope_scaling": {
+          "rope_type": "yarn",
+          "type": "yarn",
+          "factor": 4.0,
+          "original_max_position_embeddings": 32768
+        }
+      },
+      "default_tp": 2,
+      "default_workers": 2,
+      "dataset_subdir": "datasets/rl_rollout_swerebench/rl_pool.jsonl"
+    }
   },
   "baselines": {
     "sglang_naive": {
-      "description": "Native SGLang sticky/cache_aware routing + HiCache Direct Linker + Mooncake (no orchestration)",
+      "description": "Native SGLang cache_aware routing + HiCache Direct Linker + Mooncake (no orchestration)",
       "router_policy": "cache_aware",
       "actions": "none",
       "orchestrator_enabled": false,
-      "feedback_header_enabled": false,
-      "rl_dispatch_mode": "passive",
-      "recompute_fallback": false,
-      "bandwidth_cap": false
+      "enable_linker_hints": false,
+      "token_orchestrator": {},
+      "linker_config": {},
+      "rl_dispatch_mode": "passive"
     },
     "sglang_rfc_base": {
       "description": "RFC #45189 baseline (feat/session-kv-hints-all-in-one) with basic request-triggered hints",
       "router_policy": "cache_aware",
       "actions": "all",
       "orchestrator_enabled": true,
-      "orchestrator_mode": "rfc_base",
-      "feedback_header_enabled": false,
-      "rl_dispatch_mode": "passive",
-      "recompute_fallback": false,
-      "bandwidth_cap": false
+      "enable_linker_hints": true,
+      "token_orchestrator": {
+        "enabled": false,
+        "joint_routing_enabled": false,
+        "recompute_fallback_enabled": false,
+        "bidirectional_feedback_enabled": false,
+        "allow_ideal_timing": false
+      },
+      "linker_config": {
+        "enable_v2_actions": false
+      },
+      "rl_dispatch_mode": "passive"
     },
     "triplekv_style": {
-      "description": "Single-engine tool-wait prediction + proactive L2/L3 prefetch & protection (no multi-worker routing or bandwidth cap/recompute fallback)",
+      "description": "Single-engine tool-wait prediction + proactive L2/L3 prefetch & bounded pin (no multi-worker routing, bandwidth cap, or recompute fallback)",
       "router_policy": "sticky",
       "actions": "all",
       "orchestrator_enabled": true,
-      "orchestrator_mode": "triplekv_style",
-      "feedback_header_enabled": false,
-      "rl_dispatch_mode": "passive",
-      "recompute_fallback": false,
-      "bandwidth_cap": false,
-      "cross_worker_migration": false
+      "enable_linker_hints": true,
+      "token_orchestrator": {
+        "enabled": true,
+        "joint_routing_enabled": false,
+        "recompute_fallback_enabled": false,
+        "bidirectional_feedback_enabled": false,
+        "allow_ideal_timing": false,
+        "shadow_cost_gating_enabled": false,
+        "l3_throttle_enabled": false,
+        "per_worker_prefetch_concurrency": 16,
+        "global_prefetch_budget_bps": 100000000000,
+        "min_prefetch_confidence": 0.0,
+        "shadow_evict_weight_ms": 0.0,
+        "shadow_local_bw_weight_ms": 0.0,
+        "shadow_shared_io_weight_ms": 0.0
+      },
+      "linker_config": {
+        "enable_v2_actions": true,
+        "enable_recompute_advice": false,
+        "max_prefetch_concurrency": 16,
+        "max_prefetch_bps": 0
+      },
+      "rl_dispatch_mode": "passive"
     },
     "flatcake_style": {
-      "description": "Static peer-media isolation (short->DRAM, long->SSD; no L2<->L3 dynamic prefetch or cross-worker migration)",
+      "description": "Static peer-media isolation (short->DRAM, long->SSD; no dynamic L2<->L3 prefetch or cross-worker migration)",
       "router_policy": "sticky",
       "actions": "tier_static",
       "orchestrator_enabled": true,
-      "orchestrator_mode": "flatcake_style",
-      "feedback_header_enabled": false,
-      "rl_dispatch_mode": "passive",
-      "recompute_fallback": false,
-      "bandwidth_cap": false,
-      "cross_worker_migration": false
+      "enable_linker_hints": true,
+      "token_orchestrator": {
+        "enabled": true,
+        "joint_routing_enabled": false,
+        "recompute_fallback_enabled": false,
+        "bidirectional_feedback_enabled": false,
+        "allow_ideal_timing": false,
+        "dynamic_prefetch_enabled": false,
+        "static_dram_max_tokens": 32768,
+        "min_prefetch_confidence": 1.0,
+        "l2_low_water": 0.0,
+        "l2_high_water": 0.0
+      },
+      "linker_config": {
+        "enable_v2_actions": true,
+        "enable_recompute_advice": false,
+        "allow_dynamic_prefetch": false
+      },
+      "rl_dispatch_mode": "passive"
     },
     "token_orchestrator_no_feedback": {
-      "description": "TokenOrchestrator full Past/Present/Future policy without Router->Harness feedback header",
-      "router_policy": "orchestrated",
+      "description": "Full TokenOrchestrator Past/Present/Future policy with Router->Harness feedback header disabled",
+      "router_policy": "cache_aware",
       "actions": "all",
       "orchestrator_enabled": true,
-      "orchestrator_mode": "token_orchestrator",
-      "feedback_header_enabled": false,
-      "rl_dispatch_mode": "passive",
-      "recompute_fallback": true,
-      "bandwidth_cap": true,
-      "cross_worker_migration": true
+      "enable_linker_hints": true,
+      "token_orchestrator": {
+        "enabled": true,
+        "joint_routing_enabled": true,
+        "recompute_fallback_enabled": true,
+        "bidirectional_feedback_enabled": false,
+        "allow_ideal_timing": false,
+        "segment_chunk_tokens": 16384,
+        "max_session_tokens": 524288
+      },
+      "linker_config": {
+        "enable_v2_actions": true,
+        "enable_recompute_advice": true,
+        "max_prefetch_concurrency": 4
+      },
+      "rl_dispatch_mode": "passive"
     },
     "token_orchestrator_online": {
       "description": "Full TokenOrchestrator with rolling elapsed-time wait estimator, hybrid segment scheduling, contention control, recompute fallback, and bidirectional feedback",
-      "router_policy": "orchestrated",
+      "router_policy": "cache_aware",
       "actions": "all",
       "orchestrator_enabled": true,
-      "orchestrator_mode": "token_orchestrator",
-      "feedback_header_enabled": true,
-      "rl_dispatch_mode": "feedback",
-      "recompute_fallback": true,
-      "bandwidth_cap": true,
-      "cross_worker_migration": true
+      "enable_linker_hints": true,
+      "token_orchestrator": {
+        "enabled": true,
+        "joint_routing_enabled": true,
+        "recompute_fallback_enabled": true,
+        "bidirectional_feedback_enabled": true,
+        "allow_ideal_timing": false,
+        "segment_chunk_tokens": 16384,
+        "max_session_tokens": 524288
+      },
+      "linker_config": {
+        "enable_v2_actions": true,
+        "enable_recompute_advice": true,
+        "max_prefetch_concurrency": 4
+      },
+      "rl_dispatch_mode": "feedback"
     },
     "token_orchestrator_ideal_timing": {
       "description": "TokenOrchestrator with ground-truth tool wait timing (ideal timing reference upper bound ONLY)",
-      "router_policy": "orchestrated",
+      "router_policy": "cache_aware",
       "actions": "all",
       "orchestrator_enabled": true,
-      "orchestrator_mode": "token_orchestrator",
-      "ideal_timing": true,
-      "feedback_header_enabled": true,
-      "rl_dispatch_mode": "feedback",
-      "recompute_fallback": true,
-      "bandwidth_cap": true,
-      "cross_worker_migration": true
+      "enable_linker_hints": true,
+      "token_orchestrator": {
+        "enabled": true,
+        "joint_routing_enabled": true,
+        "recompute_fallback_enabled": true,
+        "bidirectional_feedback_enabled": true,
+        "allow_ideal_timing": true,
+        "segment_chunk_tokens": 16384,
+        "max_session_tokens": 524288
+      },
+      "linker_config": {
+        "enable_v2_actions": true,
+        "enable_recompute_advice": true,
+        "max_prefetch_concurrency": 4
+      },
+      "rl_dispatch_mode": "feedback"
     }
   }
 }
