@@ -43,7 +43,13 @@ def index_requests(run_dir: Path) -> dict[str, tuple[int | None, int | None]]:
                     continue
                 if row.get("error") or meta.get("was_cancelled") or meta.get("context_overflow_skip"):
                     continue
-                rid = meta.get("x_request_id") or meta.get("source_trace_id")
+                trace_id = meta.get("source_trace_id")
+                if trace_id is not None:
+                    outer = meta.get("source_outer_idx")
+                    inner = meta.get("source_inner_idx")
+                    rid = f"{trace_id}:{outer}:{inner}"
+                else:
+                    rid = meta.get("x_request_id")
                 if not rid:
                     continue
                 metrics = row.get("metrics", {})

@@ -259,6 +259,8 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
             lf.write(json.dumps({"kind": "dispatch", "context": {"request_id": "r1", "session_id": "s1"}}) + "\n")
             lf.write(json.dumps({"kind": "dispatch", "context": {"request_id": "r2", "session_id": "s1"}}) + "\n")
             lf.write(json.dumps({"kind": "dispatch", "context": {"request_id": "r3", "session_id": "s1"}}) + "\n")
+            lf.write(json.dumps({"kind": "control", "status": 400}) + "\n")
+            lf.write(json.dumps({"kind": "cleanup_error", "error": "timeout"}) + "\n")
 
         report_json = subprocess.check_output([
             sys.executable, str(SCRIPTS / "parse_metrics.py"), str(tmp), "--duration", "10",
@@ -268,6 +270,10 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
         assert report["storage_and_engine"]["consecutive_pairs"] == 2
         assert report["storage_and_engine"]["worker_switches"] == 1
         assert report["storage_and_engine"]["worker_switch_rate"] == 0.5
+        assert report["fairness_audit"]["control_audit"]["control_non_2xx"] == 1
+        assert report["fairness_audit"]["control_audit"]["cleanup_errors"] == 1
+        assert any("non-2xx" in w for w in report["fairness_audit"]["warnings"])
+        assert any("cleanup_error" in w for w in report["fairness_audit"]["warnings"])
         assert report["performance"]["ttft_ms"]["p50"] == 140.0
         assert report["performance"]["ttft_ms"]["p99"] == 190.0
         assert report["storage_and_engine"]["dram_evicted_tokens"] == 320.0
@@ -454,6 +460,37 @@ def test_compare_runs() -> None:
         assert cmp_data["consistency"]["prompt_token_mismatches"] == 0
         assert cmp_data["consistency"]["completion_token_mismatches"] == 0
         assert cmp_data["fairness_check"]["fair"] is True
+
+        # Verify AIPerf turn matching uses (source_trace_id, source_outer_idx, source_inner_idx).
+        a1, a2 = tmp / "aiperf1", tmp / "aiperf2"
+        for idx_dir, uuid_val in ((a1, "uuid-aaa"), (a2, "uuid-bbb")):
+            (idx_dir / "agentx").mkdir(parents=True)
+            (idx_dir / "agentx" / "profile_export.jsonl").write_text(
+                json.dumps({
+                    "metadata": {
+                        "phase_kind": "profiling",
+                        "x_request_id": uuid_val,
+                        "source_trace_id": "trace-42",
+                        "source_outer_idx": 3,
+                        "source_inner_idx": 1,
+                        "request_start_ns": 1_000_000_000,
+                        "request_end_ns": 2_000_000_000,
+                    },
+                    "metrics": {
+                        "usage_prompt_tokens": {"value": 512, "unit": "tokens"},
+                        "usage_completion_tokens": {"value": 64, "unit": "tokens"},
+                        "time_to_first_token": {"value": 100.0, "unit": "ms"},
+                        "request_latency": {"value": 200.0, "unit": "ms"},
+                        "inter_token_latency": {"value": 10.0, "unit": "ms"},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+        acmp = json.loads(subprocess.check_output([
+            sys.executable, str(SCRIPTS / "compare_runs.py"), str(a1), str(a2),
+        ], text=True))
+        assert acmp["consistency"]["matched_requests"] == 1
+        assert acmp["consistency"]["prompt_token_mismatches"] == 0
 
 
 if __name__ == "__main__":

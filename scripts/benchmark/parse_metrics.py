@@ -537,6 +537,59 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
     }
 
 
+def parse_lifecycle_control_audit(lifecycle_path: Path) -> dict[str, Any]:
+    """Audit /v1/kv/control HTTP statuses and cleanup errors in lifecycle.jsonl."""
+    if not lifecycle_path.is_file():
+        return {
+            "available": False,
+            "control_total": 0,
+            "control_2xx": 0,
+            "control_non_2xx": 0,
+            "control_status_counts": {},
+            "control_errors": 0,
+            "cleanup_errors": 0,
+        }
+    total = 0
+    ok = 0
+    non_2xx = 0
+    control_errors = 0
+    cleanup_errors = 0
+    status_counts: Counter[str] = Counter()
+    with lifecycle_path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            kind = ev.get("kind")
+            if kind == "control":
+                total += 1
+                status = ev.get("status")
+                if status is None and isinstance(ev.get("reply"), dict):
+                    status = 200 if ev["reply"].get("success") else 400
+                status_counts[str(status)] += 1
+                if isinstance(status, int) and 200 <= status < 300:
+                    ok += 1
+                else:
+                    non_2xx += 1
+            elif kind == "control_error":
+                control_errors += 1
+            elif kind == "cleanup_error":
+                cleanup_errors += 1
+    return {
+        "available": True,
+        "control_total": total,
+        "control_2xx": ok,
+        "control_non_2xx": non_2xx,
+        "control_status_counts": dict(status_counts),
+        "control_errors": control_errors,
+        "cleanup_errors": cleanup_errors,
+    }
+
+
 def parse_bucket_discard_logs(run_dir: Path) -> dict[str, Any]:
     reads = 0
     bytes_total = 0
@@ -660,6 +713,7 @@ def parse_run(run_dir: Path, duration: float | None, stabilize: float) -> dict[s
     if telemetry.get("available"):
         telemetry.update(parse_worker_switch_rate(run_dir))
     discard_audit = parse_bucket_discard_logs(run_dir)
+    control_audit = parse_lifecycle_control_audit(lifecycle_path)
 
     eviction_policy = (meta.get("mooncake_environment") or {}).get("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY")
     if eviction_policy == "none":
@@ -668,6 +722,15 @@ def parse_run(run_dir: Path, duration: float | None, stabilize: float) -> dict[s
         warnings.append("No TOKENCAKE_BUCKET_DISCARD proof found in logs; verify preadv + POSIX_FADV_DONTNEED")
     if discard_audit["failures"] > 0:
         warnings.append(f"TOKENCAKE_BUCKET_DISCARD reported {discard_audit['failures']} fadvise failures")
+    if control_audit["control_non_2xx"] > 0:
+        warnings.append(
+            f"lifecycle.jsonl recorded {control_audit['control_non_2xx']}/{control_audit['control_total']} "
+            f"non-2xx control responses ({control_audit['control_status_counts']})"
+        )
+    if control_audit["control_errors"] > 0:
+        warnings.append(f"lifecycle.jsonl recorded {control_audit['control_errors']} control_error events")
+    if control_audit["cleanup_errors"] > 0:
+        warnings.append(f"lifecycle.jsonl recorded {control_audit['cleanup_errors']} cleanup_error events")
     proc_r = telemetry.get("process_io_read_bytes") or 0
     blk_r = telemetry.get("block_device_read_bytes")
     if proc_r > (100 << 20) and blk_r is not None and blk_r < proc_r * 0.1:
@@ -694,6 +757,7 @@ def parse_run(run_dir: Path, duration: float | None, stabilize: float) -> dict[s
         "fairness_audit": {
             "eviction_policy": eviction_policy,
             "bucket_discard": discard_audit,
+            "control_audit": control_audit,
             "warnings": warnings,
         },
         "provenance": provenance,

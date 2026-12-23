@@ -353,6 +353,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         "duration_s": args.duration,
         "stabilize_s": args.stabilize,
         "seed": args.seed,
+        "marker_id": os.environ.get("TOKENCAKE_AGENTX_MARKER_ID", args.marker_id),
         "block_device": args.block_device,
         "ssd_dir": str(ssd_dir),
         "tmp_dir": str(tmp_dir),
@@ -534,6 +535,7 @@ def run_live(args: argparse.Namespace, plan: dict[str, Any]) -> None:
             return
 
         aiperf_env = dict(common_env)
+        aiperf_env["TOKENCAKE_AGENTX_MARKER_ID"] = os.environ.get("TOKENCAKE_AGENTX_MARKER_ID", args.marker_id)
         aiperf_env["AIPERF_DATASET_MMAP_BASE_PATH"] = str(mmap_dir)
         aiperf_env["AIPERF_DATASET_MMAP_CACHE_DIR"] = str(mmap_dir / "cache")
         aiperf_env["AIPERF_RECORD_PROGRESS_STALL_TIMEOUT"] = str(args.wait_seconds)
@@ -551,6 +553,8 @@ def run_live(args: argparse.Namespace, plan: dict[str, Any]) -> None:
             sock_path = tmp_dir / "agentx-events.sock"
             lc_mode = map_lifecycle_mode(plan["rendered_configs"]["actions"])
             aiperf_env.update({
+                "AGENTX_ROUTER": f"http://127.0.0.1:{ports['router']}",
+                "TOKENCAKE_AGENTX_MARKER_ID": os.environ.get("TOKENCAKE_AGENTX_MARKER_ID", args.marker_id),
                 "TOKENCAKE_AGENTX_EVENTS": str(sock_path),
                 "TOKENCAKE_AGENTX_ACTIONS": lc_mode,
                 "TOKENCAKE_AGENTX_CONTROL": str(out_dir / "orchestrator.json"),
@@ -623,6 +627,29 @@ def run_live(args: argparse.Namespace, plan: dict[str, Any]) -> None:
         profile_export = out_dir / "agentx" / "profile_export.jsonl"
         if not profile_export.is_file() or profile_export.stat().st_size == 0:
             raise RuntimeError(f"AIPerf exited 0 but produced missing/empty export: {profile_export}")
+
+        # Snapshot Router orchestration capabilities/feedback before teardown.
+        orch_file = out_dir / "orchestrator.json"
+        if orch_file.is_file():
+            try:
+                bearer = json.loads(orch_file.read_text(encoding="utf-8")).get("control_bearer")
+                headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+                for endpoint, fname in (
+                    ("/v1/kv/capabilities", "capabilities_feedback.json"),
+                    ("/v1/kv/cluster_feedback", "cluster_feedback.json"),
+                ):
+                    try:
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{ports['router']}{endpoint}",
+                            headers=headers,
+                            method="GET",
+                        )
+                        with urllib.request.urlopen(req, timeout=10) as resp:
+                            (out_dir / fname).write_text(resp.read().decode("utf-8", errors="replace"), encoding="utf-8")
+                    except OSError:
+                        pass
+            except (OSError, json.JSONDecodeError):
+                pass
 
     # Parse metrics after clean teardown (so worker destructor logs flush).
     parse_script = Path(__file__).resolve().parent / "parse_metrics.py"
@@ -699,6 +726,7 @@ def main() -> None:
     parser.add_argument("--trajectory-start-max-ratio", type=float, default=0.0)
     parser.add_argument("--telemetry-interval-s", type=float, default=5.0)
     parser.add_argument("--seed", type=int, default=20261223)
+    parser.add_argument("--marker-id", default="linker-tp2-v1", help="Deterministic cache-bust marker ID (overridden by TOKENCAKE_AGENTX_MARKER_ID)")
     parser.add_argument("--append-csv", type=Path, default=None)
     parser.add_argument("--label", default="")
     parser.add_argument("--skip-aiperf", action="store_true")
