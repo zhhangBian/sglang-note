@@ -377,7 +377,9 @@ def test_run_agentx_linker_dry_run_and_guards() -> None:
         assert "--promotion_admission_threshold=2" in launch["master_cmd"]
         assert "--promotion_max_per_heartbeat=1" in launch["master_cmd"]
         assert launch["mooncake_environment"]["MC_TCP_LANES_PER_PEER"] == "16"
-        assert launch["mooncake_environment"]["MC_TCP_STATUS_TIMEOUT_SEC"] == "120"
+        assert launch["mooncake_environment"]["MC_TCP_STATUS_TIMEOUT_SEC"] == "300"
+        assert launch["mooncake_environment"]["MC_TCP_PROGRESS_TIMEOUT_SEC"] == "300"
+        assert launch["mooncake_environment"]["MC_TCP_ADMISSION_TIMEOUT_MS"] == "60000"
         assert "--no-gpu-telemetry" in launch["aiperf_cmd"]
         assert "--chat-routing" in launch["router_cmd"]
         assert "--stream-idle-timeout-secs" in launch["router_cmd"]

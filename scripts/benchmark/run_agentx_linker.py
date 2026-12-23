@@ -201,21 +201,22 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     # Shared Mooncake environment defaults (each worker overrides FILE_STORAGE_PATH to worker-{idx}).
+    # Honor caller-provided environment overrides for TCP tuning.
     mooncake_env = {
-        "OMP_NUM_THREADS": "4",
+        "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "4"),
         "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "bucket_storage_backend",
         "MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE": str(args.ssd_max_gb << 30),
         "MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES": str(args.ssd_max_gb << 30),
         "MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY": args.eviction_policy,
         "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES": str(args.ssd_buffer_gb << 30),
-        "MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS": "1",
-        "MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS": "true",
+        "MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS": os.environ.get("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1"),
+        "MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS": os.environ.get("MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS", "true"),
         "MOONCAKE_OFFLOAD_USE_URING": "true" if common.get("mooncake_use_uring") else "false",
-        "MC_NUM_TCP_IO_THREADS": "16",
-        "MC_TCP_LANES_PER_PEER": "16",
-        "MC_TCP_ADMISSION_TIMEOUT_MS": "30000",
-        "MC_TCP_STATUS_TIMEOUT_SEC": "120",
-        "MC_TCP_PROGRESS_TIMEOUT_SEC": "120",
+        "MC_NUM_TCP_IO_THREADS": os.environ.get("MC_NUM_TCP_IO_THREADS", "16"),
+        "MC_TCP_LANES_PER_PEER": os.environ.get("MC_TCP_LANES_PER_PEER", "16"),
+        "MC_TCP_ADMISSION_TIMEOUT_MS": os.environ.get("MC_TCP_ADMISSION_TIMEOUT_MS", "60000"),
+        "MC_TCP_STATUS_TIMEOUT_SEC": os.environ.get("MC_TCP_STATUS_TIMEOUT_SEC", "300"),
+        "MC_TCP_PROGRESS_TIMEOUT_SEC": os.environ.get("MC_TCP_PROGRESS_TIMEOUT_SEC", "300"),
     }
 
     if args.page_cache_discard and not args.discard_so:
