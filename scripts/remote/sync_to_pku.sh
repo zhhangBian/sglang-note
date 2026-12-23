@@ -70,12 +70,12 @@ EOF
 if [[ "$DO_CODE" -eq 1 ]]; then
     echo "[sync] Syncing sglang-note code/scripts/configs..."
     GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=10 HEAD 2>/dev/null || echo unknown)"
-    ssh -o BatchMode=yes "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/src/sglang-note'"
+    ssh -o BatchMode=yes "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/src/sglang-note/python'"
     rsync -az --delete $DRY_RUN \
         --exclude '__pycache__' --exclude '*.pyc' --exclude '.pytest_cache' \
         --exclude '.ruff_cache' --exclude '*.so' --exclude 'raw/' --exclude 'logs/' \
         "${REPO_ROOT}/python/sglang" \
-        "${REMOTE_HOST}:${REMOTE_BASE}/src/sglang-note/"
+        "${REMOTE_HOST}:${REMOTE_BASE}/src/sglang-note/python/"
     for rel in scripts experiments/configs benchmark; do
         if [[ -d "${REPO_ROOT}/${rel}" ]]; then
             ssh -o BatchMode=yes "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/src/sglang-note/${rel}'"
