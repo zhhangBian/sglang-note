@@ -548,6 +548,70 @@ def test_compare_runs() -> None:
         assert any("lifecycle.jsonl is missing or empty" in w for w in acmp["baseline"]["fairness_audit"]["warnings"])
 
 
+def test_rl_feedback_wave_gating_and_events() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        pool = tmp / "rl_pool.jsonl"
+        groups = []
+        for g in range(6):
+            groups.append({
+                "group_id": f"grp-{g:04d}",
+                "instance_id": f"repo__issue-{g}",
+                "repo": "org/repo",
+                "shared_prefix_tokens": 8192,
+                "rollout_count": 4,
+                "trajectories": [
+                    {
+                        "traj_id": f"{g:04d}-r{r:02d}",
+                        "source_trajectory_id": f"src-{g}-{r}",
+                        "resolved": (r == 0),
+                        "exit_status": "submit" if r == 0 else "error",
+                        "early_stop": (r != 0),
+                        "shared_prefix_tokens": 8192,
+                        "peak_context_tokens": 32768,
+                        "turns": [
+                            {
+                                "turn_idx": t,
+                                "new_input_tokens": 2048,
+                                "output_tokens": 256,
+                                "tool_kind": "bash_test",
+                                "tool_wait_s": 0.02,
+                            }
+                            for t in range(2)
+                        ],
+                    }
+                    for r in range(4)
+                ],
+            })
+        pool.write_text("\n".join(json.dumps(g) for g in groups) + "\n", encoding="utf-8")
+
+        out = tmp / "rl-fb"
+        subprocess.check_call([
+            sys.executable, str(SCRIPTS / "rl_rollout_replay.py"),
+            "--pool", str(pool), "--out", str(out),
+            "--mode", "feedback", "--dry-run", "--emit-lifecycle-events",
+            "--steps", "1", "--groups-per-step", "6", "--rollouts-per-group", "4",
+            "--max-active-groups", "6", "--max-concurrency", "24",
+            "--dram-gib-total", "64", "--bytes-per-token", "262144",
+            "--l2-high-water", "0.80", "--avg-active-tokens-estimate", "32768",
+        ])
+        step = json.loads((out / "rl_steps.jsonl").read_text(encoding="utf-8").strip())
+        assert step["cluster_l2_tokens"] == 262144
+        assert step["l2_safe_tokens"] == 209715
+        assert step["cold_group_throttles"] > 0
+        assert step["suppress_l3_emitted"] is True
+
+        events = [json.loads(line) for line in (out / "lifecycle.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        early_stops = [i for i, e in enumerate(events) if e["event"] == "session_finished" and e.get("reason") == "early_stop"]
+        suppress_idxs = [i for i, e in enumerate(events) if e["event"] == "suppress_l3_write"]
+        weight_idxs = [i for i, e in enumerate(events) if e["event"] == "weight_update"]
+        assert len(early_stops) == 18  # 6 groups x 3 early-stop rollouts
+        assert len(suppress_idxs) == 1
+        assert len(weight_idxs) == 1
+        assert max(early_stops) < weight_idxs[0]
+        assert suppress_idxs[0] < weight_idxs[0]
+
+
 if __name__ == "__main__":
     test_long_context_generator()
     test_split_feedback_headers()
@@ -557,4 +621,5 @@ if __name__ == "__main__":
     test_render_configs_and_ideal_timing_guard()
     test_run_agentx_linker_dry_run_and_guards()
     test_compare_runs()
+    test_rl_feedback_wave_gating_and_events()
     print("ALL TESTS PASSED")

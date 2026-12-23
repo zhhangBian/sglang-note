@@ -235,12 +235,14 @@ async def run_step(
     sem = asyncio.Semaphore(args.max_concurrency)
     pending_groups = list(groups)
     active_group_tasks: set[asyncio.Task[None]] = set()
+    active_group_est_tokens: dict[asyncio.Task[None], int] = {}
     active_trajs = 0
     group_active_trajs: dict[str, int] = {}
     total_trajs = sum(len(g["trajectories"]) for g in groups)
     completed_trajs = 0
     early_stop_count = 0
     suppress_l3_emitted = False
+    suppress_l3_remaining_trajs: int | None = None
     traj_durations_s: list[float] = []
     request_count = 0
     prompt_tokens_total = 0
@@ -249,10 +251,27 @@ async def run_step(
     hot_dispatches = 0
     cold_throttles = 0
     l2_budget_tokens = args.cluster_l2_tokens
+    l2_safe_tokens = int(l2_budget_tokens * args.l2_high_water)
+    est_traj_tokens: dict[str, tuple[str, int, int]] = {}
 
     def remaining_active_tokens() -> int:
-        # Conservative estimate of currently active trajectories' context.
-        return active_trajs * args.avg_active_tokens_estimate
+        # Count each active group's shared prefix once plus each active trajectory's unique tail.
+        if not est_traj_tokens:
+            return active_trajs * args.avg_active_tokens_estimate
+        total = 0
+        seen_groups: set[str] = set()
+        for gkey, sp, tail in est_traj_tokens.values():
+            if gkey not in seen_groups:
+                seen_groups.add(gkey)
+                total += sp
+            total += tail
+        return total
+
+    def est_group_tokens(grp: dict[str, Any]) -> int:
+        # Dispatch-time visible estimate: shared prefix counted once + G * unique tail estimate.
+        sp = int(grp.get("shared_prefix_tokens", 0))
+        per_traj_tail = max(4096, args.avg_active_tokens_estimate - sp)
+        return sp + len(grp["trajectories"]) * per_traj_tail
 
     def pop_next_group() -> dict[str, Any] | None:
         nonlocal hot_dispatches, cold_throttles
@@ -266,25 +285,38 @@ async def run_step(
             if key in feedback.hot_prefixes or grp["group_id"] in feedback.hot_prefixes:
                 hot_dispatches += 1
                 return pending_groups.pop(idx)
-        # Throttle cold group admission when L2/L3 is under high pressure and work is already running.
+        # Always allow the first active group to make progress.
+        if not active_group_tasks:
+            return pending_groups.pop(0)
+        # Gate cold group admission when feedback reports L2/L3 pressure OR when adding
+        # the next group would push estimated active working set past the L2 high-water mark.
         pressured = (
             feedback.recommended_dispatch in ("hot_only", "throttle")
             or feedback.l2_utilization >= args.l2_high_water
             or feedback.l3_congestion >= args.l3_high_water
         )
-        if pressured and active_group_tasks:
+        next_grp = pending_groups[0]
+        # Account for both running trajectories and just-admitted group tasks not yet scheduled.
+        effective_active = max(remaining_active_tokens(), sum(active_group_est_tokens.values()))
+        over_l2_headroom = (
+            args.feedback_l2_admission_gating
+            and (effective_active + est_group_tokens(next_grp)) > l2_safe_tokens
+        )
+        if pressured or over_l2_headroom:
             cold_throttles += 1
             return None
         return pending_groups.pop(0)
 
     async def run_trajectory(grp: dict[str, Any], traj: dict[str, Any]) -> None:
-        nonlocal active_trajs, completed_trajs, early_stop_count, suppress_l3_emitted
+        nonlocal active_trajs, completed_trajs, early_stop_count, suppress_l3_emitted, suppress_l3_remaining_trajs
         nonlocal request_count, prompt_tokens_total, output_tokens_total, errors
         active_trajs += 1
         t0 = time.monotonic()
         routing_key = f"step{step_idx}-{grp['group_id']}"
         group_active_trajs[routing_key] = group_active_trajs.get(routing_key, 0) + 1
         session_id = f"step{step_idx}-{traj['traj_id']}"
+        shared_p = int(grp.get("shared_prefix_tokens", 0))
+        est_traj_tokens[session_id] = (routing_key, shared_p, max(4096, args.avg_active_tokens_estimate - shared_p))
         history_parts: list[str] = []
         cum_prompt = 0
         try:
@@ -302,6 +334,11 @@ async def run_step(
                 else:
                     history_parts.append(make_prompt_text(routing_key, traj["traj_id"], 0, delta_in, turn_idx))
                     cum_prompt += delta_in
+                est_traj_tokens[session_id] = (
+                    routing_key,
+                    shared_p,
+                    max(est_traj_tokens[session_id][2], max(0, cum_prompt - shared_p)),
+                )
 
                 req_id = f"{session_id}-t{turn_idx}"
                 kv_context = {
@@ -464,6 +501,7 @@ async def run_step(
                 }, lifecycle_fp)
         finally:
             active_trajs -= 1
+            est_traj_tokens.pop(session_id, None)
             group_active_trajs[routing_key] = max(0, group_active_trajs.get(routing_key, 1) - 1)
             completed_trajs += 1
             traj_durations_s.append(time.monotonic() - t0)
@@ -472,13 +510,16 @@ async def run_step(
                 and not suppress_l3_emitted
                 and not pending_groups
                 and args.emit_lifecycle_events
-                and remaining_active_tokens() <= l2_budget_tokens
+                and remaining_active_tokens() <= l2_safe_tokens
             ):
                 suppress_l3_emitted = True
+                suppress_l3_remaining_trajs = active_trajs
                 await post_lifecycle_event(session, args.router_url if not args.dry_run else None, auth_header, {
                     "event": "suppress_l3_write",
                     "rl_step": step_idx,
                     "remaining_active_trajs": active_trajs,
+                    "estimated_active_tokens": remaining_active_tokens(),
+                    "l2_safe_tokens": l2_safe_tokens,
                 }, lifecycle_fp)
 
     async def run_group(grp: dict[str, Any]) -> None:
@@ -492,6 +533,7 @@ async def run_step(
                 break
             task = asyncio.create_task(run_group(nxt))
             active_group_tasks.add(task)
+            active_group_est_tokens[task] = est_group_tokens(nxt)
         if not active_group_tasks:
             break
         done, active_group_tasks = await asyncio.wait(
@@ -500,6 +542,7 @@ async def run_step(
             return_when=asyncio.FIRST_COMPLETED,
         )
         for task in done:
+            active_group_est_tokens.pop(task, None)
             task.result()
 
     # Explicit weight_update boundary between RL steps.
@@ -534,10 +577,15 @@ async def run_step(
         "hot_group_dispatches": hot_dispatches,
         "cold_group_throttles": cold_throttles,
         "suppress_l3_emitted": suppress_l3_emitted,
+        "suppress_l3_remaining_trajs": suppress_l3_remaining_trajs,
+        "cluster_l2_tokens": l2_budget_tokens,
+        "l2_safe_tokens": l2_safe_tokens,
     }
 
 
 async def run_all(args: argparse.Namespace) -> None:
+    if args.dram_gib_total is not None and args.dram_gib_total > 0:
+        args.cluster_l2_tokens = int((args.dram_gib_total * (1 << 30)) // args.bytes_per_token)
     args.out.mkdir(parents=True, exist_ok=True)
     plan = build_group_plan(args.pool, args.steps, args.groups_per_step, args.rollouts_per_group, args.seed)
     auth_header = None
@@ -614,9 +662,12 @@ def main() -> None:
     parser.add_argument("--max-active-groups", type=int, default=8)
     parser.add_argument("--max-concurrency", type=int, default=32)
     parser.add_argument("--wait-scale", type=float, default=1.0, help="Multiplier on tool wait durations")
-    parser.add_argument("--l2-high-water", type=float, default=0.85)
+    parser.add_argument("--l2-high-water", type=float, default=0.80)
     parser.add_argument("--l3-high-water", type=float, default=0.75)
-    parser.add_argument("--cluster-l2-tokens", type=int, default=524288)
+    parser.add_argument("--dram-gib-total", type=float, default=None, help="Cluster Mooncake DRAM GiB; computes cluster_l2_tokens = dram_gib_total*GiB/bytes_per_token")
+    parser.add_argument("--bytes-per-token", type=int, default=262144, help="KV cache bytes/token (262144 for Qwen3-32B BF16)")
+    parser.add_argument("--cluster-l2-tokens", type=int, default=262144, help="Default matches 64 GiB Qwen3-32B cluster DRAM")
+    parser.add_argument("--feedback-l2-admission-gating", action=argparse.BooleanOptionalAction, default=True, help="In feedback mode, gate new cold groups when est active tokens exceed cluster_l2_tokens*l2_high_water")
     parser.add_argument("--avg-active-tokens-estimate", type=int, default=32768)
     parser.add_argument("--request-timeout-s", type=int, default=3600)
     parser.add_argument("--seed", type=int, default=20261223)
