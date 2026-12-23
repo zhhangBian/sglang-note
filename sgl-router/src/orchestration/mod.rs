@@ -84,6 +84,7 @@ pub(crate) fn track_turn_completion(
 
 use crate::{
     discovery::{ModelId, WorkerId, WorkerMode},
+    state::load_monitor::router_inflight_load::RouterInflightLoadRegistry,
     workers::{Worker, WorkerRegistry},
 };
 
@@ -106,12 +107,14 @@ pub(crate) async fn start(
 }
 
 /// Evaluate TokenOrchestrator joint routing (`min_w(T_queue(w) + T_load(s,w))`) across
-/// healthy plain/prefill workers for `model`, returning a replacement worker only when
-/// the expected total wait improves beyond the hysteresis switch margin.
+/// healthy plain/prefill workers for `model`, incorporating live per-worker in-flight
+/// request and prefill-token load, and returning a replacement worker only when expected
+/// total wait improves beyond the hysteresis switch margin.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn recommend_joint_worker(
     runtime: &Runtime,
     registry: &WorkerRegistry,
+    inflight_load: &RouterInflightLoadRegistry,
     model: &ModelId,
     excluded: &[WorkerId],
     baseline: &Worker,
@@ -132,9 +135,15 @@ pub(crate) fn recommend_joint_worker(
     if workers.len() <= 1 {
         return None;
     }
-    let candidates: Vec<(String, usize)> = workers
+    let candidates: Vec<(String, usize, usize)> = workers
         .iter()
-        .map(|w| (w.url.clone(), w.router_inflight_load()))
+        .map(|w| {
+            (
+                w.url.clone(),
+                w.router_inflight_load(),
+                inflight_load.prefill_load(&w.id),
+            )
+        })
         .collect();
     let decision = runtime.recommend_worker(
         &candidates,

@@ -31,29 +31,50 @@ impl WorkerSnapshot {
     }
 
     /// Estimated compute queue wait `T_queue(w)` in ms, combining Linker telemetry
-    /// with Router-observed immediate in-flight delta when telemetry lags.
-    pub fn est_queue_wait_ms(&self, router_inflight: usize, now: Instant) -> f64 {
+    /// with Router-observed immediate in-flight request & prefill-token load so sudden
+    /// long-context bursts are reflected immediately before the next heartbeat.
+    pub fn est_queue_wait_ms(
+        &self,
+        router_inflight_reqs: usize,
+        router_inflight_tokens: usize,
+        config: &TokenOrchestratorConfig,
+        now: Instant,
+    ) -> f64 {
+        let prefill_rate = self.effective_prefill_tok_per_sec(config, now).max(100.0);
         if self.is_fresh(now) && self.telemetry.t_queue_est_ms > 0.0 {
             let tele_reqs = self
                 .telemetry
                 .waiting_reqs
                 .saturating_add(self.telemetry.running_reqs) as usize;
-            let extra_router_reqs = router_inflight.saturating_sub(tele_reqs);
-            // Incorporate sudden arrivals seen by Router before next 250ms heartbeat.
+            let extra_router_reqs = router_inflight_reqs.saturating_sub(tele_reqs);
+            // Weight extra sudden arrivals by observed per-request queue wait or token prefill time.
             let per_req_ms = if tele_reqs > 0 {
-                (self.telemetry.t_queue_est_ms / tele_reqs as f64).clamp(150.0, 5_000.0)
+                (self.telemetry.t_queue_est_ms / tele_reqs as f64).clamp(500.0, 15_000.0)
             } else {
-                350.0
+                2_000.0
             };
-            self.telemetry.t_queue_est_ms + extra_router_reqs as f64 * per_req_ms
+            let extra_tokens =
+                router_inflight_tokens.saturating_sub(self.telemetry.waiting_tokens as usize);
+            let token_delta_ms = if extra_router_reqs > 0 && extra_tokens > 0 {
+                (extra_tokens as f64 / prefill_rate) * 1000.0
+            } else {
+                0.0
+            };
+            self.telemetry.t_queue_est_ms
+                + (extra_router_reqs as f64 * per_req_ms).max(token_delta_ms)
         } else {
             let waiting = if self.is_fresh(now) {
                 self.telemetry.waiting_reqs as usize
             } else {
                 0
             };
-            let effective_queue = waiting.max(router_inflight.saturating_sub(1));
-            effective_queue as f64 * 400.0
+            let effective_reqs = waiting.max(router_inflight_reqs.saturating_sub(1));
+            let token_ms = if router_inflight_tokens > 0 {
+                (router_inflight_tokens as f64 / prefill_rate) * 1000.0
+            } else {
+                0.0
+            };
+            (effective_reqs as f64 * 1_500.0).max(token_ms)
         }
     }
 
@@ -66,6 +87,9 @@ impl WorkerSnapshot {
         if t.dram_eviction_rate_bps > 1.0 && t.dram_capacity_bytes > 0 {
             ((t.dram_capacity_bytes as f64 / t.dram_eviction_rate_bps) * 1000.0)
                 .clamp(500.0, 600_000.0)
+        } else if t.dram_eviction_rate_bps > 1.0 {
+            // Active evictions observed without capacity gauge -> assume short stay.
+            10_000.0
         } else if t.dram_occupancy < config.l2_low_water {
             300_000.0
         } else if t.dram_occupancy < config.l2_high_water {
@@ -73,6 +97,23 @@ impl WorkerSnapshot {
         } else {
             12_000.0
         }
+    }
+
+    /// Effective SSD/external load bandwidth (bytes/s) observed on this worker when SSD-bound.
+    pub fn effective_ssd_bw_bps(&self, config: &TokenOrchestratorConfig, now: Instant) -> f64 {
+        if self.is_fresh(now)
+            && (self.telemetry.active_on_demand_reads > 0
+                || self.telemetry.t_io_queue_ewma_ms >= 500.0)
+            && self.telemetry.local_load_bw_bps.is_finite()
+            && self.telemetry.local_load_bw_bps >= 100_000_000.0
+        {
+            // Bound measured bandwidth to physical SSD range so DRAM-only bursts don't distort it.
+            return self
+                .telemetry
+                .local_load_bw_bps
+                .clamp(250_000_000.0, config.default_ssd_bw_bps * 2.0);
+        }
+        config.default_ssd_bw_bps
     }
 
     pub fn effective_prefill_tok_per_sec(
@@ -277,6 +318,7 @@ impl ClusterTelemetry {
         let mut max_io_q_ms = 0.0f64;
         let mut dram_cap = 0u64;
         let mut dram_used = 0u64;
+        let mut max_evict_bps = 0.0f64;
         let mut demand_bytes = 0u64;
         let mut prefetch_bytes = 0u64;
         let mut active_demand = 0u64;
@@ -284,23 +326,33 @@ impl ClusterTelemetry {
         for w in self.workers.values().filter(|w| w.is_fresh(now)) {
             count += 1;
             let t = &w.telemetry;
-            let occ = if t.dram_occupancy > 0.0 {
+            let mut occ = if t.dram_occupancy > 0.0 {
                 t.dram_occupancy.clamp(0.0, 1.0)
             } else if t.dram_capacity_bytes > 0 {
                 (t.dram_used_bytes as f64 / t.dram_capacity_bytes as f64).clamp(0.0, 1.0)
             } else {
                 0.0
             };
+            // Defensive fallback: if active DRAM evictions are observed while capacity gauge
+            // is unavailable/0, treat L2 occupancy as at least high-water so C_evict & gating fire.
+            if occ == 0.0 && (t.dram_eviction_rate_bps > 1.0 || t.dram_eviction_bytes_delta > 0) {
+                occ = config.l2_high_water.max(0.85);
+            }
+            max_evict_bps = max_evict_bps.max(t.dram_eviction_rate_bps);
             l2_occ_sum += occ;
             l2_occ_max = l2_occ_max.max(occ);
             let worker_io_q = t.t_io_queue_ewma_ms.max(t.t_io_queue_p95_ms * 0.5);
             max_io_q_ms = max_io_q_ms.max(worker_io_q);
-            dram_cap = dram_cap.saturating_add(t.dram_capacity_bytes);
-            dram_used = dram_used.saturating_add(t.dram_used_bytes);
+            // Shared Mooncake Master reports the same pool capacity/used across workers:
+            // use max rather than summing duplicate pool reports.
+            dram_cap = dram_cap.max(t.dram_capacity_bytes);
+            dram_used = dram_used.max(t.dram_used_bytes);
             demand_bytes = demand_bytes.saturating_add(t.inflight_load_bytes);
             prefetch_bytes = prefetch_bytes.saturating_add(t.inflight_prefetch_bytes);
             active_demand = active_demand.saturating_add(t.active_on_demand_reads);
         }
+
+        let _ = max_evict_bps;
 
         let l2_utilization = if count > 0 {
             (0.5 * (l2_occ_sum / count as f64) + 0.5 * l2_occ_max).clamp(0.0, 1.0)
@@ -344,6 +396,26 @@ impl ClusterTelemetry {
         }
     }
 
+    /// Shared-pool L2 DRAM stay duration `T_stay` across workers sharing the same Mooncake pool.
+    pub fn pool_dram_stay_ms(
+        &self,
+        worker_url: &str,
+        config: &TokenOrchestratorConfig,
+        now: Instant,
+    ) -> f64 {
+        let mut min_stay = self
+            .worker(worker_url)
+            .map(|w| w.est_dram_stay_ms(config, now))
+            .unwrap_or(60_000.0);
+        let pool = self.worker(worker_url).map(|w| w.pool.as_str());
+        for w in self.workers.values().filter(|w| w.is_fresh(now)) {
+            if pool.is_none_or(|p| p == w.pool) {
+                min_stay = min_stay.min(w.est_dram_stay_ms(config, now));
+            }
+        }
+        min_stay
+    }
+
     /// Compute shadow resource costs `(C_evict, C_local_bw, C_shared_io)` in ms-equivalent
     /// for loading/prefetching a segment of `segment_bytes` into `worker_url`.
     pub fn shadow_costs(
@@ -358,10 +430,12 @@ impl ClusterTelemetry {
         let seg_gib = (segment_bytes as f64) / GIB;
 
         // 1. C_evict: near zero while L2 has headroom (< l2_low_water), ramps quadratically above.
+        // Use the higher of worker-reported and cluster pool occupancy (shared Mooncake DRAM).
         let occ = worker
             .filter(|w| w.is_fresh(now))
             .map(|w| w.telemetry.dram_occupancy)
-            .unwrap_or(pressure.l2_utilization)
+            .unwrap_or(0.0)
+            .max(pressure.l2_utilization)
             .clamp(0.0, 1.0);
         let evict_pressure = if occ <= config.l2_low_water {
             0.05 * (occ / config.l2_low_water.max(0.01))
@@ -482,5 +556,28 @@ mod tests {
         assert!(p.l3_congestion >= 0.9);
         assert_eq!(p.l3_congestion_level, "high");
         assert_eq!(p.recommended_dispatch, "throttle");
+    }
+
+    #[test]
+    fn eviction_fallback_sets_l2_utilization_when_capacity_missing() {
+        let cfg = TokenOrchestratorConfig::default();
+        let now = Instant::now();
+        let mut tele = ClusterTelemetry::new();
+        tele.update_worker(
+            "http://w0:30000",
+            "pool",
+            WorkerTelemetry {
+                dram_occupancy: 0.0,
+                dram_used_bytes: 0,
+                dram_capacity_bytes: 0,
+                dram_eviction_rate_bps: 200_000_000.0,
+                ..Default::default()
+            },
+            None,
+            now,
+        );
+        let p = tele.pressure(&cfg, now);
+        assert!(p.l2_utilization >= cfg.l2_high_water);
+        assert_eq!(p.recommended_dispatch, "hot_only");
     }
 }

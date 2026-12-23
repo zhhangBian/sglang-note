@@ -235,10 +235,11 @@ impl Runtime {
     }
 
     /// Synchronous, lock-minimal joint routing recommendation (`min_w(T_queue(w) + T_load(s,w))`).
+    /// `candidates` carries `(worker_url, router_inflight_reqs, router_inflight_prefill_tokens)`.
     /// Never awaits the Actor or blocks on network I/O.
     pub fn recommend_worker(
         &self,
-        candidates: &[(String, usize)],
+        candidates: &[(String, usize, usize)],
         baseline_worker: &str,
         session_id: Option<&str>,
         group_id: Option<&str>,
@@ -251,9 +252,18 @@ impl Runtime {
         let guard = self.shared.read().ok()?;
         let prev = session_id.and_then(|sid| guard.session_last_worker.get(sid));
         let prev_url = prev.map(|(url, _)| url.as_str());
-        // Consider L1 hot if the session ran on the same worker within the last 10s.
-        let prev_l1_hot = prev
-            .is_some_and(|(_, at)| now.saturating_duration_since(*at) <= Duration::from_secs(10));
+        // Consider L1 hot ONLY when the previous worker recently served this session AND
+        // its GPU KV cache is not saturated (under heavy long-context concurrency L1 evicts fast
+        // to shared Mooncake DRAM, making cross-worker routing cheap).
+        let prev_gpu_not_full = prev_url
+            .and_then(|u| guard.telemetry.worker(u))
+            .filter(|w| w.is_fresh(now))
+            .and_then(|w| w.telemetry.gpu_kv_usage_ratio)
+            .is_none_or(|ratio| ratio < 0.85);
+        let prev_l1_hot = prev_gpu_not_full
+            && prev.is_some_and(|(_, at)| {
+                now.saturating_duration_since(*at) <= Duration::from_secs(5)
+            });
         let group_set = group_id.and_then(|gid| guard.group_workers.get(gid));
         let warm_window = Duration::from_secs(90);
         let shared_dram_warm = session_id
@@ -265,9 +275,10 @@ impl Runtime {
 
         let routing_cands: Vec<RoutingCandidate<'_>> = candidates
             .iter()
-            .map(|(url, inflight)| RoutingCandidate {
+            .map(|(url, inflight, inflight_tokens)| RoutingCandidate {
                 worker_url: url.as_str(),
                 router_inflight: *inflight,
+                router_inflight_tokens: *inflight_tokens,
                 is_previous_worker: prev_url == Some(url.as_str()),
                 hosts_same_group: group_set.is_some_and(|set| set.contains(url)),
             })

@@ -44,6 +44,8 @@ pub enum SegmentPrefetchDecision {
 pub struct RoutingCandidate<'a> {
     pub worker_url: &'a str,
     pub router_inflight: usize,
+    /// Sum of in-flight prompt tokens currently routed to this worker (Router-local live view).
+    pub router_inflight_tokens: usize,
     /// Whether this candidate is the session's previous worker.
     pub is_previous_worker: bool,
     /// Whether this candidate already hosts active sibling trajectories of the same RL group.
@@ -76,8 +78,19 @@ pub fn recompute_ms(
 }
 
 /// Compute SSD transfer duration `T_xfer_ssd(s)` in milliseconds.
-pub fn ssd_xfer_ms(bytes: u64, config: &TokenOrchestratorConfig) -> f64 {
-    (bytes as f64 / config.default_ssd_bw_bps.max(1e6)) * 1000.0
+pub fn ssd_xfer_ms(
+    bytes: u64,
+    worker_url: &str,
+    telemetry: &ClusterTelemetry,
+    config: &TokenOrchestratorConfig,
+    now: Instant,
+) -> f64 {
+    let bw = telemetry
+        .worker(worker_url)
+        .map(|w| w.effective_ssd_bw_bps(config, now))
+        .unwrap_or(config.default_ssd_bw_bps)
+        .max(1e6);
+    (bytes as f64 / bw) * 1000.0
 }
 
 /// Compute L2 DRAM -> GPU transfer duration `T_xfer_dram(s, w)` in milliseconds.
@@ -185,7 +198,7 @@ pub fn decide_tier_policy(
     let pressure = telemetry.pressure(config, now);
     let t_queue_ms = telemetry
         .worker(worker_url)
-        .map(|w| w.est_queue_wait_ms(0, now))
+        .map(|w| w.est_queue_wait_ms(0, 0, config, now))
         .unwrap_or(0.0);
     let t_use_ms = wait.remaining_ms + t_queue_ms;
     let value = segment_value_score(seg, t_use_ms, worker_url, telemetry, config, now);
@@ -274,16 +287,13 @@ pub fn evaluate_prefetch_admission(
     let pressure = telemetry.pressure(config, now);
     let t_queue_ms = telemetry
         .worker(worker_url)
-        .map(|w| w.est_queue_wait_ms(router_inflight, now))
+        .map(|w| w.est_queue_wait_ms(router_inflight, 0, config, now))
         .unwrap_or(0.0);
     let t_use_ms = wait.remaining_ms + t_queue_ms;
-    let t_stay_ms = telemetry
-        .worker(worker_url)
-        .map(|w| w.est_dram_stay_ms(config, now))
-        .unwrap_or(60_000.0);
+    let t_stay_ms = telemetry.pool_dram_stay_ms(worker_url, config, now);
 
     let t_io_q_ms = pressure.global_io_queue_ms;
-    let t_xfer_ssd_ms = ssd_xfer_ms(seg.bytes, config);
+    let t_xfer_ssd_ms = ssd_xfer_ms(seg.bytes, worker_url, telemetry, config, now);
     let t_xfer_dram_ms = dram_xfer_ms(seg.bytes, worker_url, telemetry, config, now);
     let t_load_ssd_ms = t_io_q_ms + t_xfer_ssd_ms;
     let t_recomp_ms = recompute_ms(seg.token_len(), worker_url, telemetry, config, now);
@@ -293,6 +303,25 @@ pub fn evaluate_prefetch_admission(
         return SegmentPrefetchDecision::FallbackRecompute {
             recompute_ms: t_recomp_ms,
             load_ms: t_load_ssd_ms,
+        };
+    }
+
+    // High-water DRAM churn guard: when L2 DRAM is already at/above eviction high watermark,
+    // stop speculative single-session tail prefetches that would merely evict equally hot pages
+    // (eliminating the +114% DRAM eviction amplification observed under blind RFC Base prefetch).
+    // Still allow high-value shared prefixes or imminent high-confidence RL group prompts.
+    let is_shared_high_value = seg.shared_refs >= 2
+        || matches!(
+            seg.kind,
+            SegmentKind::SharedSystem | SegmentKind::SharedAncestor
+        );
+    if config.shadow_cost_gating_enabled
+        && pressure.l2_utilization >= config.l2_high_water
+        && !is_shared_high_value
+        && !(is_rl_high_confidence && wait.remaining_ms <= 5_000.0)
+    {
+        return SegmentPrefetchDecision::Skip {
+            reason: "l2_high_watermark_churn_guard",
         };
     }
 
@@ -381,8 +410,10 @@ pub fn evaluate_prefetch_admission(
 /// Compute worker-wide adaptive `RECOMPUTE_ADVICE` threshold when shared L3 SSD queue spikes.
 ///
 /// Any SSD-only suffix of length `L <= max_recompute_tokens` satisfies
-/// `T_io_queue + T_xfer_ssd(L) >= T_recompute(L)`, so bypassing SSD read and letting
+/// `T_io_queue + T_xfer_ssd(L) >= T_recompute_eff(L)`, so bypassing SSD read and letting
 /// GPU prefill recompute that contiguous tail is strictly faster while preserving L1/L2 prefix hits.
+/// Clamped at `config.max_recompute_fallback_tokens` (and discounted under deep GPU compute queues)
+/// so monolithic 100K+ suffixes never starve Decode ITL.
 pub fn compute_worker_recompute_advice(
     worker_url: &str,
     telemetry: &ClusterTelemetry,
@@ -399,11 +430,26 @@ pub fn compute_worker_recompute_advice(
         .map(|w| w.effective_prefill_tok_per_sec(config, now))
         .unwrap_or(config.default_prefill_tok_per_sec)
         .max(100.0);
+    let ssd_bw = telemetry
+        .worker(worker_url)
+        .map(|w| w.effective_ssd_bw_bps(config, now))
+        .unwrap_or(config.default_ssd_bw_bps)
+        .max(1e6);
 
-    // Solve `t_io_q_s + (L * bytes_per_tok / ssd_bw) >= L / prefill_rate` for break-even `L`:
-    //   L * (1/prefill_rate - bytes_per_tok/ssd_bw) <= t_io_q_s
-    let recomp_s_per_tok = 1.0 / prefill_rate;
-    let ssd_s_per_tok = (config.bytes_per_token as f64) / config.default_ssd_bw_bps.max(1e6);
+    // Account for GPU compute contention: when many requests are already waiting on compute,
+    // extra GPU prefill compute adds queuing delay to decoding/waiting requests.
+    let waiting_reqs = telemetry
+        .worker(worker_url)
+        .filter(|w| w.is_fresh(now))
+        .map(|w| w.telemetry.waiting_reqs)
+        .unwrap_or(0);
+    let gpu_contention_factor = 1.0 + 0.06 * (waiting_reqs.min(20) as f64);
+    let effective_prefill_rate = (prefill_rate / gpu_contention_factor).max(100.0);
+
+    // Solve `t_io_q_s + (L * bytes_per_tok / ssd_bw) >= L / effective_prefill_rate` for `L`:
+    //   L * (1/effective_prefill_rate - bytes_per_tok/ssd_bw) <= t_io_q_s
+    let recomp_s_per_tok = 1.0 / effective_prefill_rate;
+    let ssd_s_per_tok = (config.bytes_per_token as f64) / ssd_bw;
 
     if pressure.global_io_queue_ms < config.l3_congestion_io_queue_ms * 0.5
         && ssd_s_per_tok < recomp_s_per_tok
@@ -414,18 +460,22 @@ pub fn compute_worker_recompute_advice(
             max_recompute_tokens: Some(0),
             dram_only_from_token: None,
             t_io_queue_ms: Some(pressure.global_io_queue_ms),
-            prefill_tok_per_sec: Some(prefill_rate),
+            prefill_tok_per_sec: Some(effective_prefill_rate),
             ttl_ms: config.min_pin_ttl_ms,
         });
     }
 
-    let max_tokens = if ssd_s_per_tok >= recomp_s_per_tok {
-        // Even with zero queue, SSD bandwidth per token is slower than GPU prefill!
-        config.max_session_tokens as u64
+    let cap = config
+        .max_recompute_fallback_tokens
+        .min(config.max_session_tokens as u64);
+    let raw_max_tokens = if ssd_s_per_tok >= recomp_s_per_tok {
+        cap
     } else {
         let net_gain_s_per_tok = recomp_s_per_tok - ssd_s_per_tok;
-        ((t_io_q_s / net_gain_s_per_tok).floor() as u64).min(config.max_session_tokens as u64)
+        ((t_io_q_s / net_gain_s_per_tok).floor() as u64).min(cap)
     };
+    // Page-align to 64 tokens so cutoffs always land cleanly on storage pages.
+    let max_tokens = (raw_max_tokens / 64) * 64;
 
     if max_tokens == 0 {
         return None;
@@ -437,16 +487,17 @@ pub fn compute_worker_recompute_advice(
         max_recompute_tokens: Some(max_tokens),
         dram_only_from_token: None,
         t_io_queue_ms: Some(pressure.global_io_queue_ms),
-        prefill_tok_per_sec: Some(prefill_rate),
-        ttl_ms: (config.planner_tick_ms * 12).clamp(2_000, 10_000),
+        prefill_tok_per_sec: Some(effective_prefill_rate),
+        ttl_ms: (config.planner_tick_ms * 24).clamp(4_000, 12_000),
     })
 }
 
 /// Present: Joint Routing + Delayed GPU Binding (`min_w(T_queue(w) + T_load(s, w))`).
 ///
 /// Compares staying on `baseline_worker` vs switching to a less loaded worker `w` in the
-/// same shared Mooncake pool. Only overrides `baseline_worker` when the expected total wait
-/// improvement exceeds `config.routing_switch_margin_ms` (hysteresis).
+/// same shared Mooncake pool. Uses both Linker `t_queue_est_ms` and Router-local live
+/// `router_inflight_tokens` so long-context work skew is corrected immediately.
+/// Only overrides `baseline_worker` when expected wait improves by `routing_switch_margin_ms`.
 #[allow(clippy::too_many_arguments)]
 pub fn recommend_joint_worker(
     candidates: &[RoutingCandidate<'_>],
@@ -467,17 +518,32 @@ pub fn recommend_joint_worker(
     let eval_cost = |c: &RoutingCandidate<'_>| -> f64 {
         let t_queue = telemetry
             .worker(c.worker_url)
-            .map(|w| w.est_queue_wait_ms(c.router_inflight, now))
-            .unwrap_or_else(|| c.router_inflight.saturating_sub(1) as f64 * 400.0);
+            .map(|w| w.est_queue_wait_ms(c.router_inflight, c.router_inflight_tokens, config, now))
+            .unwrap_or_else(|| {
+                let req_ms = c.router_inflight.saturating_sub(1) as f64 * 1_500.0;
+                let tok_ms = (c.router_inflight_tokens as f64
+                    / config.default_prefill_tok_per_sec.max(100.0))
+                    * 1000.0;
+                req_ms.max(tok_ms)
+            });
+
+        let local_demand = telemetry
+            .worker(c.worker_url)
+            .filter(|w| w.is_fresh(now))
+            .map(|w| w.telemetry.active_on_demand_reads)
+            .unwrap_or(0);
+        let local_bus_factor = 1.0 + 0.35 * (local_demand as f64);
 
         let t_load = if c.is_previous_worker && prev_worker_l1_hot {
             // Still warm in previous worker's GPU L1.
             0.0
         } else if shared_dram_warm || c.hosts_same_group {
-            // Preheated in shared Mooncake DRAM (or sibling group already warmed it).
-            dram_xfer_ms(prefix_bytes, c.worker_url, telemetry, config, now)
+            // Preheated in shared Mooncake DRAM (accessible from ANY compatible worker in pool).
+            dram_xfer_ms(prefix_bytes, c.worker_url, telemetry, config, now) * local_bus_factor
         } else {
-            let t_ssd = pressure.global_io_queue_ms + ssd_xfer_ms(prefix_bytes, config);
+            let t_ssd = (pressure.global_io_queue_ms
+                + ssd_xfer_ms(prefix_bytes, c.worker_url, telemetry, config, now))
+                * local_bus_factor;
             let t_rec = recompute_ms(input_tokens, c.worker_url, telemetry, config, now);
             t_ssd.min(t_rec)
         };
@@ -741,12 +807,14 @@ mod tests {
             RoutingCandidate {
                 worker_url: "http://w0:30000",
                 router_inflight: 10,
+                router_inflight_tokens: 700_000,
                 is_previous_worker: true,
                 hosts_same_group: false,
             },
             RoutingCandidate {
                 worker_url: "http://w1:30000",
                 router_inflight: 0,
+                router_inflight_tokens: 0,
                 is_previous_worker: false,
                 hosts_same_group: false,
             },
@@ -757,6 +825,140 @@ mod tests {
             32_768,
             true, // L1 hot on w0, BUT w0 has an 8s queue!
             true, // warm in shared Mooncake DRAM => w1 loads in ~330ms!
+            &tele,
+            &cfg,
+            now,
+        )
+        .unwrap();
+        assert_eq!(pick.selected_worker, "http://w1:30000");
+        assert!(pick.switched_from_baseline);
+    }
+
+    #[test]
+    fn l2_high_watermark_churn_guard_blocks_exclusive_tail_but_admits_shared() {
+        let cfg = TokenOrchestratorConfig::default();
+        let now = Instant::now();
+        let mut tele = ClusterTelemetry::new();
+        tele.update_worker(
+            "http://w0:30000",
+            "pool",
+            WorkerTelemetry {
+                dram_occupancy: 0.85,
+                t_io_queue_ewma_ms: 80.0,
+                prefill_tok_per_sec: Some(4_000.0),
+                ..Default::default()
+            },
+            None,
+            now,
+        );
+        let wait = WaitEstimate {
+            will_return: true,
+            remaining_ms: 2_200.0,
+            confidence: 0.85,
+            survivor_samples: 12,
+            source: EstimateSource::ToolClass,
+        };
+        let tail = sample_segment(16_384, 1, SegmentKind::ExclusiveTail);
+        let d_tail = evaluate_prefetch_admission(
+            &tail,
+            &wait,
+            "http://w0:30000",
+            0,
+            false,
+            "tok-tail".into(),
+            &tele,
+            &cfg,
+            now,
+        );
+        assert_eq!(
+            d_tail,
+            SegmentPrefetchDecision::Skip {
+                reason: "l2_high_watermark_churn_guard"
+            }
+        );
+
+        let shared = sample_segment(8_192, 4, SegmentKind::SharedSystem);
+        let d_shared = evaluate_prefetch_admission(
+            &shared,
+            &wait,
+            "http://w0:30000",
+            0,
+            false,
+            "tok-shared".into(),
+            &tele,
+            &cfg,
+            now,
+        );
+        assert!(matches!(d_shared, SegmentPrefetchDecision::Admit(_)));
+    }
+
+    #[test]
+    fn recompute_advice_respects_max_fallback_cap_and_gpu_contention() {
+        let cfg = TokenOrchestratorConfig::default();
+        let now = Instant::now();
+        let mut tele = ClusterTelemetry::new();
+        tele.update_worker(
+            "http://w0:30000",
+            "pool",
+            WorkerTelemetry {
+                t_io_queue_ewma_ms: 6_330.0,
+                prefill_tok_per_sec: Some(5_500.0),
+                waiting_reqs: 0,
+                ..Default::default()
+            },
+            None,
+            now,
+        );
+        let idle_gpu =
+            compute_worker_recompute_advice("http://w0:30000", &tele, &cfg, now).unwrap();
+        assert_eq!(idle_gpu.decision, RecomputeDecision::SkipL3Read);
+        assert!(idle_gpu.max_recompute_tokens.unwrap() <= cfg.max_recompute_fallback_tokens);
+        assert!(idle_gpu.max_recompute_tokens.unwrap() > 0);
+
+        tele.update_worker(
+            "http://w0:30000",
+            "pool",
+            WorkerTelemetry {
+                t_io_queue_ewma_ms: 2_500.0,
+                prefill_tok_per_sec: Some(5_500.0),
+                waiting_reqs: 16,
+                ..Default::default()
+            },
+            None,
+            now,
+        );
+        let busy_gpu =
+            compute_worker_recompute_advice("http://w0:30000", &tele, &cfg, now).unwrap();
+        assert!(busy_gpu.max_recompute_tokens.unwrap() < idle_gpu.max_recompute_tokens.unwrap());
+    }
+
+    #[test]
+    fn joint_routing_breaks_token_skew_even_when_request_counts_match() {
+        let cfg = TokenOrchestratorConfig::default();
+        let now = Instant::now();
+        let tele = ClusterTelemetry::new();
+        let cands = [
+            RoutingCandidate {
+                worker_url: "http://w0:30000",
+                router_inflight: 4,
+                router_inflight_tokens: 400_000,
+                is_previous_worker: false,
+                hosts_same_group: false,
+            },
+            RoutingCandidate {
+                worker_url: "http://w1:30000",
+                router_inflight: 4,
+                router_inflight_tokens: 50_000,
+                is_previous_worker: false,
+                hosts_same_group: false,
+            },
+        ];
+        let pick = recommend_joint_worker(
+            &cands,
+            "http://w0:30000",
+            32_768,
+            false,
+            true,
             &tele,
             &cfg,
             now,

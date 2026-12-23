@@ -101,7 +101,7 @@ pub(super) struct OrchestratorV2 {
     pub sessions: BTreeMap<String, ManagedSession>,
     pub outbox: VecDeque<V2DeliveryItem>,
     pub inflight: BTreeMap<String, InflightV2>,
-    pub last_recompute_decision: BTreeMap<String, (RecomputeDecision, u64)>,
+    pub last_recompute_decision: BTreeMap<String, (RecomputeDecision, u64, Instant)>,
     pub metrics: V2Metrics,
     pub last_planner_tick: Instant,
 }
@@ -212,11 +212,14 @@ impl Actor {
             return;
         };
         let max_tok = advice.max_recompute_tokens.unwrap_or(0);
+        let renew_interval = Duration::from_millis((advice.ttl_ms / 2).max(1_000));
         let changed = match self.v2.last_recompute_decision.get(worker_url) {
             None => advice.decision == RecomputeDecision::SkipL3Read,
-            Some((prev_dec, prev_tok)) => {
+            Some((prev_dec, prev_tok, sent_at)) => {
                 *prev_dec != advice.decision
-                    || (*prev_tok as i64 - max_tok as i64).unsigned_abs() >= 4_096
+                    || (*prev_tok as i64 - max_tok as i64).unsigned_abs() >= 2_048
+                    || (advice.decision == RecomputeDecision::SkipL3Read
+                        && now.saturating_duration_since(*sent_at) >= renew_interval)
             }
         };
         if !changed {
@@ -224,7 +227,7 @@ impl Actor {
         }
         self.v2
             .last_recompute_decision
-            .insert(worker_url.to_owned(), (advice.decision, max_tok));
+            .insert(worker_url.to_owned(), (advice.decision, max_tok, now));
         self.v2.enqueue(V2DeliveryItem {
             domain,
             target: V2Target::ExactWorker(worker_url.to_owned()),
@@ -844,6 +847,208 @@ impl Actor {
             }
         }
         self.sync_shared_view();
+    }
+
+    /// Intercept explicit `/v1/kv/control` (`sglang.pin` / `sglang.prefetch`) and
+    /// `prepare`/`resume` requests when `token_orchestrator.enabled == true` and the
+    /// worker speaks v2 hints, routing them through Hybrid Segment Slicing, `Value(s)`
+    /// tiering, L2 high-watermark churn gating, and the 3 admission inequalities instead
+    /// of blind monolithic 64K legacy PIN/PREFETCH calls.
+    pub(super) fn try_submit_v2(
+        &mut self,
+        key: &Key,
+        request: &Request,
+        fingerprint: &str,
+        revision: u64,
+    ) -> Option<Result<Value>> {
+        if !self.config.token_orchestrator.enabled {
+            return None;
+        }
+        let action = request.action?;
+        let sid = &key.0.session_id;
+        let sess = self.v2.sessions.get(sid)?.clone();
+        let needed_hint = match action {
+            Action::Pin => Hint::TierPolicy,
+            Action::Prefetch => Hint::PrefetchSegment,
+        };
+        self.transport
+            .select(&sess.domain, needed_hint, &sess.last_worker)?;
+
+        let now = Instant::now();
+        let segments = self.v2.prefixes.segments_for(&sess.identity);
+        let cfg = self.config.token_orchestrator.clone();
+        let elapsed_ms = sess
+            .waiting_since
+            .map(|w| now.saturating_duration_since(w).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let wait_est = self.v2.estimator.estimate(&EstimateQuery {
+            session_id: sid,
+            tool_name: sess.tool_name.as_deref(),
+            group_id: sess.group_id.as_deref(),
+            elapsed_ms,
+            rl_group_remaining: sess.rl_group_remaining,
+            ideal_tool_wait_s: sess.ideal_tool_wait_s,
+            ideal_is_final_turn: sess.ideal_is_final_turn,
+        });
+
+        let mut submitted_segments = 0u64;
+        let mut skipped_reason: Option<&'static str> = None;
+        match action {
+            Action::Pin => {
+                if request.mode == Some(PinMode::Release) {
+                    if self
+                        .transport
+                        .select_exact_worker(&sess.domain, Hint::ReleaseSegment, &sess.last_worker)
+                        .is_some()
+                    {
+                        self.v2.enqueue(V2DeliveryItem {
+                            domain: sess.domain.clone(),
+                            target: V2Target::ExactWorker(sess.last_worker.clone()),
+                            session_id: sid.clone(),
+                            action: Hint::ReleaseSegment,
+                            pages: Vec::new(),
+                            segment_id: None,
+                            token_range: None,
+                            tier_policy: None,
+                            release: Some(ReleasePayload {
+                                reason: ReleaseReason::Finished,
+                                cancel_inflight_prefetch: true,
+                                evict_from_store: false,
+                            }),
+                            prefetch: None,
+                            cancel_token: None,
+                            recompute: None,
+                            deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
+                        });
+                    }
+                } else {
+                    if let Some(live) = self.v2.sessions.get_mut(sid) {
+                        live.waiting_since.get_or_insert(now);
+                        live.last_turn_finished_at.get_or_insert(now);
+                        live.policy_revision = live.policy_revision.saturating_add(1);
+                    }
+                    let rev = self.v2.sessions.get(sid).map_or(1, |s| s.policy_revision);
+                    self.emit_tier_policies_for_segments(
+                        sid,
+                        &sess.last_worker,
+                        &sess.domain,
+                        &segments,
+                        &wait_est,
+                        rev,
+                        now,
+                    );
+                    submitted_segments = segments.len() as u64;
+                }
+            }
+            Action::Prefetch => {
+                let is_rl_high_conf =
+                    sess.group_id.is_some() && sess.rl_group_remaining.unwrap_or(0) > 0;
+                for seg in segments {
+                    if seg.kind == SegmentKind::CompactedHistory {
+                        continue;
+                    }
+                    let cancel_token =
+                        format!("pf-{}-{}-{}", sid, seg.start_token, self.serial + 1);
+                    match evaluate_prefetch_admission(
+                        &seg,
+                        &wait_est,
+                        &sess.last_worker,
+                        0,
+                        is_rl_high_conf,
+                        cancel_token.clone(),
+                        &self.v2.telemetry,
+                        &cfg,
+                        now,
+                    ) {
+                        SegmentPrefetchDecision::Admit(payload) => {
+                            let workers = self
+                                .transport
+                                .workers_in_domain(&sess.domain, Hint::PrefetchSegment);
+                            let chosen = self
+                                .v2
+                                .telemetry
+                                .least_busy_prefetch_worker(&workers, now)
+                                .cloned()
+                                .unwrap_or_else(|| sess.last_worker.clone());
+                            if let Some(live) = self.v2.sessions.get_mut(sid) {
+                                live.prefetched_this_wait.insert(seg.segment_id.clone());
+                                live.active_cancel_tokens.push((
+                                    cancel_token,
+                                    sess.domain.clone(),
+                                    chosen.clone(),
+                                ));
+                            }
+                            let token_range = seg.token_range();
+                            self.v2.enqueue(V2DeliveryItem {
+                                domain: sess.domain.clone(),
+                                target: V2Target::ExactWorker(chosen),
+                                session_id: sid.clone(),
+                                action: Hint::PrefetchSegment,
+                                pages: seg.page_hashes,
+                                segment_id: Some(seg.segment_id),
+                                token_range: Some(token_range),
+                                tier_policy: None,
+                                release: None,
+                                prefetch: Some(payload),
+                                cancel_token: None,
+                                recompute: None,
+                                deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
+                            });
+                            submitted_segments += 1;
+                        }
+                        SegmentPrefetchDecision::FallbackRecompute { .. } => {
+                            skipped_reason = Some("recompute_fallback");
+                        }
+                        SegmentPrefetchDecision::DeferTooEarly { .. } => {
+                            skipped_reason = Some("deferred_too_early");
+                        }
+                        SegmentPrefetchDecision::Skip { reason } => {
+                            skipped_reason = Some(reason);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Return a clean settled Intent so callers (e.g. agentx_lifecycle.py) receive HTTP 200
+        // and clean `quiescent: true` receipts without blind monolithic legacy ops.
+        let mut job = Job::queued(
+            sess.last_worker,
+            sess.domain,
+            needed_hint,
+            Duration::from_millis(self.config.operation_ttl_ms),
+        );
+        job.update.status = if submitted_segments > 0 || action == Action::Pin {
+            Status::Completed
+        } else {
+            Status::Deferred
+        };
+        job.update.submitted = submitted_segments;
+        job.update.code = skipped_reason.map(str::to_owned);
+        self.serial += 1;
+        let intent = Intent {
+            sequence: self.serial,
+            fingerprint: fingerprint.to_owned(),
+            snapshot_revision: revision,
+            scopes: vec![],
+            jobs: vec![job],
+            gaps: vec![],
+            expires: Some(now + self.ttl()),
+            automatic: false,
+        };
+        let limit = self
+            .config
+            .max_operations
+            .min(self.config.limits.max_intents);
+        if self.operations.len() >= limit {
+            self.operations.retain(|_, op| !op.settled());
+        }
+        let view = intent.view(&key.1);
+        if self.operations.len() < limit {
+            self.operations.insert(key.clone(), intent);
+        }
+        self.last_seen.insert(key.0.clone(), now);
+        Some(Ok(view))
     }
 
     /// Handle explicit context compaction event: release superseded `CompactedHistory` segments.

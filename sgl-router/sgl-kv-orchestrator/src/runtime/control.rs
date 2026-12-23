@@ -189,6 +189,11 @@ impl Actor {
             .ok_or("task_started required")?;
         let target = request.target.as_ref().unwrap_or(&Selector::Session);
         let stored = matches!(target, Selector::StoredSession);
+        if !stored && override_hint.is_none() {
+            if let Some(res) = self.try_submit_v2(key, request, &fingerprint, revision) {
+                return res;
+            }
+        }
         let action =
             override_hint.unwrap_or(match (request.action.ok_or("action required")?, stored) {
                 (Action::Prefetch, false) => Hint::Prefetch,

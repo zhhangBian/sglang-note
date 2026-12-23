@@ -339,7 +339,14 @@ impl Actor {
             SessionEvent::RequestFinished => {
                 self.index
                     .forget_request(task, &request.request_id()?, revision)?;
-                self.last_seen.insert(task.clone(), Instant::now());
+                let now = Instant::now();
+                self.last_seen.insert(task.clone(), now);
+                if self.config.token_orchestrator.enabled {
+                    if let Some(sess) = self.v2.sessions.get_mut(&task.session_id) {
+                        sess.waiting_since.get_or_insert(now);
+                        sess.last_turn_finished_at.get_or_insert(now);
+                    }
+                }
                 json!({"state": "request_unbound", "task_state": "active"})
             }
             SessionEvent::TaskFinished | SessionEvent::TaskCancelled => {

@@ -118,6 +118,10 @@ pub struct TokenOrchestratorConfig {
     /// when `Some(limit)`, contexts `<= limit` get `prefer_dram` and `> limit` get `deprioritize_l2`.
     #[serde(default)]
     pub static_dram_max_tokens: Option<u64>,
+    /// Upper cap on SSD-only suffix length (tokens) allowed to fall back to GPU recompute
+    /// under `RECOMPUTE_ADVICE`, protecting GPU compute and Decode ITL from monolithic 100K+ recomputes.
+    #[serde(default = "default_max_recompute_fallback_tokens")]
+    pub max_recompute_fallback_tokens: u64,
 }
 
 impl Default for TokenOrchestratorConfig {
@@ -158,6 +162,7 @@ impl Default for TokenOrchestratorConfig {
             l3_throttle_enabled: true,
             dynamic_prefetch_enabled: true,
             static_dram_max_tokens: None,
+            max_recompute_fallback_tokens: default_max_recompute_fallback_tokens(),
         }
     }
 }
@@ -225,7 +230,10 @@ fn default_bytes_per_token() -> u64 {
     262_144
 }
 fn default_prefill_tok_per_sec() -> f64 {
-    12_000.0
+    5_500.0
+}
+fn default_max_recompute_fallback_tokens() -> u64 {
+    32_768
 }
 fn default_ssd_bw_bps() -> f64 {
     2_500_000_000.0

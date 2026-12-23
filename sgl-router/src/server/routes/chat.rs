@@ -460,6 +460,7 @@ impl<'a> ModelRouting<'a> {
                     if let Some(better) = crate::orchestration::recommend_joint_worker(
                         runtime,
                         &ctx.registry,
+                        &ctx.router_inflight_load,
                         &request.model,
                         &excluded,
                         &workers.prefill,

@@ -1233,3 +1233,101 @@ async fn token_orchestrator_v2_rolling_prefetch_and_compaction_release() {
         sleep(Duration::from_millis(15)).await;
     }
 }
+
+#[tokio::test]
+async fn token_orchestrator_v2_gates_explicit_pin_and_prefetch_under_l2_pressure() {
+    let engine = worker().await;
+    let fixture = Fixture::new_v2(&[&engine], json!({})).await;
+    let recv = fixture
+        .v2_receiver(
+            &engine,
+            "linker-w0",
+            json!({
+                "dram_occupancy": 0.88,
+                "t_io_queue_ewma_ms": 120.0,
+                "prefill_tok_per_sec": 4000.0
+            }),
+        )
+        .await;
+
+    let resp = fixture
+        .post(
+            "/generate",
+            json!({
+                "input_ids": (0..128).collect::<Vec<u32>>(),
+                "kv_context": {
+                    "session_id": "s-churn",
+                    "incarnation": "replay",
+                    "branch_id": "main",
+                    "revision": 1,
+                    "branch_revision": 1,
+                    "request_id": "r-1",
+                    "request_incarnation": "once"
+                }
+            }),
+        )
+        .header(AUTH, "Bearer secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let _: Value = resp.json().await.unwrap();
+
+    // Explicit sglang.pin (like agentx_lifecycle.py) must route through v2 TIER_POLICY
+    // and return HTTP 200 quiescent receipt without emitting a blind legacy `pin`.
+    let pin_receipt = data(
+        fixture
+            .post(
+                CONTROL,
+                json!({
+                    "kind": "submit",
+                    "task": {"session_id": "s-churn", "incarnation": "replay"},
+                    "message_id": "r-1-pin",
+                    "action": PIN,
+                    "mode": "acquire",
+                    "claim_id": "r-1-pin",
+                    "revision": 1,
+                    "ttl_seconds": 2,
+                    "target": {"kind": "request", "request_id": "r-1", "request_incarnation": "once"}
+                }),
+            )
+            .bearer_auth("secret"),
+    )
+    .await;
+    assert_eq!(pin_receipt["quiescent"], true);
+
+    // Explicit prepare/prefetch under 88% DRAM pressure must be gated (deferred, zero blind prefetch).
+    let prep_receipt = data(
+        fixture
+            .post(
+                "/v1/kv/session/events",
+                json!({
+                    "task": {"session_id": "s-churn", "incarnation": "replay"},
+                    "event": "prepare",
+                    "event_id": "r-1-prep",
+                    "revision": 2
+                }),
+            )
+            .bearer_auth("secret"),
+    )
+    .await;
+    assert_eq!(prep_receipt["quiescent"], true);
+    assert_eq!(
+        prep_receipt["operations"][0]["result"]["update"]["status"],
+        "deferred"
+    );
+
+    sleep(Duration::from_millis(80)).await;
+    let acts = recv.actions.lock().unwrap().clone();
+    assert!(
+        !acts
+            .iter()
+            .any(|a| a["action"] == "pin" || a["action"] == "prefetch"),
+        "must not emit blind legacy pin/prefetch when v2 is active: {acts:?}"
+    );
+    assert!(
+        !acts.iter().any(|a| a["action"] == "prefetch_segment"),
+        "exclusive tail prefetch must be blocked at 88% DRAM high watermark: {acts:?}"
+    );
+}
