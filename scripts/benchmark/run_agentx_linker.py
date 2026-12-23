@@ -392,6 +392,15 @@ def write_launch_files(out_dir: Path, plan: dict[str, Any]) -> None:
     (out_dir / "launch.json").write_text(json.dumps(launch, indent=2) + "\n", encoding="utf-8")
 
 
+def map_lifecycle_mode(actions: str) -> str:
+    """Map baseline action label to Dec 16 agentx_lifecycle.py --mode choices."""
+    if actions in ("none", "pin", "prefetch", "pin_prefetch"):
+        return actions
+    if actions in ("all", "tier_static"):
+        return "pin_prefetch"
+    raise ValueError(f"Unsupported actions value for agentx_lifecycle.py: {actions!r}")
+
+
 def _cleanup_ssd(ssd_dir: Path, keep_ssd: bool) -> None:
     if keep_ssd or not ssd_dir.exists():
         return
@@ -468,6 +477,8 @@ def run_live(args: argparse.Namespace, plan: dict[str, Any]) -> None:
                 w_env["TOKENCAKE_SSD_CACHE_DISCARD_ROOT"] = str(ssd_dir)
             if worker_preload:
                 w_env["LD_PRELOAD"] = worker_preload
+            if args.skip_sgl_kernel_version_check or os.environ.get("SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK") == "1":
+                w_env["SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK"] = "1"
             if args.sglang_python_path:
                 existing = w_env.get("PYTHONPATH", "")
                 w_env["PYTHONPATH"] = f"{args.sglang_python_path}:{existing}" if existing else args.sglang_python_path
@@ -517,28 +528,32 @@ def run_live(args: argparse.Namespace, plan: dict[str, Any]) -> None:
         aiperf_env["AIPERF_DATASET_MMAP_BASE_PATH"] = str(mmap_dir)
         aiperf_env["AIPERF_DATASET_MMAP_CACHE_DIR"] = str(mmap_dir / "cache")
         aiperf_env["AIPERF_RECORD_PROGRESS_STALL_TIMEOUT"] = str(args.wait_seconds)
+        py_parts: list[str] = []
+        if plan["lifecycle_script"]:
+            # Prepend Dec 16 lifecycle dir ahead of harness-site so it shadows older copies.
+            py_parts.append(str(Path(plan["lifecycle_script"]).parent))
         if args.harness_site:
-            aiperf_env["PYTHONPATH"] = str(args.harness_site)
+            py_parts.append(str(args.harness_site))
+        if py_parts:
+            aiperf_env["PYTHONPATH"] = os.pathsep.join(py_parts)
 
         lifecycle_proc: subprocess.Popen[Any] | None = None
         if plan["lifecycle_script"]:
             sock_path = tmp_dir / "agentx-events.sock"
-            actions = plan["rendered_configs"]["actions"]
+            lc_mode = map_lifecycle_mode(plan["rendered_configs"]["actions"])
             aiperf_env.update({
                 "TOKENCAKE_AGENTX_EVENTS": str(sock_path),
-                "TOKENCAKE_AGENTX_ACTIONS": actions,
+                "TOKENCAKE_AGENTX_ACTIONS": lc_mode,
                 "TOKENCAKE_AGENTX_CONTROL": str(out_dir / "orchestrator.json"),
             })
             lc_cmd = [
                 str(args.harness_python or args.engine_python), "-B", plan["lifecycle_script"],
-                "--socket", str(sock_path), "--mode", actions,
+                "--socket", str(sock_path), "--mode", lc_mode,
                 "--journal", str(out_dir / "lifecycle.jsonl"),
                 "--router", f"http://127.0.0.1:{ports['router']}",
             ]
             if (out_dir / "orchestrator.json").is_file():
                 lc_cmd.extend(["--config", str(out_dir / "orchestrator.json")])
-            for p in ports["workers"]:
-                lc_cmd.extend(["--worker", f"http://127.0.0.1:{p}"])
             lc_log = stack.enter_context((out_dir / "lifecycle.log").open("w", encoding="utf-8"))
             lifecycle_proc = subprocess.Popen(lc_cmd, env=aiperf_env, stdout=lc_log, stderr=lc_log, start_new_session=True)
             stack.callback(stop_proc_group, lifecycle_proc, "agentx_lifecycle")
@@ -629,6 +644,7 @@ def main() -> None:
     parser.add_argument("--harness-site", type=Path, default=None)
     parser.add_argument("--lifecycle-script", type=Path, default=None)
     parser.add_argument("--sglang-python-path", default=None)
+    parser.add_argument("--skip-sgl-kernel-version-check", action="store_true", help="Export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1 to workers")
     parser.add_argument("--cudart-so", type=Path, default=None)
     parser.add_argument("--discard-so", type=Path, default=None)
     parser.add_argument("--page-cache-discard", action=argparse.BooleanOptionalAction, default=True)

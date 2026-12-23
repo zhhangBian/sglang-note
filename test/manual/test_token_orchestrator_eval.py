@@ -368,6 +368,13 @@ def test_run_agentx_linker_dry_run_and_guards() -> None:
         assert (out / "receiver-0.json").is_file()
         assert (out / "receiver-1.json").is_file()
 
+        # Verify map_lifecycle_mode aligns with Dec 16 agentx_lifecycle.py choices.
+        runner_mod = _load_module("run_agentx_linker", SCRIPTS / "run_agentx_linker.py")
+        assert runner_mod.map_lifecycle_mode("all") == "pin_prefetch"
+        assert runner_mod.map_lifecycle_mode("tier_static") == "pin_prefetch"
+        assert runner_mod.map_lifecycle_mode("none") == "none"
+        assert runner_mod.map_lifecycle_mode("pin") == "pin"
+
         # Verify unbounded eviction policy is rejected by default.
         res = subprocess.run([
             sys.executable, str(SCRIPTS / "run_agentx_linker.py"),
