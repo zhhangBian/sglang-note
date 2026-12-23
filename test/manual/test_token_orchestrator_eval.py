@@ -90,6 +90,16 @@ def test_split_feedback_headers() -> None:
     assert fb2.t_io_queue_s == 12.3
     assert fb2.recommended_dispatch == "throttle"
 
+    # Verify single-token word filler stays ~1.0x and shares exact group prefixes.
+    p_a = mod.make_prompt_text("grp-0", "r0", 200, 50, 0)
+    p_b = mod.make_prompt_text("grp-0", "r1", 200, 50, 0)
+    p_c = mod.make_prompt_text("grp-1", "r0", 200, 50, 0)
+    wa, wb, wc = p_a.split(), p_b.split(), p_c.split()
+    assert len(wa) == 250
+    assert wa[:200] == wb[:200]
+    assert wa[:200] != wc[:200]
+    assert len(mod.make_assistant_filler("r0", 0, 64).split()) == 64
+
 
 def test_rl_replay_and_metrics_parser() -> None:
     with tempfile.TemporaryDirectory() as td:
@@ -291,6 +301,27 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
         assert nvme_rep["storage_and_engine"]["block_device_read_ratio"] == 0.98
         assert not any("POSIX_FADV_DONTNEED" in w for w in nvme_rep["fairness_audit"]["warnings"])
         assert nvme_rep["storage_and_engine"]["ssd_hit_share_net_inference"] == 0.6667
+
+        # Verify Direct Linker Mooncake Master DRAM gauge fallback when hicache_host_* is absent.
+        mrows = [
+            {
+                "unix_ns": 1_500_000_000,
+                "engine_metrics": 'sglang:num_requests_total{engine_type="unified"} 0\n',
+                "store_metrics": "master_allocated_bytes 100\nmaster_total_capacity_bytes 200\nmaster_evicted_size_bytes_mem 10\n",
+            },
+            {
+                "unix_ns": 8_500_000_000,
+                "engine_metrics": 'sglang:num_requests_total{engine_type="unified"} 5\n',
+                "store_metrics": "master_allocated_bytes 170\nmaster_total_capacity_bytes 200\nmaster_evicted_size_bytes_mem 55\n",
+            },
+        ]
+        (tmp / "telemetry.jsonl").write_text("\n".join(json.dumps(r) for r in mrows) + "\n", encoding="utf-8")
+        mrep = json.loads(subprocess.check_output([
+            sys.executable, str(SCRIPTS / "parse_metrics.py"), str(tmp), "--duration", "10",
+        ], text=True))
+        assert mrep["storage_and_engine"]["dram_utilization"]["mean"] == 0.675
+        assert mrep["storage_and_engine"]["dram_utilization"]["max"] == 0.85
+        assert mrep["storage_and_engine"]["dram_evicted_bytes"] == 45.0
         assert report["performance"]["ttft_ms"]["p50"] == 140.0
         assert report["performance"]["ttft_ms"]["p99"] == 190.0
         assert report["storage_and_engine"]["dram_evicted_tokens"] == 320.0
@@ -422,6 +453,8 @@ def test_run_agentx_linker_dry_run_and_guards() -> None:
         assert (out / "orchestrator.json").is_file()
         assert (out / "receiver-0.json").is_file()
         assert (out / "receiver-1.json").is_file()
+        rcfg0 = json.loads((out / "receiver-0.json").read_text(encoding="utf-8"))
+        assert rcfg0["master_metrics_url"].endswith("/metrics")
 
         # Verify map_lifecycle_mode aligns with Dec 16 agentx_lifecycle.py choices.
         runner_mod = _load_module("run_agentx_linker", SCRIPTS / "run_agentx_linker.py")

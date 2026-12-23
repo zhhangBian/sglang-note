@@ -127,19 +127,48 @@ class FeedbackState:
             self.update(advice_raw)
 
 
-def make_prompt_text(group_id: str, traj_id: str, shared_prefix_tokens: int, delta_tokens: int, turn_idx: int) -> str:
-    """Deterministic prefix-preserving prompt text sized approximately to token budgets.
+# Common single-token English words in Qwen3/GPT BPE so synthetic fillers match
+# target token budgets at ~1.00x (instead of multi-token markers like "p4095").
+_SINGLE_TOKEN_VOCAB: tuple[str, ...] = (
+    "the", "and", "for", "with", "that", "from", "this", "have",
+    "code", "file", "line", "test", "data", "work", "time", "name",
+    "path", "type", "list", "true", "none", "else", "load", "save",
+    "read", "edit", "call", "pass", "fail", "exit", "step", "task",
+    "user", "tool", "find", "make", "run", "get", "set", "add",
+    "new", "old", "end", "log", "out", "key", "map", "job",
+    "fix", "bug", "lib", "var", "str", "int", "check", "state",
+    "value", "build", "error", "input", "class", "model", "query", "cache",
+)
 
-    Uses simple whitespace-delimited deterministic tokens (~1 token per word in BPE)
-    so all G rollouts in the same prompt group share an identical byte-for-byte prefix.
+
+def _deterministic_words(seed_key: str, count: int) -> str:
+    """Emit `count` space-separated single-token words deterministically per seed_key."""
+    if count <= 0:
+        return ""
+    digest = int.from_bytes(hashlib.blake2b(seed_key.encode("utf-8"), digest_size=8).digest(), "big")
+    rng = random.Random(digest)
+    vocab = list(_SINGLE_TOKEN_VOCAB)
+    rng.shuffle(vocab)
+    n = len(vocab)
+    # Use small deterministic step permutation so repeating cycles stay unique per seed_key.
+    return " ".join(vocab[(i * 13 + (i // n) * 7) % n] for i in range(count))
+
+
+def make_prompt_text(group_id: str, traj_id: str, shared_prefix_tokens: int, delta_tokens: int, turn_idx: int) -> str:
+    """Deterministic prefix-preserving prompt text sized ~1.00x to Qwen3 token budgets.
+
+    All G rollouts in the same prompt group share an identical byte-for-byte prefix
+    keyed only on `group_id`, while distinct groups and trajectories stay distinct.
     """
     if turn_idx == 0:
-        header = f"[RL_GROUP {group_id}] "
-        # Each chunk is 1 token-like marker for reproducible prefix sharing without huge JSON.
-        shared = " ".join(f"p{i & 4095}" for i in range(max(1, shared_prefix_tokens - 6)))
-        unique = f" [TRAJ {traj_id} T0] " + " ".join(f"u{i & 255}" for i in range(max(1, delta_tokens)))
-        return header + shared + unique
-    return f" [TRAJ {traj_id} T{turn_idx}] " + " ".join(f"t{turn_idx}_{i & 255}" for i in range(max(1, delta_tokens)))
+        shared = _deterministic_words(f"grp:{group_id}", max(1, shared_prefix_tokens))
+        unique = _deterministic_words(f"traj:{traj_id}:t0", max(1, delta_tokens))
+        return shared + " " + unique
+    return _deterministic_words(f"traj:{traj_id}:t{turn_idx}", max(1, delta_tokens))
+
+
+def make_assistant_filler(traj_id: str, turn_idx: int, out_tokens: int) -> str:
+    return _deterministic_words(f"asst:{traj_id}:t{turn_idx}", max(1, out_tokens))
 
 
 def build_group_plan(
@@ -389,9 +418,7 @@ async def run_step(
                             "early_stop_traj": bool(traj.get("early_stop")),
                             "error": err_msg,
                         }, separators=(",", ":")) + "\n")
-                        history_parts.append(
-                            f" [ASST T{turn_idx}] " + " ".join(f"a{turn_idx}_{i & 255}" for i in range(max(1, out_tok)))
-                        )
+                        history_parts.append(" " + make_assistant_filler(traj["traj_id"], turn_idx, out_tok))
                         cum_prompt += out_tok
                         if turn_idx < len(traj["turns"]) - 1 and sim_wait > 0:
                             await asyncio.sleep(sim_wait)
@@ -419,9 +446,7 @@ async def run_step(
                     "early_stop_traj": bool(traj.get("early_stop")),
                     "error": err_msg,
                 }, separators=(",", ":")) + "\n")
-                history_parts.append(
-                    f" [ASST T{turn_idx}] " + " ".join(f"a{turn_idx}_{i & 255}" for i in range(max(1, out_tok)))
-                )
+                history_parts.append(" " + make_assistant_filler(traj["traj_id"], turn_idx, out_tok))
                 cum_prompt += out_tok
                 if turn_idx < len(traj["turns"]) - 1 and sim_wait > 0:
                     await asyncio.sleep(sim_wait)

@@ -194,6 +194,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         tenant=args.tenant,
         storage_pool=args.storage_pool,
         namespace=args.namespace or served_model,
+        master_metrics_url=f"http://127.0.0.1:{metrics_port}/metrics",
         bytes_per_token=workload.get("bytes_per_token"),
         max_prefetch_bps=args.max_prefetch_bps,
         max_prefetch_concurrency=args.max_prefetch_concurrency,

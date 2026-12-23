@@ -70,6 +70,10 @@ PROM_NAMES = {
     "master_offload_enqueued_total",
     "master_offload_completed_total",
     "master_dram_evicted_bytes_total",
+    "master_evicted_size_bytes_mem",
+    "master_allocated_bytes",
+    "master_total_capacity_bytes",
+    "master_allocated_file_size_bytes",
     "master_ssd_read_bytes_total",
     "master_ssd_write_bytes_total",
     "master_dram_hit_bytes_total",
@@ -325,6 +329,7 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
     errors = 0
     router_samples = 0
     dram_utils: list[float] = []
+    master_dram_utils: list[float] = []
     worker_series: dict[str, dict[str, list[float]]] = {}
     store_series: dict[str, list[float]] = {}
     blk_read: list[float] = []
@@ -362,6 +367,10 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
                 sm = parse_prom(row["store_metrics"])
                 for base in (
                     "master_dram_evicted_bytes_total",
+                    "master_evicted_size_bytes_mem",
+                    "master_allocated_bytes",
+                    "master_total_capacity_bytes",
+                    "master_allocated_file_size_bytes",
                     "master_ssd_read_bytes_total",
                     "master_ssd_write_bytes_total",
                     "master_dram_hit_bytes_total",
@@ -381,6 +390,11 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
                     val = sum_by_base(sm, base)
                     if val is not None:
                         store_series.setdefault(base, []).append(val)
+                # Direct Linker mode exposes DRAM occupancy on Mooncake Master rather than HiCache gauges.
+                m_alloc = sum_by_base(sm, "master_allocated_bytes")
+                m_cap = sum_by_base(sm, "master_total_capacity_bytes")
+                if m_alloc is not None and m_cap and m_cap > 0:
+                    master_dram_utils.append(m_alloc / m_cap)
 
             wstats = row.get("worker_stats")
             if wstats is None and "engine_metrics" in row:
@@ -521,14 +535,19 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
         else None
     )
 
+    dram_evicted_bytes = delta(store_series.get("master_evicted_size_bytes_mem", []))
+    if dram_evicted_bytes is None:
+        dram_evicted_bytes = delta(store_series.get("master_dram_evicted_bytes_total", []))
+
     return {
         "available": True,
         "sample_count": samples,
         "router_metric_samples": router_samples,
         "collection_errors": errors,
-        "dram_utilization": dist_stats(dram_utils),
+        "dram_utilization": dist_stats(dram_utils if dram_utils else master_dram_utils),
         "dram_evicted_tokens": sum_worker_delta("sglang:evicted_tokens_total"),
-        "dram_evicted_bytes": delta(store_series.get("master_dram_evicted_bytes_total", [])),
+        "dram_evicted_bytes": dram_evicted_bytes,
+        "master_allocated_file_bytes": round(store_series["master_allocated_file_size_bytes"][-1], 4) if store_series.get("master_allocated_file_size_bytes") else None,
         "master_successful_evictions": delta(store_series.get("master_successful_evictions_total", [])),
         "master_evicted_keys_mem": delta(store_series.get("master_evicted_key_count_mem", [])),
         "master_evicted_keys_total": delta(store_series.get("master_evicted_key_count", [])),

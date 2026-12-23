@@ -41,6 +41,7 @@ def render_configs(
     tenant: str = "default",
     storage_pool: str = "mooncake-shared",
     namespace: str = "default",
+    master_metrics_url: str | None = None,
     control_bearer: str | None = None,
     hint_secret: str | None = None,
     bytes_per_token: int | None = None,
@@ -108,7 +109,7 @@ def render_configs(
     receiver_configs: list[dict[str, Any]] = []
     if spec.get("enable_linker_hints", True):
         for w_url in worker_urls:
-            receiver_configs.append({
+            rcfg: dict[str, Any] = {
                 "endpoint": hint_endpoint,
                 "secret": secret,
                 "workers": [w_url],
@@ -117,7 +118,10 @@ def render_configs(
                 "max_ttl_ms": max_ttl_ms,
                 "telemetry_interval_ms": 500,
                 **linker_extra,
-            })
+            }
+            if master_metrics_url:
+                rcfg["master_metrics_url"] = master_metrics_url
+            receiver_configs.append(rcfg)
 
     return {
         "baseline": baseline_name,
