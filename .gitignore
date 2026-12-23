@@ -283,3 +283,8 @@ artifacts/
 
 # Internal, non-published docs
 internal-docs/
+
+# Experiment raw outputs, logs, and temporary SSD pools (per research-area-standard)
+experiments/raw/
+experiments/logs/
+experiments/ssd_tmp_*/

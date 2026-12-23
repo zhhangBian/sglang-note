@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "common": {
+    "model_online": "Qwen3-32B",
+    "model_long_context": "Qwen3-8B",
+    "page_size": 64,
+    "hicache_io_backend": "direct",
+    "hicache_mem_layout": "page_first_direct",
+    "hicache_write_policy": "write_through",
+    "hicache_storage_backend": "mooncake",
+    "mooncake_eviction_policy": "fifo",
+    "mooncake_use_uring": false,
+    "page_cache_discard": true
+  },
+  "baselines": {
+    "sglang_naive": {
+      "description": "Native SGLang sticky/cache_aware routing + HiCache Direct Linker + Mooncake (no orchestration)",
+      "router_policy": "cache_aware",
+      "actions": "none",
+      "orchestrator_enabled": false,
+      "feedback_header_enabled": false,
+      "rl_dispatch_mode": "passive",
+      "recompute_fallback": false,
+      "bandwidth_cap": false
+    },
+    "sglang_rfc_base": {
+      "description": "RFC #45189 baseline (feat/session-kv-hints-all-in-one) with basic request-triggered hints",
+      "router_policy": "cache_aware",
+      "actions": "all",
+      "orchestrator_enabled": true,
+      "orchestrator_mode": "rfc_base",
+      "feedback_header_enabled": false,
+      "rl_dispatch_mode": "passive",
+      "recompute_fallback": false,
+      "bandwidth_cap": false
+    },
+    "triplekv_style": {
+      "description": "Single-engine tool-wait prediction + proactive L2/L3 prefetch & protection (no multi-worker routing or bandwidth cap/recompute fallback)",
+      "router_policy": "sticky",
+      "actions": "all",
+      "orchestrator_enabled": true,
+      "orchestrator_mode": "triplekv_style",
+      "feedback_header_enabled": false,
+      "rl_dispatch_mode": "passive",
+      "recompute_fallback": false,
+      "bandwidth_cap": false,
+      "cross_worker_migration": false
+    },
+    "flatcake_style": {
+      "description": "Static peer-media isolation (short->DRAM, long->SSD; no L2<->L3 dynamic prefetch or cross-worker migration)",
+      "router_policy": "sticky",
+      "actions": "tier_static",
+      "orchestrator_enabled": true,
+      "orchestrator_mode": "flatcake_style",
+      "feedback_header_enabled": false,
+      "rl_dispatch_mode": "passive",
+      "recompute_fallback": false,
+      "bandwidth_cap": false,
+      "cross_worker_migration": false
+    },
+    "token_orchestrator_no_feedback": {
+      "description": "TokenOrchestrator full Past/Present/Future policy without Router->Harness feedback header",
+      "router_policy": "orchestrated",
+      "actions": "all",
+      "orchestrator_enabled": true,
+      "orchestrator_mode": "token_orchestrator",
+      "feedback_header_enabled": false,
+      "rl_dispatch_mode": "passive",
+      "recompute_fallback": true,
+      "bandwidth_cap": true,
+      "cross_worker_migration": true
+    },
+    "token_orchestrator_online": {
+      "description": "Full TokenOrchestrator with rolling elapsed-time wait estimator, hybrid segment scheduling, contention control, recompute fallback, and bidirectional feedback",
+      "router_policy": "orchestrated",
+      "actions": "all",
+      "orchestrator_enabled": true,
+      "orchestrator_mode": "token_orchestrator",
+      "feedback_header_enabled": true,
+      "rl_dispatch_mode": "feedback",
+      "recompute_fallback": true,
+      "bandwidth_cap": true,
+      "cross_worker_migration": true
+    },
+    "token_orchestrator_ideal_timing": {
+      "description": "TokenOrchestrator with ground-truth tool wait timing (ideal timing reference upper bound ONLY)",
+      "router_policy": "orchestrated",
+      "actions": "all",
+      "orchestrator_enabled": true,
+      "orchestrator_mode": "token_orchestrator",
+      "ideal_timing": true,
+      "feedback_header_enabled": true,
+      "rl_dispatch_mode": "feedback",
+      "recompute_fallback": true,
+      "bandwidth_cap": true,
+      "cross_worker_migration": true
+    }
+  }
+}
