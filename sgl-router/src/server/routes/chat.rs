@@ -426,7 +426,7 @@ impl<'a> ModelRouting<'a> {
                     break;
                 }
             }
-            let workers = match self
+            let mut workers = match self
                 .select_workers(ctx, &request, &headers, &excluded)
                 .await
             {
@@ -434,6 +434,43 @@ impl<'a> ModelRouting<'a> {
                 // Every eligible worker already failed this request: report the last failure.
                 Err(error) => return failed.ok_or(error),
             };
+            // TokenOrchestrator joint routing + delayed GPU binding (`min_w(T_queue(w) + T_load(s,w))`).
+            if workers.decode.is_none() {
+                if let Some(runtime) = &ctx.orchestration {
+                    let sid =
+                        kv_context
+                            .as_ref()
+                            .map(|c| c.session_id.as_str())
+                            .or_else(|| {
+                                ctx.config.model.affinity.as_ref().and_then(|cfg| {
+                                    nonempty_header(&headers, &cfg.session_id_header)
+                                })
+                            });
+                    let gid = kv_context
+                        .as_ref()
+                        .and_then(|c| c.group_id.as_deref())
+                        .or_else(|| {
+                            ctx.config
+                                .model
+                                .sticky
+                                .as_ref()
+                                .and_then(|cfg| nonempty_header(&headers, &cfg.header_name))
+                        })
+                        .or_else(|| nonempty_header(&headers, "x-sgl-routing-key"));
+                    if let Some(better) = crate::orchestration::recommend_joint_worker(
+                        runtime,
+                        &ctx.registry,
+                        &request.model,
+                        &excluded,
+                        &workers.prefill,
+                        sid,
+                        gid,
+                        request.sequence_token_count as u64,
+                    ) {
+                        workers.prefill = better;
+                    }
+                }
+            }
             if failed.is_some() {
                 ctx.metrics.record_retry(&request.model.0);
             }
@@ -444,6 +481,7 @@ impl<'a> ModelRouting<'a> {
                 .as_ref()
                 .is_some_and(|runtime| runtime.request_prefetch_authorized(&headers));
             let selected_url = control_authorized.then(|| workers.prefill.url.clone());
+            let dispatched_worker_url = workers.prefill.url.clone();
             if let (Some(runtime), Some(context)) = (&ctx.orchestration, &kv_context) {
                 let prefetch = control_authorized
                     .then(|| request.prefetch_prefix_len())
@@ -467,6 +505,29 @@ impl<'a> ModelRouting<'a> {
                     .response
                     .headers_mut()
                     .insert("x-sgl-worker-url", value);
+            }
+            if let Some(runtime) = &ctx.orchestration {
+                let sid = kv_context.as_ref().map(|c| c.session_id.as_str());
+                if let Some(fb_header) = runtime.feedback_header(sid) {
+                    attempt.response.headers_mut().insert(
+                        HeaderName::from_static(crate::orchestration::FEEDBACK_HEADER_NAME),
+                        fb_header,
+                    );
+                }
+                if attempt.retry_excluding.is_empty() && runtime.token_orchestrator_enabled() {
+                    if let Some(context) = &kv_context {
+                        let runtime = Arc::clone(runtime);
+                        let session_id = context.session_id.clone();
+                        let tool_name = context.tool_name.clone();
+                        let group_id = context.group_id.clone();
+                        let worker_url = dispatched_worker_url;
+                        attempt.response = attempt.response.map(|body| {
+                            crate::orchestration::track_turn_completion(
+                                body, runtime, session_id, worker_url, tool_name, group_id,
+                            )
+                        });
+                    }
+                }
             }
             if attempt.retry_excluding.is_empty() {
                 return Ok(attempt.response);

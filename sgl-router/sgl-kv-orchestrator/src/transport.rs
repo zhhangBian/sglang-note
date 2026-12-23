@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Authenticated, point-to-point hint delivery. Only registered peers can receive work.
+//! Authenticated, point-to-point hint delivery and telemetry ingestion.
+//! Only registered peers can receive work or report worker telemetry.
 
 use crate::{protocol::*, OrchestrationConfig};
 use bytes::Bytes;
@@ -19,6 +20,25 @@ pub(crate) fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+pub(crate) enum TransportEvent {
+    Registered {
+        workers: Vec<String>,
+        domain: Domain,
+        capabilities: Option<ReceiverCapabilities>,
+        telemetry: Option<WorkerTelemetry>,
+    },
+    Telemetry {
+        worker_url: String,
+        pool: String,
+        telemetry: WorkerTelemetry,
+    },
+    Reply {
+        peer: Bytes,
+        id: String,
+        update: Update,
+    },
 }
 
 pub(super) struct Transport {
@@ -49,6 +69,7 @@ impl Transport {
             .map(|(reg, _)| reg)
     }
 
+    /// Select one compatible peer for `(domain, action)`, preferring Mooncake then matching worker.
     pub fn select(&self, domain: &Domain, action: Hint, worker: &str) -> Option<Bytes> {
         self.peers
             .iter()
@@ -61,11 +82,114 @@ impl Transport {
             .map(|(peer, _)| peer.clone())
     }
 
-    pub async fn receive(&mut self) -> Option<(Bytes, String, Update)> {
+    /// Select the exact peer owning `worker` for worker-scoped hints (e.g. `RECOMPUTE_ADVICE`).
+    pub fn select_exact_worker(
+        &self,
+        domain: &Domain,
+        action: Hint,
+        worker: &str,
+    ) -> Option<Bytes> {
+        self.peers
+            .iter()
+            .filter(|(_, (reg, at))| {
+                at.elapsed() < HEARTBEAT_EXPIRY
+                    && &reg.domain == domain
+                    && reg.actions.contains(&action)
+                    && reg.workers.iter().any(|url| url == worker)
+            })
+            .min_by_key(|(_, (reg, _))| reg.backend)
+            .map(|(peer, _)| peer.clone())
+    }
+
+    /// Select ALL registered peers supporting `action` inside `domain` (e.g. `scope="pool"` fan-out).
+    pub fn select_all_in_domain(&self, domain: &Domain, action: Hint) -> Vec<(Bytes, String)> {
+        self.peers
+            .iter()
+            .filter(|(_, (reg, at))| {
+                at.elapsed() < HEARTBEAT_EXPIRY
+                    && &reg.domain == domain
+                    && reg.actions.contains(&action)
+            })
+            .filter_map(|(peer, (reg, _))| {
+                reg.workers.first().map(|url| (peer.clone(), url.clone()))
+            })
+            .collect()
+    }
+
+    /// Select ALL registered peers across all domains supporting `action` (e.g. cluster `weight_update`).
+    pub fn select_all_for_action(&self, action: Hint) -> Vec<(Bytes, Domain, String)> {
+        self.peers
+            .iter()
+            .filter(|(_, (reg, at))| {
+                at.elapsed() < HEARTBEAT_EXPIRY && reg.actions.contains(&action)
+            })
+            .filter_map(|(peer, (reg, _))| {
+                reg.workers
+                    .first()
+                    .map(|url| (peer.clone(), reg.domain.clone(), url.clone()))
+            })
+            .collect()
+    }
+
+    /// Return all active worker URLs in `domain` whose peer supports `action`.
+    pub fn workers_in_domain(&self, domain: &Domain, action: Hint) -> Vec<String> {
+        let mut urls = Vec::new();
+        for (reg, at) in self.peers.values() {
+            if at.elapsed() < HEARTBEAT_EXPIRY
+                && &reg.domain == domain
+                && reg.actions.contains(&action)
+            {
+                for url in &reg.workers {
+                    if !urls.contains(url) {
+                        urls.push(url.clone());
+                    }
+                }
+            }
+        }
+        urls
+    }
+
+    /// Resolve a peer identity back to its primary worker URL and pool name.
+    pub fn peer_worker_and_pool(&self, peer: &Bytes) -> Option<(String, String)> {
+        let (reg, at) = self.peers.get(peer)?;
+        if at.elapsed() >= HEARTBEAT_EXPIRY {
+            return None;
+        }
+        Some((reg.workers.first()?.clone(), reg.domain.pool.clone()))
+    }
+
+    /// Resolve a telemetry frame's `worker_url` strictly within the authenticated peer's
+    /// registered `workers` list (rejecting mismatched/unowned worker URLs).
+    pub fn resolve_peer_worker_url(
+        &self,
+        peer: &Bytes,
+        requested_url: Option<String>,
+    ) -> Option<(String, String)> {
+        let (reg, at) = self.peers.get(peer)?;
+        if at.elapsed() >= HEARTBEAT_EXPIRY {
+            return None;
+        }
+        let worker_url = match requested_url {
+            Some(url) => {
+                if !reg.workers.iter().any(|w| w == &url) {
+                    tracing::warn!(
+                        %url,
+                        "rejecting telemetry for worker_url not owned by authenticated peer"
+                    );
+                    return None;
+                }
+                url
+            }
+            None => reg.workers.first()?.clone(),
+        };
+        Some((worker_url, reg.domain.pool.clone()))
+    }
+
+    pub async fn receive(&mut self) -> Option<TransportEvent> {
         let msg = match self.socket.recv().await {
             Ok(msg) => msg,
             Err(error) => {
-                tracing::warn!(%error,"KV receiver disconnected");
+                tracing::warn!(%error, "KV receiver disconnected");
                 return None;
             }
         };
@@ -88,10 +212,29 @@ impl Transport {
                 {
                     return None;
                 }
+                let event = TransportEvent::Registered {
+                    workers: reg.workers.clone(),
+                    domain: reg.domain.clone(),
+                    capabilities: reg.capabilities.clone(),
+                    telemetry: reg.telemetry.clone(),
+                };
                 self.peers.insert(peer, (reg, Instant::now()));
-                None
+                Some(event)
             }
-            Incoming::Reply { id, update } if !update.status.pending() => Some((peer, id, update)),
+            Incoming::Telemetry {
+                worker_url,
+                telemetry,
+            } => {
+                let (url, pool) = self.resolve_peer_worker_url(&peer, worker_url)?;
+                Some(TransportEvent::Telemetry {
+                    worker_url: url,
+                    pool,
+                    telemetry,
+                })
+            }
+            Incoming::Reply { id, update } if !update.status.pending() => {
+                Some(TransportEvent::Reply { peer, id, update })
+            }
             _ => None,
         }
     }
@@ -107,5 +250,47 @@ impl Transport {
         msg.push_back(data.into());
         self.socket.send(msg).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_peer_worker_url_rejects_unowned_worker() {
+        let mut transport = Transport::bind(&crate::runtime::test_config())
+            .await
+            .unwrap();
+        let peer = Bytes::from_static(b"peer-w0");
+        let reg = Registration {
+            backend: Backend::Linker,
+            workers: vec!["http://w0:30000".into()],
+            domain: Domain {
+                pool: "shared".into(),
+                tenant: "default".into(),
+                namespace: "model".into(),
+                layout_id: "full".into(),
+                page_size: 64,
+                windows: BTreeMap::from([("kv".into(), 0)]),
+            },
+            actions: vec![Hint::TierPolicy],
+            capabilities: None,
+            telemetry: None,
+        };
+        transport.peers.insert(peer.clone(), (reg, Instant::now()));
+
+        assert_eq!(
+            transport.resolve_peer_worker_url(&peer, None),
+            Some(("http://w0:30000".into(), "shared".into()))
+        );
+        assert_eq!(
+            transport.resolve_peer_worker_url(&peer, Some("http://w0:30000".into())),
+            Some(("http://w0:30000".into(), "shared".into()))
+        );
+        assert_eq!(
+            transport.resolve_peer_worker_url(&peer, Some("http://w1:30000".into())),
+            None
+        );
     }
 }

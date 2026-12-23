@@ -606,3 +606,630 @@ async fn expired_claim_and_delayed_receipt_are_not_reissued() {
     assert_eq!(view["operations"][0]["claim"]["state"], "expired");
     assert_eq!(receiver.actions.lock().unwrap().len(), 2);
 }
+
+struct V2Receiver {
+    task: JoinHandle<()>,
+    actions: Arc<Mutex<Vec<Value>>>,
+    tele_tx: tokio::sync::mpsc::UnboundedSender<Value>,
+}
+
+impl Drop for V2Receiver {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Fixture {
+    async fn new_v2(workers: &[&Server], extra_v2: Value) -> Self {
+        let mut cfg = config();
+        let endpoint = format!(
+            "tcp://{}",
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        );
+        let mut orch = json!({
+            "caller_id": "router",
+            "hint_endpoint": endpoint,
+            "hint_secret": "test-key",
+            "control_bearer": "secret",
+            "queue_capacity": 64,
+            "max_operations": 32,
+            "max_workers": 4,
+            "max_engine_bytes": 131072,
+            "rpc_timeout_ms": 5000,
+            "poll_ms": 10,
+            "operation_ttl_ms": 4000,
+            "limits": {
+                "max_sessions": 16,
+                "max_branches": 16,
+                "max_requests": 32,
+                "max_token_material_bytes": 65536,
+                "max_claims": 16,
+                "max_intents": 32,
+                "max_identifier_bytes": 128,
+                "max_components": 4,
+            },
+            "token_orchestrator": {
+                "enabled": true,
+                "segment_chunk_tokens": 64,
+                "system_prompt_max_tokens": 64,
+                "max_pin_ttl_ms": 15000,
+                "min_pin_ttl_ms": 1000,
+                "planner_tick_ms": 20,
+                "routing_switch_margin_ms": 200.0,
+                "bytes_per_token": 262144,
+                "default_prefill_tok_per_sec": 4000.0,
+                "default_ssd_bw_bps": 2500000000.0,
+                "default_dram_bw_bps": 25000000000.0
+            }
+        });
+        if let (Some(dst), Some(src)) = (
+            orch["token_orchestrator"].as_object_mut(),
+            extra_v2.as_object(),
+        ) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        cfg.server.orchestration = Some(serde_json::from_value(orch).unwrap());
+        let registry = Arc::new(WorkerRegistry::default());
+        for worker in workers {
+            let spec = json!({
+                "id": worker.0,
+                "url": worker.0,
+                "mode": "plain",
+                "model_ids": [MODEL],
+            });
+            registry.add(serde_json::from_value(spec).unwrap()).unwrap();
+        }
+        let index = KvEventIndex::new();
+        let policies = build_registry(&cfg, index.tree(), index.block_size_oracle()).unwrap();
+        let tokens = TokenizerRegistry::load_from_config(&cfg).unwrap().into();
+        let proxy = Proxy::new(WAIT).unwrap().into();
+        let ctx = AppContext::new(cfg, tokens, proxy, registry, policies.into())
+            .with_orchestration()
+            .await
+            .unwrap();
+        let server = serve(build_router(Arc::new(ctx))).await;
+        let client = Client::builder().timeout(WAIT).build().unwrap();
+        Self {
+            server,
+            client,
+            endpoint,
+        }
+    }
+
+    async fn v2_receiver(
+        &self,
+        worker: &Server,
+        peer_id: &'static str,
+        initial_telemetry: Value,
+    ) -> V2Receiver {
+        let mut options = SocketOptions::default();
+        let identity = peer_id.as_bytes();
+        options.peer_identity(identity.try_into().unwrap());
+        let mut socket = DealerSocket::with_options(options);
+        socket.connect(&self.endpoint).await.unwrap();
+        let registration = json!({
+            "kind": "register",
+            "workers": [worker.0],
+            "backend": "linker",
+            "actions": [
+                "prefetch", "pin", "tier_policy", "release_segment",
+                "prefetch_segment", "cancel_prefetch", "recompute_advice"
+            ],
+            "domain": {
+                "pool": "mooncake-shared",
+                "tenant": "default",
+                "namespace": "weights",
+                "layout_id": "full",
+                "page_size": 16,
+                "windows": {"kv": 0}
+            },
+            "capabilities": {
+                "ssd_prefetch": true,
+                "object_soft_pin": true,
+                "replica_desc": true,
+                "session_4519": false,
+                "max_ttl_ms": 30000,
+                "max_prefetch_concurrency": 2,
+                "max_prefetch_bps": 2147483648u64
+            },
+            "telemetry": initial_telemetry
+        });
+        socket.send(signed(identity, registration)).await.unwrap();
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let log = actions.clone();
+        let (tele_tx, mut tele_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let worker_url = worker.0.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    msg = socket.recv() => {
+                        let Ok(message) = msg else { break };
+                        let frames = message.into_vec();
+                        let body: Value = serde_json::from_slice(&frames[1]).unwrap();
+                        let key = hmac::Key::new(hmac::HMAC_SHA256, b"test-key");
+                        hmac::verify(&key, &[identity, &frames[1]].concat(), &frames[0]).unwrap();
+                        log.lock().unwrap().push(body.clone());
+                        let reply = json!({
+                            "kind": "reply",
+                            "id": body["id"],
+                            "update": {
+                                "status": "ok",
+                                "submitted": body["pages"].as_array().map_or(0, Vec::len),
+                                "affected_pages": body["pages"].as_array().map_or(0, Vec::len),
+                                "elapsed_ms": 2
+                            }
+                        });
+                        let _ = socket.send(signed(identity, reply)).await;
+                    }
+                    Some(tele) = tele_rx.recv() => {
+                        let frame = json!({
+                            "kind": "telemetry",
+                            "worker_url": worker_url,
+                            "telemetry": tele
+                        });
+                        let _ = socket.send(signed(identity, frame)).await;
+                    }
+                }
+            }
+        });
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let caps = data(
+                self.client
+                    .get(format!("{}{CAPS}", self.server.0))
+                    .bearer_auth("secret"),
+            )
+            .await;
+            if caps["owners"].as_array().unwrap().iter().any(|owner| {
+                owner["workers"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(worker.0))
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing v2 registration: {caps}");
+            sleep(Duration::from_millis(10)).await;
+        }
+        V2Receiver {
+            task,
+            actions,
+            tele_tx,
+        }
+    }
+}
+
+#[tokio::test]
+async fn token_orchestrator_v2_telemetry_recompute_feedback_and_rl_events() {
+    let engine = worker().await;
+    let fixture = Fixture::new_v2(&[&engine], json!({})).await;
+    let recv = fixture
+        .v2_receiver(
+            &engine,
+            "linker-w0",
+            json!({
+                "dram_occupancy": 0.45,
+                "t_io_queue_ewma_ms": 80.0,
+                "waiting_reqs": 0,
+                "prefill_tok_per_sec": 4000.0
+            }),
+        )
+        .await;
+
+    // 1. Inference request with extended RL kv_context (no prior task_started needed).
+    let tokens: Vec<u32> = (0..128).collect();
+    let req_body = json!({
+        "input_ids": tokens,
+        "kv_context": {
+            "session_id": "step0-traj1",
+            "incarnation": "rl-step-0",
+            "branch_id": "main",
+            "revision": 8,
+            "branch_revision": 8,
+            "request_id": "step0-traj1-t0",
+            "request_incarnation": "once",
+            "group_id": "step0-grpA",
+            "rl_step": 0,
+            "group_size": 8,
+            "tool_name": "pytest",
+            "remaining_group_trajectories": 7,
+            "weight_update_imminent": false
+        }
+    });
+    let resp = fixture
+        .post("/generate", req_body)
+        .header(AUTH, "Bearer secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let fb_raw = resp
+        .headers()
+        .get("x-kv-orchestrator-feedback")
+        .expect("feedback header must be present")
+        .to_str()
+        .unwrap();
+    let fb: Value = serde_json::from_str(fb_raw).unwrap();
+    assert!(fb["l3_congestion"].is_f64());
+    assert_eq!(fb["l3_congestion_level"], "low");
+    assert_eq!(fb["recommended_dispatch"], "normal");
+    let _: Value = resp.json().await.unwrap();
+
+    // Wait for write-time TIER_POLICY hint with bounded TTL & valid pages.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let acts = recv.actions.lock().unwrap().clone();
+        if acts.iter().any(|a| a["action"] == "tier_policy") {
+            let tp = acts.iter().find(|a| a["action"] == "tier_policy").unwrap();
+            assert!(tp["tier_policy"]["ttl_ms"].as_u64().unwrap() <= 15_000);
+            assert!(!tp["pages"].as_array().unwrap().is_empty());
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing tier_policy: {acts:?}");
+        sleep(Duration::from_millis(15)).await;
+    }
+
+    // 2. Push high L3 congestion telemetry -> triggers worker-wide RECOMPUTE_ADVICE & feedback throttle.
+    recv.tele_tx
+        .send(json!({
+            "dram_occupancy": 0.91,
+            "t_io_queue_ewma_ms": 12000.0,
+            "active_on_demand_reads": 3,
+            "prefill_tok_per_sec": 4000.0
+        }))
+        .unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let acts = recv.actions.lock().unwrap().clone();
+        if acts.iter().any(|a| a["action"] == "recompute_advice") {
+            let ra = acts
+                .iter()
+                .find(|a| a["action"] == "recompute_advice")
+                .unwrap();
+            assert_eq!(ra["recompute"]["scope"], "worker_threshold");
+            assert_eq!(ra["recompute"]["decision"], "skip_l3_read");
+            assert!(ra["recompute"]["max_recompute_tokens"].as_u64().unwrap() > 0);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing recompute_advice: {acts:?}"
+        );
+        sleep(Duration::from_millis(15)).await;
+    }
+
+    let cluster_fb = data(
+        fixture
+            .client
+            .get(format!("{}/v1/kv/cluster_feedback", fixture.server.0))
+            .bearer_auth("secret"),
+    )
+    .await;
+    assert_eq!(cluster_fb["recommended_dispatch"], "throttle");
+    assert_eq!(cluster_fb["l3_congestion_level"], "high");
+    assert!(cluster_fb["hot_prefixes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("step0-grpA")));
+
+    // 3. Pool-wide suppress_l3_write (no session_id/task required).
+    let sup = data(
+        fixture
+            .post(
+                "/v1/kv/session/events",
+                json!({
+                    "event": "suppress_l3_write",
+                    "rl_step": 0,
+                    "remaining_active_trajs": 2
+                }),
+            )
+            .bearer_auth("secret"),
+    )
+    .await;
+    assert_eq!(sup["state"], "suppress_l3_write_applied");
+
+    // 4. Early-stop session_finished WITHOUT incarnation -> resolves rl-step-0 & emits RELEASE_SEGMENT.
+    data(
+        fixture
+            .post(
+                "/v1/kv/session/events",
+                json!({
+                    "event": "session_finished",
+                    "session_id": "step0-traj1",
+                    "early_stop": true,
+                    "reason": "early_stop"
+                }),
+            )
+            .bearer_auth("secret"),
+    )
+    .await;
+
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let acts = recv.actions.lock().unwrap().clone();
+        let has_suppress = acts.iter().any(|a| {
+            a["action"] == "tier_policy"
+                && a["tier_policy"]["scope"] == "pool"
+                && a["tier_policy"]["mode"] == "suppress_l3_write"
+        });
+        let has_release = acts.iter().any(|a| {
+            a["action"] == "release_segment"
+                && a["release"]["reason"] == "early_stop"
+                && a["release"]["evict_from_store"] == true
+        });
+        if has_suppress && has_release {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing suppress_l3_write or release_segment: {acts:?}"
+        );
+        sleep(Duration::from_millis(15)).await;
+    }
+
+    // 5. Pool-wide weight_update invalidates all sessions & clears hot prefixes.
+    let wu = data(
+        fixture
+            .post(
+                "/v1/kv/session/events",
+                json!({
+                    "event": "weight_update",
+                    "rl_step": 0,
+                    "invalidate_all": true
+                }),
+            )
+            .bearer_auth("secret"),
+    )
+    .await;
+    assert_eq!(wu["state"], "weight_update_applied");
+    let post_wu_fb = data(
+        fixture
+            .client
+            .get(format!("{}/v1/kv/cluster_feedback", fixture.server.0))
+            .bearer_auth("secret"),
+    )
+    .await;
+    assert_eq!(post_wu_fb["hot_prefixes"], json!([]));
+}
+
+#[tokio::test]
+async fn token_orchestrator_v2_joint_routing_switches_from_overloaded_worker() {
+    let w0 = worker().await;
+    let w1 = worker().await;
+    let fixture = Fixture::new_v2(&[&w0, &w1], json!({})).await;
+    let r0 = fixture
+        .v2_receiver(
+            &w0,
+            "linker-w0",
+            json!({
+                "waiting_reqs": 0,
+                "t_queue_est_ms": 10.0,
+                "dram_occupancy": 0.4
+            }),
+        )
+        .await;
+    let r1 = fixture
+        .v2_receiver(
+            &w1,
+            "linker-w1",
+            json!({
+                "waiting_reqs": 0,
+                "t_queue_est_ms": 10.0,
+                "dram_occupancy": 0.4
+            }),
+        )
+        .await;
+
+    // Turn 1 establishes session on whichever worker baseline picks.
+    let tokens: Vec<u32> = (0..128).collect();
+    let resp1 = fixture
+        .post(
+            "/generate",
+            json!({
+                "input_ids": tokens,
+                "kv_context": {
+                    "session_id": "s-switch",
+                    "incarnation": "inc-1",
+                    "branch_id": "main",
+                    "revision": 1,
+                    "branch_revision": 1,
+                    "request_id": "req-1",
+                    "request_incarnation": "once"
+                }
+            }),
+        )
+        .header(AUTH, "Bearer secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let first_worker = resp1
+        .headers()
+        .get("x-sgl-worker-url")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _: Value = resp1.json().await.unwrap();
+
+    // Now overload the worker that served Turn 1 and keep the sibling idle!
+    let (busy_tx, idle_url, busy_actions) = if first_worker == w0.0 {
+        (&r0.tele_tx, w1.0.clone(), r0.actions.clone())
+    } else {
+        (&r1.tele_tx, w0.0.clone(), r1.actions.clone())
+    };
+    busy_tx
+        .send(json!({
+            "waiting_reqs": 16,
+            "t_queue_est_ms": 9500.0,
+            "dram_occupancy": 0.5
+        }))
+        .unwrap();
+
+    // Wait briefly for telemetry ingestion.
+    sleep(Duration::from_millis(60)).await;
+
+    // Turn 2 must switch cleanly to the idle worker (shared Mooncake DRAM is warm!).
+    let resp2 = fixture
+        .post(
+            "/generate",
+            json!({
+                "input_ids": (0..144).collect::<Vec<u32>>(),
+                "kv_context": {
+                    "session_id": "s-switch",
+                    "incarnation": "inc-1",
+                    "branch_id": "main",
+                    "revision": 2,
+                    "branch_revision": 2,
+                    "request_id": "req-2",
+                    "request_incarnation": "once"
+                }
+            }),
+        )
+        .header(AUTH, "Bearer secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let second_worker = resp2
+        .headers()
+        .get("x-sgl-worker-url")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _: Value = resp2.json().await.unwrap();
+    assert_eq!(second_worker, idle_url);
+
+    // Busy worker receives RELEASE_SEGMENT(reason="worker_switch").
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let acts = busy_actions.lock().unwrap().clone();
+        if acts
+            .iter()
+            .any(|a| a["action"] == "release_segment" && a["release"]["reason"] == "worker_switch")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing worker_switch release: {acts:?}"
+        );
+        sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test]
+async fn token_orchestrator_v2_rolling_prefetch_and_compaction_release() {
+    let engine = worker().await;
+    let fixture = Fixture::new_v2(
+        &[&engine],
+        json!({
+            "allow_ideal_timing": true,
+            "segment_chunk_tokens": 64,
+            "prefetch_lead_margin_ms": 3000.0
+        }),
+    )
+    .await;
+    let recv = fixture
+        .v2_receiver(
+            &engine,
+            "linker-w0",
+            json!({
+                "dram_occupancy": 0.30,
+                "t_io_queue_ewma_ms": 40.0,
+                "prefill_tok_per_sec": 1000.0
+            }),
+        )
+        .await;
+
+    let resp = fixture
+        .post(
+            "/generate",
+            json!({
+                "input_ids": (0..128).collect::<Vec<u32>>(),
+                "kv_context": {
+                    "session_id": "s-roll",
+                    "incarnation": "inc-1",
+                    "branch_id": "main",
+                    "revision": 1,
+                    "branch_revision": 1,
+                    "request_id": "req-1",
+                    "request_incarnation": "once",
+                    "ideal_tool_wait_s": 2.0,
+                    "ideal_is_final_turn": false
+                }
+            }),
+        )
+        .header(AUTH, "Bearer secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    // Consuming response body triggers TurnCompletionGuard -> starts rolling wait timer!
+    let _: Value = resp.json().await.unwrap();
+
+    // Rolling planner should admit PREFETCH_SEGMENT(target_scope="shared_dram").
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let acts = recv.actions.lock().unwrap().clone();
+        if acts.iter().any(|a| a["action"] == "prefetch_segment") {
+            let pf = acts
+                .iter()
+                .find(|a| a["action"] == "prefetch_segment")
+                .unwrap();
+            assert_eq!(pf["prefetch"]["target_scope"], "shared_dram");
+            assert_eq!(pf["prefetch"]["cancelable"], true);
+            assert!(pf["prefetch"]["byte_budget"].as_u64().unwrap() > 0);
+            assert!(!pf["pages"].as_array().unwrap().is_empty());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing prefetch_segment: {acts:?}"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    // Explicit compaction event releases superseded segment [0, 64).
+    let comp = data(
+        fixture
+            .post(
+                "/v1/kv/session/events",
+                json!({
+                    "session_id": "s-roll",
+                    "event": "compaction",
+                    "compaction_watermark_tokens": 64
+                }),
+            )
+            .bearer_auth("secret"),
+    )
+    .await;
+    assert_eq!(comp["state"], "compaction_recorded");
+
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let acts = recv.actions.lock().unwrap().clone();
+        if acts
+            .iter()
+            .any(|a| a["action"] == "release_segment" && a["release"]["reason"] == "compacted")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing compacted release: {acts:?}"
+        );
+        sleep(Duration::from_millis(15)).await;
+    }
+}

@@ -22,7 +22,7 @@ pub(super) fn validate(request: &Request) -> Result<(), ControlError> {
         || request
             .input_ids
             .as_ref()
-            .is_some_and(|ids| ids.len() > MAX_SCOPE_TOKENS)
+            .is_some_and(|ids| ids.len() > MAX_SESSION_TOKENS)
     {
         return Err(ControlError::InvalidPayload(
             "invalid duration, revision or token count".into(),

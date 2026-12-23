@@ -318,6 +318,10 @@ pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize)
             get(crate::server::routes::kv_control::capabilities),
         )
         .route(
+            "/v1/kv/cluster_feedback",
+            get(crate::server::routes::kv_control::cluster_feedback),
+        )
+        .route(
             "/v1/kv/control",
             post(crate::server::routes::kv_control::control).layer(DefaultBodyLimit::max(1 << 20)),
         )

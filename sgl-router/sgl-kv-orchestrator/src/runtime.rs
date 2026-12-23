@@ -6,24 +6,26 @@
 mod control;
 mod delivery;
 mod lifecycle;
+mod orchestrator;
 
 use crate::{
-    ingress::{ControlError, Message, Route},
+    ingress::{ControlError, KvContext, Message, Route, SharedRuntimeView},
     models::SessionIdentity,
     policy,
     protocol::*,
     session_index::{Association, RequestIdentity, SessionIndex},
-    transport::{now_ms, Transport},
+    transport::{now_ms, Transport, TransportEvent},
     OrchestrationConfig,
 };
 use bytes::Bytes;
+use orchestrator::OrchestratorV2;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -48,6 +50,8 @@ pub(crate) struct Actor {
     last_seen: BTreeMap<SessionIdentity, Instant>,
     retired: BTreeMap<SessionIdentity, Instant>,
     memberships: BTreeMap<(SessionIdentity, Domain), String>,
+    shared: Arc<RwLock<SharedRuntimeView>>,
+    v2: OrchestratorV2,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -209,6 +213,11 @@ impl Job {
             Hint::Attach => "attach",
             Hint::Close => "close",
             Hint::Inspect => "inspect",
+            Hint::TierPolicy => "tier_policy",
+            Hint::ReleaseSegment => "release_segment",
+            Hint::PrefetchSegment => "prefetch_segment",
+            Hint::CancelPrefetch => "cancel_prefetch",
+            Hint::RecomputeAdvice => "recompute_advice",
         };
         json!({
             "worker_url": self.worker,
@@ -251,9 +260,16 @@ impl Actor {
         config: OrchestrationConfig,
         workers: Box<dyn Fn() -> Vec<String> + Send>,
         dropped: Arc<AtomicU64>,
+        shared: Arc<RwLock<SharedRuntimeView>>,
     ) -> anyhow::Result<Self> {
+        let max_tokens = if config.token_orchestrator.enabled {
+            config.token_orchestrator.max_session_tokens
+        } else {
+            MAX_SCOPE_TOKENS
+        };
+        let v2 = OrchestratorV2::new(&config);
         Ok(Self {
-            index: SessionIndex::new(config.limits.clone()),
+            index: SessionIndex::with_max_tokens(config.limits.clone(), max_tokens),
             transport: Transport::bind(&config).await?,
             config,
             workers,
@@ -268,6 +284,8 @@ impl Actor {
             operations: BTreeMap::new(),
             events: BTreeMap::new(),
             backoff: BTreeMap::new(),
+            shared,
+            v2,
         })
     }
 
@@ -286,15 +304,50 @@ impl Actor {
                             tracing::debug!(?error, "skipping KV route observation");
                         }
                     }
-                },
-                response = self.transport.receive() => {
-                    if let Some((peer, id, update)) = response {
-                        self.complete(peer, id, update);
+                    Some(Message::TurnFinished(done)) => {
+                        self.on_turn_finished_v2(done);
                     }
                 },
-                _ = tick.tick() => self.reap(),
+                event = self.transport.receive() => {
+                    match event {
+                        Some(TransportEvent::Registered {
+                            workers,
+                            domain,
+                            capabilities,
+                            telemetry: Some(tele),
+                        }) => {
+                            if let Some(worker) = workers.first() {
+                                self.handle_telemetry(
+                                    worker.clone(),
+                                    domain.pool.clone(),
+                                    tele,
+                                    capabilities,
+                                );
+                            }
+                        }
+                        Some(TransportEvent::Registered { .. }) => {}
+                        Some(TransportEvent::Telemetry {
+                            worker_url,
+                            pool,
+                            telemetry,
+                        }) => {
+                            self.handle_telemetry(worker_url, pool, telemetry, None);
+                        }
+                        Some(TransportEvent::Reply { peer, id, update }) => {
+                            if !self.complete_v2(&peer, &id, &update) {
+                                self.complete(peer, id, update);
+                            }
+                        }
+                        None => {}
+                    }
+                },
+                _ = tick.tick() => {
+                    self.reap();
+                    self.rolling_planner_tick();
+                }
             }
             self.dispatch().await;
+            self.dispatch_v2().await;
         }
     }
 

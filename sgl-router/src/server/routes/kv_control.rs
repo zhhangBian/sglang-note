@@ -78,3 +78,21 @@ pub async fn events(
 pub async fn capabilities(State(ctx): State<Arc<AppContext>>, headers: HeaderMap) -> Response {
     call(ctx, headers, json!({}), Some(ControlKind::Capabilities)).await
 }
+
+pub async fn cluster_feedback(State(ctx): State<Arc<AppContext>>, headers: HeaderMap) -> Response {
+    let Some(runtime) = &ctx.orchestration else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"success": false, "error": {"code": "disabled"}})),
+        )
+            .into_response();
+    };
+    if !runtime.authorized(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"success": false, "error": {"code": "unauthorized"}})),
+        )
+            .into_response();
+    }
+    Json(json!({"success": true, "data": runtime.cluster_feedback()})).into_response()
+}

@@ -115,6 +115,13 @@ impl Actor {
                 max_objects: self.config.max_prefetch_objects,
                 pages: &job.pages,
                 deadlines: self.deadlines(&key, job),
+                segment_id: None,
+                token_range: None,
+                tier_policy: None,
+                release: None,
+                prefetch: None,
+                cancel_token: None,
+                recompute: None,
             };
             let result = tokio::time::timeout(
                 remaining.min(Duration::from_millis(self.config.poll_ms)),
@@ -178,6 +185,11 @@ impl Actor {
     }
 
     pub(super) fn complete(&mut self, peer: Bytes, id: String, update: Update) {
+        if let Some(tele) = &update.telemetry {
+            if let Some((worker_url, pool)) = self.transport.peer_worker_and_pool(&peer) {
+                self.handle_telemetry(worker_url, pool, tele.clone(), None);
+            }
+        }
         let Some((key, index)) = self.operations.iter().find_map(|(key, op)| {
             op.jobs
                 .iter()

@@ -72,6 +72,23 @@ impl Actor {
         let task = context.task(&self.config.caller_id);
         let domain = self.domain(&worker)?;
         let request = context.request();
+        if self.config.token_orchestrator.enabled && self.index.session_revision(&task).is_none() {
+            let parent = context
+                .fork_parent_session_id
+                .as_deref()
+                .and_then(|pid| self.index.active_incarnation(&self.config.caller_id, pid));
+            let _ = self.index.start_session(task.clone(), parent, 0);
+            self.last_seen.insert(task.clone(), at);
+        }
+        self.on_route_v2(
+            &task,
+            &context,
+            &worker,
+            &domain,
+            &tokens,
+            salt.as_deref(),
+            at,
+        );
         self.observe(
             Association {
                 session: task.clone(),
@@ -90,6 +107,16 @@ impl Actor {
         let Some(end) = prefetch_end.filter(|_| at.elapsed() < self.ttl()) else {
             return Ok(());
         };
+        // When TokenOrchestrator v2 is enabled and the receiver speaks v2 `prefetch_segment`,
+        // avoid redundant blind legacy request-arrival prefetching under L3 congestion.
+        if self.config.token_orchestrator.enabled
+            && self
+                .transport
+                .select(&domain, Hint::PrefetchSegment, &worker)
+                .is_some()
+        {
+            return Ok(());
+        }
         let command = Request {
             worker_url: Some(worker.clone()),
             action: Some(Action::Prefetch),
@@ -149,7 +176,16 @@ impl Actor {
         }
     }
 
-    fn end_sessions(&mut self, ended: &[SessionIdentity]) -> Vec<Value> {
+    pub(super) fn end_sessions(&mut self, ended: &[SessionIdentity]) -> Vec<Value> {
+        self.end_sessions_with_reason(ended, false)
+    }
+
+    pub(super) fn end_sessions_with_reason(
+        &mut self,
+        ended: &[SessionIdentity],
+        early_stop: bool,
+    ) -> Vec<Value> {
+        self.on_sessions_ended_v2(ended, early_stop);
         let mut intents = Vec::new();
         for ((owner, id), intent) in &mut self.operations {
             if ended.contains(owner) && !intent.settled() {
@@ -209,6 +245,42 @@ impl Actor {
         intents
     }
 
+    pub(super) fn pool_event(&mut self, request: Request) -> Result<Value> {
+        let now = Instant::now();
+        match request.event.ok_or("event required")? {
+            SessionEvent::SuppressL3Write => {
+                let ttl_ms = request
+                    .ttl_ms
+                    .or_else(|| request.ttl_seconds.map(|s| (s * 1000.0).ceil() as u64))
+                    .unwrap_or(self.config.token_orchestrator.max_pin_ttl_ms);
+                let reason = request
+                    .reason
+                    .as_deref()
+                    .unwrap_or("rl_step_drain_suppress_l3");
+                let scope = request.scope.as_deref().unwrap_or("pool");
+                self.trigger_suppress_l3_write(ttl_ms, reason, now);
+                Ok(json!({
+                    "state": "suppress_l3_write_applied",
+                    "scope": scope,
+                    "rl_step": request.rl_step,
+                    "remaining_active_trajs": request.remaining_active_trajs,
+                    "ttl_ms": ttl_ms.clamp(
+                        self.config.token_orchestrator.min_pin_ttl_ms,
+                        self.config.token_orchestrator.max_pin_ttl_ms
+                    ),
+                }))
+            }
+            SessionEvent::WeightUpdate => {
+                let mut res = self.handle_weight_update_v2(request.invalidate_all);
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("rl_step".into(), json!(request.rl_step));
+                }
+                Ok(res)
+            }
+            _ => Err("task required".into()),
+        }
+    }
+
     pub(super) fn event(
         &mut self,
         key: &Key,
@@ -223,9 +295,22 @@ impl Actor {
             .unwrap_or_else(|| current.map_or(0, |rev| rev + 1));
         let result = match event {
             SessionEvent::TaskStarted => {
-                let parent = request.parent.map(|p| self.identity(p));
+                let parent = request.parent.map(|p| self.identity(p)).or_else(|| {
+                    request
+                        .fork_parent_session_id
+                        .as_deref()
+                        .and_then(|pid| self.index.active_incarnation(&self.config.caller_id, pid))
+                });
                 self.index.start_session(task.clone(), parent, revision)?;
                 self.last_seen.insert(task.clone(), Instant::now());
+                if let Some(gid) = request.group_id.as_deref() {
+                    if let Some(sess) = self.v2.sessions.get_mut(&task.session_id) {
+                        sess.group_id = Some(gid.to_owned());
+                        if let Some(sz) = request.group_size {
+                            sess.rl_group_remaining = Some(sz);
+                        }
+                    }
+                }
                 json!({"state": "active", "lifecycle": "explicit"})
             }
             SessionEvent::RequestObserved => {
@@ -258,6 +343,8 @@ impl Actor {
                 json!({"state": "request_unbound", "task_state": "active"})
             }
             SessionEvent::TaskFinished | SessionEvent::TaskCancelled => {
+                let early_stop =
+                    request.early_stop || request.reason.as_deref() == Some("early_stop");
                 let ended = self.index.finish(task, revision, request.cascade)?;
                 let mut claims = BTreeSet::new();
                 for ((owner, _), intent) in &self.operations {
@@ -273,7 +360,7 @@ impl Actor {
                     .into_iter()
                     .map(|(owner, id)| json!({"task": owner, "claim_id": id}))
                     .collect();
-                let intents = self.end_sessions(&ended);
+                let intents = self.end_sessions_with_reason(&ended, early_stop);
                 json!({
                     "state": "cleanup_requested",
                     "tasks": ended,
@@ -282,12 +369,68 @@ impl Actor {
                     "quiescent": intents.is_empty()
                 })
             }
+            SessionEvent::Compaction => {
+                let watermark = request
+                    .compaction_watermark_tokens
+                    .ok_or("compaction_watermark_tokens required")?;
+                self.on_compaction_v2(task, watermark);
+                self.last_seen.insert(task.clone(), Instant::now());
+                json!({
+                    "state": "compaction_recorded",
+                    "compaction_watermark_tokens": watermark,
+                })
+            }
+            SessionEvent::SuppressL3Write => {
+                let ttl_ms = request
+                    .ttl_ms
+                    .or_else(|| request.ttl_seconds.map(|s| (s * 1000.0).ceil() as u64))
+                    .unwrap_or(self.config.token_orchestrator.max_pin_ttl_ms);
+                let reason = request
+                    .reason
+                    .as_deref()
+                    .unwrap_or("rl_step_drain_suppress_l3");
+                self.trigger_suppress_l3_write(ttl_ms, reason, Instant::now());
+                json!({
+                    "state": "suppress_l3_write_applied",
+                    "ttl_ms": ttl_ms,
+                })
+            }
+            SessionEvent::WeightUpdate => self.handle_weight_update_v2(request.invalidate_all),
             SessionEvent::Prepare
             | SessionEvent::Resume
             | SessionEvent::ToolWait
             | SessionEvent::RequestStarted => {
                 if revision <= current.ok_or("task_started required")? || revision >= MAX_INTEGER {
                     return Err("stale lifecycle revision".into());
+                }
+                if self.config.token_orchestrator.enabled && event == SessionEvent::ToolWait {
+                    if let Some(sess) = self.v2.sessions.get_mut(&task.session_id) {
+                        sess.waiting_since = Some(Instant::now());
+                        sess.last_turn_finished_at = Some(Instant::now());
+                        if request.tool_name.is_some() {
+                            sess.tool_name = request.tool_name.clone();
+                        }
+                        if request.ideal_tool_wait_s.is_some() {
+                            sess.ideal_tool_wait_s = request.ideal_tool_wait_s;
+                        }
+                        if request.ideal_is_final_turn.is_some() {
+                            sess.ideal_is_final_turn = request.ideal_is_final_turn;
+                        }
+                    }
+                    // If the receiver only speaks v2 `tier_policy`/`prefetch_segment` (no #4519 `session_pin`),
+                    // advance revision cleanly without failing with `no compatible session receiver`.
+                    if self
+                        .transport
+                        .select_all_for_action(Hint::SessionPin)
+                        .is_empty()
+                        && !self
+                            .transport
+                            .select_all_for_action(Hint::TierPolicy)
+                            .is_empty()
+                    {
+                        self.index.advance_revision(task, revision)?;
+                        return Ok(json!({"state": "tool_wait_recorded"}));
+                    }
                 }
                 let hint = match event {
                     SessionEvent::ToolWait => Some(Hint::SessionPin),

@@ -117,6 +117,7 @@ struct Session {
 
 pub struct SessionIndex {
     limits: SessionLimits,
+    max_scope_tokens: usize,
     sessions: BTreeMap<SessionIdentity, Session>,
     usage: IndexUsage,
 }
@@ -151,11 +152,27 @@ pub(crate) fn storage_pages(tokens: &[u32], page: usize, salt: Option<&str>) -> 
 
 impl SessionIndex {
     pub fn new(limits: SessionLimits) -> Self {
+        Self::with_max_tokens(limits, MAX_SCOPE_TOKENS)
+    }
+
+    pub fn with_max_tokens(limits: SessionLimits, max_scope_tokens: usize) -> Self {
         Self {
             limits,
+            max_scope_tokens: max_scope_tokens.max(MAX_SCOPE_TOKENS),
             sessions: BTreeMap::new(),
             usage: IndexUsage::default(),
         }
+    }
+
+    pub fn active_incarnation(&self, caller_id: &str, session_id: &str) -> Option<SessionIdentity> {
+        self.sessions
+            .keys()
+            .find(|id| id.caller_id == caller_id && id.session_id == session_id)
+            .cloned()
+    }
+
+    pub fn all_sessions(&self) -> Vec<SessionIdentity> {
+        self.sessions.keys().cloned().collect()
     }
 
     pub fn usage(&self) -> IndexUsage {
@@ -278,7 +295,7 @@ impl SessionIndex {
         }
         self.check_compatibility(&association.compatibility)?;
         let page = association.compatibility.page_size as usize;
-        let end = association.tokens.len().min(MAX_SCOPE_TOKENS) / page * page;
+        let end = association.tokens.len().min(self.max_scope_tokens) / page * page;
         if end == 0 || association.original_end < association.tokens.len() as u64 {
             return Err(IndexError::InvalidPrefix);
         }

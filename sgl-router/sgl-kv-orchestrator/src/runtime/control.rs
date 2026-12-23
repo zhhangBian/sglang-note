@@ -38,6 +38,18 @@ impl Actor {
             "caller_id": self.config.caller_id,
             "owners": owners,
             "feedback": self.feedback,
+            "token_orchestrator": {
+                "enabled": self.config.token_orchestrator.enabled,
+                "metrics": self.v2.metrics,
+                "active_sessions": self.v2.sessions.len(),
+                "unique_segments": self.v2.prefixes.unique_segment_count(),
+                "telemetry_totals": {
+                    "recompute_fallback_tokens": self.v2.telemetry.total_recompute_fallback_tokens,
+                    "suppressed_l3_write_bytes": self.v2.telemetry.total_suppressed_l3_write_bytes,
+                    "prefetch_submitted_bytes": self.v2.telemetry.total_prefetch_submitted_bytes,
+                    "linker_ssd_stall_ms": self.v2.telemetry.total_linker_ssd_stall_ms,
+                }
+            },
             "dropped_route_events": self.dropped.load(Ordering::Relaxed),
             "index": self.index.usage(),
             "active": self.operations.values().filter(|intent| !intent.settled()).count()
@@ -53,16 +65,47 @@ impl Actor {
         if matches!(kind, ControlKind::Capabilities | ControlKind::Feedback) {
             return Ok(self.capabilities());
         }
+        if kind == ControlKind::ClusterFeedback {
+            let snap = crate::feedback::FeedbackSnapshot::build(
+                &self.v2.telemetry,
+                &self.config.token_orchestrator,
+                Instant::now(),
+            );
+            return serde_json::to_value(snap.feedback)
+                .map_err(|e| ControlError::InvalidPayload(e.to_string()));
+        }
+        // Pool-wide RL Rollout lifecycle events do not require a per-session task identity.
+        if kind == ControlKind::SessionEvent
+            && matches!(
+                request.event,
+                Some(SessionEvent::SuppressL3Write | SessionEvent::WeightUpdate)
+            )
+            && request.task.is_none()
+            && request.session_id.is_none()
+        {
+            return self.pool_event(request);
+        }
         let simple = request.task.is_none() && request.incarnation.is_none();
         let task = match request.task.take() {
             Some(task) => self.identity(task),
-            None => self.identity(Task {
-                session_id: request.session_id.take().ok_or("task required")?,
-                incarnation: request
-                    .incarnation
-                    .take()
-                    .unwrap_or_else(|| "default".into()),
-            }),
+            None => {
+                let sid = request.session_id.take().ok_or("task required")?;
+                match request.incarnation.take() {
+                    Some(inc) => self.identity(Task {
+                        session_id: sid,
+                        incarnation: inc,
+                    }),
+                    None => self
+                        .index
+                        .active_incarnation(&self.config.caller_id, &sid)
+                        .unwrap_or_else(|| {
+                            self.identity(Task {
+                                session_id: sid,
+                                incarnation: "default".into(),
+                            })
+                        }),
+                }
+            }
         };
         let id = if kind == ControlKind::SessionEvent {
             request.event_id.take()

@@ -14,19 +14,21 @@ pub const MAX_INTEGER: u64 = (1 << 53) - 1;
 pub(crate) const MAX_TIME_MS: u64 = 86_400_000;
 pub(crate) const MAX_TTL_SECONDS: f64 = 31_536_000.0;
 pub(crate) const MAX_SCOPE_TOKENS: usize = 65_536;
+pub(crate) const MAX_SESSION_TOKENS: usize = 524_288;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlKind {
     Capabilities,
     Feedback,
+    ClusterFeedback,
     Query,
     Cancel,
     Submit,
     SessionEvent,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SessionEvent {
     TaskStarted,
@@ -39,6 +41,10 @@ pub(crate) enum SessionEvent {
     Resume,
     ToolWait,
     RequestStarted,
+    #[serde(alias = "session_compacted")]
+    Compaction,
+    SuppressL3Write,
+    WeightUpdate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +162,24 @@ pub(crate) struct Request {
     pub location: Option<Location>,
     pub source: Option<Location>,
     pub destination: Option<Location>,
+    // TokenOrchestrator additive lifecycle & RL rollout fields.
+    pub group_id: Option<String>,
+    pub rl_step: Option<u64>,
+    pub group_size: Option<u32>,
+    pub tool_name: Option<String>,
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub early_stop: bool,
+    pub compaction_watermark_tokens: Option<u64>,
+    pub fork_parent_session_id: Option<String>,
+    pub remaining_active_trajs: Option<u32>,
+    #[serde(default)]
+    pub invalidate_all: bool,
+    pub scope: Option<String>,
+    #[serde(alias = "oracle_tool_wait_s")]
+    pub ideal_tool_wait_s: Option<f64>,
+    #[serde(alias = "oracle_is_final_turn")]
+    pub ideal_is_final_turn: Option<bool>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -217,6 +241,12 @@ pub(crate) enum Hint {
     Unpin,
     Close,
     Inspect,
+    // TokenOrchestrator v2 additive Hint primitives.
+    TierPolicy,
+    ReleaseSegment,
+    PrefetchSegment,
+    CancelPrefetch,
+    RecomputeAdvice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,13 +255,17 @@ pub(crate) enum Status {
     Queued,
     Running,
     Submitted,
+    #[serde(alias = "ok")]
     Completed,
     Partial,
     Missing,
     Deferred,
     Unsupported,
     Failed,
+    #[serde(alias = "canceled")]
     Cancelled,
+    Expired,
+    Skipped,
     Unknown,
 }
 
@@ -239,6 +273,194 @@ impl Status {
     pub fn pending(self) -> bool {
         matches!(self, Self::Queued | Self::Running)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TierScope {
+    Segment,
+    Session,
+    Pool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TierMode {
+    PreferDram,
+    Normal,
+    DeprioritizeL2,
+    SuppressL3Write,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TierPolicyPayload {
+    pub scope: TierScope,
+    pub mode: TierMode,
+    pub priority_score: f32,
+    pub ttl_ms: u64,
+    pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseReason {
+    Finished,
+    Compacted,
+    EarlyStop,
+    BranchDead,
+    WorkerSwitch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasePayload {
+    pub reason: ReleaseReason,
+    #[serde(default = "default_true")]
+    pub cancel_inflight_prefetch: bool,
+    #[serde(default)]
+    pub evict_from_store: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefetchPriorityClass {
+    OnDemand,
+    High,
+    Normal,
+    Background,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefetchTargetScope {
+    SharedDram,
+    WorkerLocal,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrefetchPayload {
+    pub priority_class: PrefetchPriorityClass,
+    pub priority_score: f32,
+    pub byte_budget: u64,
+    pub cancelable: bool,
+    pub cancel_token: String,
+    pub target_scope: PrefetchTargetScope,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecomputeScope {
+    Segment,
+    WorkerThreshold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecomputeDecision {
+    SkipL3Read,
+    AllowL3Read,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecomputeAdvicePayload {
+    pub scope: RecomputeScope,
+    pub decision: RecomputeDecision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_recompute_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dram_only_from_token: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub t_io_queue_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_tok_per_sec: Option<f64>,
+    pub ttl_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiverCapabilities {
+    #[serde(default)]
+    pub ssd_prefetch: bool,
+    #[serde(default)]
+    pub object_soft_pin: bool,
+    #[serde(default)]
+    pub replica_desc: bool,
+    #[serde(default)]
+    pub session_4519: bool,
+    #[serde(default)]
+    pub max_ttl_ms: u64,
+    #[serde(default)]
+    pub max_prefetch_concurrency: usize,
+    #[serde(default)]
+    pub max_prefetch_bps: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkerTelemetry {
+    #[serde(default)]
+    pub ts_ms: u64,
+    #[serde(default)]
+    pub window_ms: u64,
+    #[serde(default)]
+    pub waiting_reqs: u64,
+    #[serde(default)]
+    pub running_reqs: u64,
+    #[serde(default)]
+    pub waiting_tokens: u64,
+    #[serde(default)]
+    pub t_queue_est_ms: f64,
+    #[serde(default)]
+    pub gpu_kv_usage_ratio: Option<f64>,
+    #[serde(default)]
+    pub prefill_tok_per_sec: Option<f64>,
+    #[serde(default)]
+    pub dram_used_bytes: u64,
+    #[serde(default)]
+    pub dram_capacity_bytes: u64,
+    #[serde(default)]
+    pub dram_occupancy: f64,
+    #[serde(default)]
+    pub dram_eviction_bytes_delta: u64,
+    #[serde(default)]
+    pub dram_eviction_rate_bps: f64,
+    #[serde(default)]
+    pub t_io_queue_ewma_ms: f64,
+    #[serde(default)]
+    pub t_io_queue_p95_ms: f64,
+    #[serde(default)]
+    pub linker_ssd_stall_ms_delta: u64,
+    #[serde(default)]
+    pub active_on_demand_reads: u64,
+    #[serde(default)]
+    pub inflight_load_bytes: u64,
+    #[serde(default)]
+    pub inflight_prefetch_ops: u64,
+    #[serde(default)]
+    pub inflight_prefetch_bytes: u64,
+    #[serde(default)]
+    pub local_load_bw_bps: f64,
+    #[serde(default)]
+    pub offload_throughput_bps: f64,
+    #[serde(default)]
+    pub offload_bytes_delta: u64,
+    #[serde(default)]
+    pub offload_duration_ms_delta: u64,
+    #[serde(default)]
+    pub suppressed_l3_write_bytes_delta: u64,
+    #[serde(default)]
+    pub prefetch_submitted_bytes_delta: u64,
+    #[serde(default)]
+    pub prefetch_canceled_ops_delta: u64,
+    #[serde(default)]
+    pub prefetch_expired_ops_delta: u64,
+    #[serde(default)]
+    pub recompute_fallback_count_delta: u64,
+    #[serde(default)]
+    pub recompute_fallback_tokens_delta: u64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -289,6 +511,10 @@ pub(crate) struct Registration {
     pub workers: Vec<String>,
     pub domain: Domain,
     pub actions: Vec<Hint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ReceiverCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<WorkerTelemetry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -300,6 +526,20 @@ pub(crate) struct Update {
     #[serde(default)]
     pub missing: u64,
     pub pinned: Option<bool>,
+    #[serde(default)]
+    pub submitted_bytes: u64,
+    #[serde(default)]
+    pub skipped_dram_pages: u64,
+    #[serde(default)]
+    pub skipped_budget_pages: u64,
+    #[serde(default)]
+    pub non_retractable_bytes: u64,
+    #[serde(default)]
+    pub affected_pages: u64,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<WorkerTelemetry>,
 }
 
 impl Update {
@@ -310,6 +550,13 @@ impl Update {
             submitted: 0,
             missing: 0,
             pinned: None,
+            submitted_bytes: 0,
+            skipped_dram_pages: 0,
+            skipped_budget_pages: 0,
+            non_retractable_bytes: 0,
+            affected_pages: 0,
+            elapsed_ms: 0,
+            telemetry: None,
         }
     }
 }
@@ -318,7 +565,15 @@ impl Update {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Incoming {
     Register(Registration),
-    Reply { id: String, update: Update },
+    Telemetry {
+        #[serde(default)]
+        worker_url: Option<String>,
+        telemetry: WorkerTelemetry,
+    },
+    Reply {
+        id: String,
+        update: Update,
+    },
 }
 
 #[derive(Serialize)]
@@ -333,6 +588,20 @@ pub(crate) struct Delivery<'a> {
     /// Per-component deadlines aligned with the component's page range.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub deadlines: BTreeMap<String, Vec<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_range: Option<[u64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier_policy: Option<&'a TierPolicyPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<&'a ReleasePayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<&'a PrefetchPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recompute: Option<&'a RecomputeAdvicePayload>,
 }
 
 #[derive(Serialize)]
