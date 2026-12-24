@@ -34,9 +34,12 @@ const MAX_TRACKED_GROUPS: usize = 1024;
 /// Maximum time an L1-hot Tier-0 request waits for its exact L1-hot worker before spilling
 /// to an eligible sibling worker.
 const L1_AFFINITY_HOLD_MS: f64 = 2_000.0;
-/// Minimum spacing between one-at-a-time aged cold admissions on the same worker so
+/// Minimum spacing between one-at-a-time soft-aged cold admissions on the same worker so
 /// multiple cold waiters crossing `dispatch_aging_deadline_ms` never flood L1 at once.
 const AGED_COLD_PACING_MS: u64 = 15_000;
+/// Minimum spacing between one-at-a-time hard-aged Tail SLA rescues on the same worker
+/// once a waiter crosses `dispatch_hard_aging_deadline_ms` (`85s`).
+const HARD_AGED_PACING_MS: u64 = 8_000;
 
 /// Locality tier used by the Router Priority Queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -83,6 +86,7 @@ pub struct DispatchGateMetrics {
     pub l2_warm_grants: u64,
     pub l3_cold_grants: u64,
     pub aged_promotions: u64,
+    pub hard_aged_promotions: u64,
     pub work_conserving_grants: u64,
     pub lookahead_triggers: u64,
     pub canceled_waiters: u64,
@@ -97,6 +101,7 @@ struct WorkerGateState {
     dispatched_tokens_total: u64,
     dispatched_turns_total: u64,
     last_aged_cold_grant_at: Option<Instant>,
+    last_hard_aged_grant_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -359,8 +364,25 @@ impl GateState {
             .count()
     }
 
+    fn hard_aged_pacing_ok(
+        &self,
+        worker_url: &str,
+        config: &TokenOrchestratorConfig,
+        now: Instant,
+    ) -> bool {
+        let hard_deadline = config
+            .dispatch_hard_aging_deadline_ms
+            .max(config.dispatch_aging_deadline_ms)
+            .max(100);
+        let pacing_ms = HARD_AGED_PACING_MS.min(hard_deadline / 2);
+        self.workers
+            .get(worker_url)
+            .and_then(|w| w.last_hard_aged_grant_at)
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(pacing_ms))
+    }
+
     /// Evaluate whether `worker_url` can admit a request right now.
-    /// Returns `Some((used_aged_promotion, used_work_conserving))` if admissible.
+    /// Returns `Some((used_aged_promotion, used_work_conserving, used_hard_aged))` if admissible.
     #[allow(clippy::too_many_arguments)]
     fn can_admit_on_worker(
         &self,
@@ -368,19 +390,21 @@ impl GateState {
         tier: LocalityTier,
         in_cohort: bool,
         is_oldest_aged_cold: bool,
+        is_oldest_hard_aged: bool,
+        yield_for_hard_aged: bool,
         tokens: u64,
         is_exact_l1_worker: bool,
         telemetry: &ClusterTelemetry,
         config: &TokenOrchestratorConfig,
         now: Instant,
-    ) -> Option<(bool, bool)> {
+    ) -> Option<(bool, bool, bool)> {
         let ws = self.workers.get(worker_url);
         let active_reqs = ws.map_or(0, |w| w.active_reqs);
         let active_tokens = ws.map_or(0, |w| w.active_tokens);
 
         // Rule 1: Idle worker ALWAYS admits immediately (progress guarantee).
         if active_reqs == 0 {
-            return Some((false, true));
+            return Some((false, true, false));
         }
 
         let snap = telemetry.worker(worker_url).filter(|w| w.is_fresh(now));
@@ -393,7 +417,12 @@ impl GateState {
 
         // Rule 2: Active Cohort Members (returning turns / active L1-hot RL siblings) bypass
         // cold-cohort gating so they hit GPU L1/L2 immediately and finish rapidly.
+        // Yield slots at or above `base_cap` while a ready hard-aged waiter is queued on this
+        // worker so a continuous L1Hot stream cannot starve the Tail SLA rescue past 85s.
         if in_cohort || tier == LocalityTier::L1Hot {
+            if yield_for_hard_aged && active_reqs >= base_cap {
+                return None;
+            }
             if tier == LocalityTier::L1Hot {
                 // Exact L1-hot worker reuses ~95% of existing KV blocks in-place and only needs
                 // tiny delta allocation, so allow up to 0.94 GPU KV utilization before waiting.
@@ -403,7 +432,7 @@ impl GateState {
                     && (is_exact_l1_worker
                         || active_tokens.saturating_add(tokens) <= ((l1_cap as f64) * 1.15) as u64)
                 {
-                    return Some((false, false));
+                    return Some((false, false, false));
                 }
                 return None;
             }
@@ -413,7 +442,7 @@ impl GateState {
                 && offloads_in_flight < 12
                 && active_tokens.saturating_add(tokens) <= ((l1_cap as f64) * 0.95) as u64
             {
-                return Some((false, false));
+                return Some((false, false, false));
             }
             return None;
         }
@@ -431,7 +460,7 @@ impl GateState {
             && gpu_kv_usage < 0.85
             && active_tokens.saturating_add(tokens) <= l1_cap
         {
-            return Some((false, true));
+            return Some((false, true, false));
         }
 
         // 3b. Denning Working-Set Cohort headroom: admit new session into W's cohort only if
@@ -445,10 +474,22 @@ impl GateState {
             && active_reqs.saturating_add(sleeping) <= base_cap
             && cohort_tokens.saturating_add(tokens) <= cohort_budget
         {
-            return Some((false, false));
+            return Some((false, false, false));
         }
 
-        // 3c. One-at-a-time anti-starvation: admit ONLY the single oldest non-cohort waiter
+        // 3c. Hard-Aging Tail SLA Guard: admit ONLY the SINGLE oldest non-cohort waiter past
+        //     `dispatch_hard_aging_deadline_ms` (`85s`), preempting even L1Hot up to
+        //     `active_reqs < base_cap + 1` and `gpu_kv_usage < 0.92`, paced strictly 1 every 8s
+        //     per worker so p95/p99 TTFT stays bounded without collapsing the L1 cohort.
+        if is_oldest_hard_aged
+            && active_reqs < base_cap.saturating_add(1)
+            && gpu_kv_usage < 0.92
+            && self.hard_aged_pacing_ok(worker_url, config, now)
+        {
+            return Some((true, false, true));
+        }
+
+        // 3d. Soft one-at-a-time anti-starvation: admit ONLY the single oldest non-cohort waiter
         //     past `dispatch_aging_deadline_ms`, strictly bounded by `active_reqs < base_cap`
         //     and `gpu_kv_usage < 0.85` and paced (15s/worker) so aged rotations NEVER push
         //     the concurrent working set past the GPU L1 cliff.
@@ -460,7 +501,7 @@ impl GateState {
                     )
             });
             if pacing_ok {
-                return Some((true, false));
+                return Some((true, false, false));
             }
         }
 
@@ -478,11 +519,13 @@ impl GateState {
         in_cohort: bool,
         wait_ms: f64,
         is_oldest_aged_cold: bool,
+        is_oldest_hard_aged: bool,
+        ready_hard_aged_candidates: Option<&[String]>,
         tokens: u64,
         telemetry: &ClusterTelemetry,
         config: &TokenOrchestratorConfig,
         now: Instant,
-    ) -> Option<(String, bool, bool)> {
+    ) -> Option<(String, bool, bool, bool)> {
         if candidates.is_empty() {
             return None;
         }
@@ -498,6 +541,11 @@ impl GateState {
                     )
                 })
                 .unwrap_or((0, 0.0))
+        };
+        let yields_on = |w: &str| -> bool {
+            !is_oldest_hard_aged
+                && ready_hard_aged_candidates.is_some_and(|cands| cands.iter().any(|c| c == w))
+                && self.hard_aged_pacing_ok(w, config, now)
         };
 
         // Strongly prefer the exact L1-hot worker for Tier-0 turns unless live telemetry proves
@@ -517,18 +565,20 @@ impl GateState {
                             other_q_ms + config.routing_switch_margin_ms.max(500.0) < pref_q_ms
                         });
                     if !pref_overloaded_vs_sibling {
-                        if let Some((aged, wc)) = self.can_admit_on_worker(
+                        if let Some((aged, wc, hard_aged)) = self.can_admit_on_worker(
                             pref,
                             tier,
                             in_cohort,
                             is_oldest_aged_cold,
+                            is_oldest_hard_aged,
+                            yields_on(pref),
                             tokens,
                             true,
                             telemetry,
                             config,
                             now,
                         ) {
-                            return Some((pref.to_owned(), aged, wc));
+                            return Some((pref.to_owned(), aged, wc, hard_aged));
                         }
                         // Briefly hold up to L1_AFFINITY_HOLD_MS for the exact L1-hot worker.
                         if wait_ms < L1_AFFINITY_HOLD_MS {
@@ -545,11 +595,13 @@ impl GateState {
             .iter()
             .filter_map(|w| {
                 let is_l1 = tier == LocalityTier::L1Hot && preferred_l1_worker == Some(w.as_str());
-                let (aged, wc) = self.can_admit_on_worker(
+                let (aged, wc, hard_aged) = self.can_admit_on_worker(
                     w,
                     tier,
                     in_cohort,
                     is_oldest_aged_cold,
+                    is_oldest_hard_aged,
+                    yields_on(w),
                     tokens,
                     is_l1,
                     telemetry,
@@ -574,10 +626,11 @@ impl GateState {
                     w.clone(),
                     aged,
                     wc,
+                    hard_aged,
                 ))
             })
             .min_by_key(|item| item.0)
-            .map(|(_, url, aged, wc)| (url, aged, wc))
+            .map(|(_, url, aged, wc, hard_aged)| (url, aged, wc, hard_aged))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -590,6 +643,7 @@ impl GateState {
         tier: LocalityTier,
         aged_out: bool,
         work_conserving: bool,
+        hard_aged: bool,
         queued: bool,
         now: Instant,
     ) {
@@ -612,6 +666,9 @@ impl GateState {
         ws.dispatched_turns_total = ws.dispatched_turns_total.saturating_add(1);
         if aged_out {
             ws.last_aged_cold_grant_at = Some(now);
+        }
+        if hard_aged {
+            ws.last_hard_aged_grant_at = Some(now);
         }
         let disp_total = ws.dispatched_tokens_total;
 
@@ -677,6 +734,9 @@ impl GateState {
         if aged_out {
             self.metrics.aged_promotions += 1;
         }
+        if hard_aged {
+            self.metrics.hard_aged_promotions += 1;
+        }
         if work_conserving {
             self.metrics.work_conserving_grants += 1;
         }
@@ -707,24 +767,36 @@ impl GateState {
     }
 
     /// Priority score for a queued waiter (lower score dispatches FIRST).
+    /// Returns `(score, wait_ms, soft_aged, hard_aged)`.
     fn waiter_priority_score(
         waiter: &QueuedWaiter,
         config: &TokenOrchestratorConfig,
         now: Instant,
-    ) -> (f64, f64, bool) {
+    ) -> (f64, f64, bool, bool) {
         let wait_ms = now
             .saturating_duration_since(waiter.enqueued_at)
             .as_secs_f64()
             * 1000.0;
         let deadline = config.dispatch_aging_deadline_ms.max(100) as f64;
-        let aged_out = !waiter.in_cohort && wait_ms >= deadline;
-        let base_penalty = match waiter.base_tier {
-            LocalityTier::L1Hot => 0.0,
-            LocalityTier::L2Warm if waiter.in_cohort => (deadline * 0.25).max(1.0),
-            LocalityTier::L2Warm => (deadline * 0.60).max(1.0),
-            LocalityTier::L3Cold => deadline,
+        let hard_deadline = config
+            .dispatch_hard_aging_deadline_ms
+            .max(config.dispatch_aging_deadline_ms)
+            .max(100) as f64;
+        let soft_aged = !waiter.in_cohort && wait_ms >= deadline;
+        let hard_aged = !waiter.in_cohort && wait_ms >= hard_deadline;
+        let score = if hard_aged {
+            // Strict top priority over even L1Hot arrivals once hard-aging SLA deadline hits.
+            -1_000_000.0 - wait_ms
+        } else {
+            let base_penalty = match waiter.base_tier {
+                LocalityTier::L1Hot => 0.0,
+                LocalityTier::L2Warm if waiter.in_cohort => (deadline * 0.25).max(1.0),
+                LocalityTier::L2Warm => (deadline * 0.60).max(1.0),
+                LocalityTier::L3Cold => deadline,
+            };
+            base_penalty - wait_ms
         };
-        (base_penalty - wait_ms, wait_ms, aged_out)
+        (score, wait_ms, soft_aged, hard_aged)
     }
 
     /// Grant available slots to queued waiters in strict cache-resident + one-at-a-time aged order.
@@ -742,32 +814,45 @@ impl GateState {
             if self.waiters.is_empty() {
                 break;
             }
-            // Identify the SINGLE oldest non-cohort waiter that crossed `dispatch_aging_deadline_ms`
-            // so anti-starvation admits strictly one-at-a-time instead of flooding L1.
+            // Identify the SINGLE oldest soft-aged waiter (`>= dispatch_aging_deadline_ms`) AND
+            // the SINGLE oldest hard-aged waiter (`>= dispatch_hard_aging_deadline_ms`).
             let oldest_aged_cold_id: Option<u64> = self
                 .waiters
                 .iter()
                 .filter_map(|w| {
-                    let (_, _, aged) = Self::waiter_priority_score(w, config, now);
-                    aged.then_some((w.enqueued_at, w.id))
+                    let (_, _, soft_aged, _) = Self::waiter_priority_score(w, config, now);
+                    soft_aged.then_some((w.enqueued_at, w.id))
                 })
                 .min()
                 .map(|(_, id)| id);
+            let oldest_hard_aged_id: Option<u64> = self
+                .waiters
+                .iter()
+                .filter_map(|w| {
+                    let (_, _, _, hard_aged) = Self::waiter_priority_score(w, config, now);
+                    hard_aged.then_some((w.enqueued_at, w.id))
+                })
+                .min()
+                .map(|(_, id)| id);
+            let ready_hard_aged_cands: Option<Vec<String>> = oldest_hard_aged_id
+                .and_then(|hid| self.waiters.iter().find(|w| w.id == hid))
+                .map(|w| w.candidates.clone());
 
-            let mut order: Vec<(usize, f64, f64, bool, u64)> = self
+            let mut order: Vec<(usize, f64, f64, bool, bool, u64)> = self
                 .waiters
                 .iter()
                 .enumerate()
                 .map(|(idx, w)| {
-                    let (score, wait_ms, _) = Self::waiter_priority_score(w, config, now);
+                    let (score, wait_ms, _, _) = Self::waiter_priority_score(w, config, now);
                     let is_oldest_aged = oldest_aged_cold_id == Some(w.id);
-                    (idx, score, wait_ms, is_oldest_aged, w.id)
+                    let is_oldest_hard = oldest_hard_aged_id == Some(w.id);
+                    (idx, score, wait_ms, is_oldest_aged, is_oldest_hard, w.id)
                 })
                 .collect();
-            order.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.4.cmp(&b.4)));
+            order.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.5.cmp(&b.5)));
 
             let mut granted_any = false;
-            for (idx, _score, wait_ms, is_oldest_aged, _id) in order {
+            for (idx, _score, wait_ms, is_oldest_aged, is_oldest_hard, _id) in order {
                 let chosen = {
                     let w = &self.waiters[idx];
                     self.pick_admissible_worker(
@@ -778,13 +863,15 @@ impl GateState {
                         w.in_cohort,
                         wait_ms,
                         is_oldest_aged,
+                        is_oldest_hard,
+                        ready_hard_aged_cands.as_deref(),
                         w.tokens,
                         telemetry,
                         config,
                         now,
                     )
                 };
-                if let Some((worker_url, aged_used, wc_used)) = chosen {
+                if let Some((worker_url, aged_used, wc_used, hard_aged_used)) = chosen {
                     let mut w = self.waiters.remove(idx).expect("valid waiter index");
                     if let Some(tx) = w.grant_tx.take() {
                         if tx.send(worker_url.clone()).is_ok() {
@@ -796,6 +883,7 @@ impl GateState {
                                 w.base_tier,
                                 aged_used,
                                 wc_used,
+                                hard_aged_used,
                                 true,
                                 now,
                             );
@@ -821,7 +909,7 @@ impl GateState {
                 .iter()
                 .enumerate()
                 .map(|(idx, w)| {
-                    let (score, _, _) = Self::waiter_priority_score(w, config, now);
+                    let (score, _, _, _) = Self::waiter_priority_score(w, config, now);
                     (idx, score, w.id)
                 })
                 .collect();
@@ -918,24 +1006,28 @@ impl DispatchGate {
             };
             let outranks_queue = st.waiters.is_empty()
                 || st.waiters.iter().all(|w| {
-                    let (w_score, _, _) = GateState::waiter_priority_score(w, &self.config, now);
+                    let (w_score, _, _, _) = GateState::waiter_priority_score(w, &self.config, now);
                     my_base < w_score
                 });
 
             if outranks_queue {
-                if let Some((worker_url, aged_used, wc_used)) = st.pick_admissible_worker(
-                    &req.candidates,
-                    &req.baseline_worker,
-                    pref_l1.as_deref(),
-                    tier,
-                    in_cohort,
-                    0.0,
-                    false,
-                    req.sequence_tokens,
-                    &tele,
-                    &self.config,
-                    now,
-                ) {
+                if let Some((worker_url, aged_used, wc_used, hard_aged_used)) = st
+                    .pick_admissible_worker(
+                        &req.candidates,
+                        &req.baseline_worker,
+                        pref_l1.as_deref(),
+                        tier,
+                        in_cohort,
+                        0.0,
+                        false,
+                        false,
+                        None,
+                        req.sequence_tokens,
+                        &tele,
+                        &self.config,
+                        now,
+                    )
+                {
                     st.record_grant(
                         &worker_url,
                         &req.session_key,
@@ -944,6 +1036,7 @@ impl DispatchGate {
                         tier,
                         aged_used,
                         wc_used,
+                        hard_aged_used,
                         false,
                         now,
                     );
@@ -1364,5 +1457,106 @@ mod tests {
         let k3 = zero_hint_prefix_session_key(&(1..129).collect::<Vec<u32>>());
         assert_eq!(k1, k2);
         assert_ne!(k1, k3);
+    }
+
+    #[tokio::test]
+    async fn hard_aged_cold_waiter_preempts_l1_hot_stream_one_at_a_time() {
+        let cfg = TokenOrchestratorConfig {
+            enabled: true,
+            dispatch_gate_enabled: true,
+            dispatch_max_active_per_worker: 2,
+            dispatch_aging_deadline_ms: 80,
+            dispatch_hard_aging_deadline_ms: 140,
+            dispatch_cohort_idle_timeout_ms: 45_000,
+            dispatch_l1_sleeping_grace_ms: 4_000,
+            dispatch_l1_token_window: 262_144,
+            ..Default::default()
+        };
+        let tele = Arc::new(RwLock::new(ClusterTelemetry::new()));
+        let gate = Arc::new(DispatchGate::new(cfg, Arc::clone(&tele), None));
+
+        // 1. Establish `s-hot` inside the active L1 cohort on w0.
+        let p_hot0 = gate
+            .acquire(req("s-hot", &["http://w0"], 65_536))
+            .await
+            .unwrap();
+        drop(p_hot0);
+
+        // 2. Fill base_cap (2 active slots) and raise GPU KV to 0.87 (blocks normal cold <0.80,
+        //    work-conserving <0.85, AND soft-aged <0.85; allows ONLY hard-aged <0.92 & L1Hot <0.94).
+        let p1 = gate
+            .acquire(req("s1", &["http://w0"], 80_000))
+            .await
+            .unwrap();
+        let p2 = gate
+            .acquire(req("s2", &["http://w0"], 80_000))
+            .await
+            .unwrap();
+        {
+            let mut t = tele.write().unwrap();
+            t.update_worker(
+                "http://w0",
+                "pool",
+                WorkerTelemetry {
+                    dram_occupancy: 0.80,
+                    gpu_kv_usage_ratio: Some(0.87),
+                    gpu_kv_total_tokens: Some(262_144),
+                    ..Default::default()
+                },
+                None,
+                Instant::now(),
+            );
+        }
+
+        // 3. Queue two cold waiters; wait past hard-aging deadline (140ms).
+        let g_c1 = Arc::clone(&gate);
+        let h_c1 = tokio::spawn(async move {
+            g_c1.acquire(req("s-hard-1", &["http://w0"], 65_536))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let g_c2 = Arc::clone(&gate);
+        let h_c2 = tokio::spawn(async move {
+            g_c2.acquire(req("s-hard-2", &["http://w0"], 65_536))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // 4. Returning L1Hot arrival MUST NOT bypass `s-hard-1`: instead `s-hard-1` (SINGLE oldest
+        //    hard-aged waiter) preempts immediately at active_reqs == base_cap (2 < base_cap+1=3),
+        //    while `s-hard-2` stays strictly gated behind pacing so L1Hot resumes right after!
+        let p_hot1 = tokio::time::timeout(
+            Duration::from_millis(200),
+            gate.acquire(req("s-hot", &["http://w0"], 70_000)),
+        )
+        .await
+        .expect("L1Hot resumes once the single hard-aged waiter is paced")
+        .unwrap();
+        let p_c1 = tokio::time::timeout(Duration::from_millis(150), h_c1)
+            .await
+            .expect("single oldest hard-aged cold waiter must preempt at base_cap")
+            .unwrap();
+        assert_eq!(p_c1.worker_url(), "http://w0");
+        assert_eq!(gate.metrics().hard_aged_promotions, 1);
+        assert_eq!(
+            gate.metrics().current_queued,
+            1,
+            "second cold waiter must stay paced behind L1 cohort"
+        );
+
+        // Drain all active permits so s-hard-2 finishes cleanly.
+        drop(p_hot1);
+        drop(p_c1);
+        drop(p1);
+        drop(p2);
+        let p_c2 = tokio::time::timeout(Duration::from_millis(200), h_c2)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(p_c2);
+        assert_eq!(gate.metrics().total_active, 0);
+        assert_eq!(gate.metrics().current_queued, 0);
     }
 }
