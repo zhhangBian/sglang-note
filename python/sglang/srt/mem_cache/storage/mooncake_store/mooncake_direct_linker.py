@@ -408,11 +408,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     )
             engine_sampler = sample_inprocess_sglang_gauges
         dram_capacity = int(getattr(self.storage.config, "global_segment_size", 0) or 0)
+        raw_kv_size = getattr(params.token_to_kv_pool_allocator, "size", None)
+        if not isinstance(raw_kv_size, int) or raw_kv_size <= 0:
+            raw_kv_size = getattr(kvcache, "size", 0)
+        gpu_kv_total_tokens = (
+            raw_kv_size if isinstance(raw_kv_size, int) and raw_kv_size > 0 else 0
+        )
         self.telemetry = LinkerTelemetryCollector(
             master_scraper=master_scraper,
             engine_gauge_sampler=engine_sampler,
             layer_done_counter=self.layer_done_counter,
             dram_capacity_bytes=dram_capacity,
+            default_gpu_kv_total_tokens=gpu_kv_total_tokens,
         )
         if hint_cfg is not None:
             if "est_object_bytes" not in hint_cfg and self._est_page_bytes > 0:

@@ -46,6 +46,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_HEARTBEAT_INTERVAL_S = 1.0
 DEFAULT_TELEMETRY_INTERVAL_MS = 500
 DEFAULT_MAX_WIRE_BYTES = 8 * 1024 * 1024
+DEFAULT_REMOVE_CHUNK_KEYS = 256
+DEFAULT_MAX_PENDING_REMOVE_BATCHES = 64
 _EPOCH_MS_THRESHOLD = 1_000_000_000_000  # Distinguish Unix epoch ms vs relative ms
 
 
@@ -367,7 +369,35 @@ class LinkerHintReceiver:
             clock=self._clock,
         )
 
+        self._remove_chunk_keys = max(
+            1, int(self.config.get("remove_chunk_keys", DEFAULT_REMOVE_CHUNK_KEYS))
+        )
+        self._max_pending_remove_batches = max(
+            1,
+            int(
+                self.config.get(
+                    "max_pending_remove_batches",
+                    DEFAULT_MAX_PENDING_REMOVE_BATCHES,
+                )
+            ),
+        )
+        self._remove_queue: queue.Queue[list[str] | None] = queue.Queue(
+            maxsize=self._max_pending_remove_batches
+        )
+        self._remove_stats_lock = threading.Lock()
+        self._remove_stats: dict[str, int] = {
+            "enqueued_batches": 0,
+            "enqueued_keys": 0,
+            "dropped_batches": 0,
+            "dropped_keys": 0,
+            "completed_batches": 0,
+            "completed_chunks": 0,
+            "completed_keys": 0,
+            "failed_chunks": 0,
+        }
+
         self._stop = threading.Event()
+        self._remove_thread: threading.Thread | None = None
         self._thread: threading.Thread | None = None
 
     def _prefetch_exist_batch(self, keys: list[str]) -> list[int]:
@@ -416,6 +446,12 @@ class LinkerHintReceiver:
             return
         self._stop.clear()
         self.prefetch_scheduler.start()
+        self._remove_thread = threading.Thread(
+            target=self._remove_worker_loop,
+            name="tokencache-hint-remover",
+            daemon=True,
+        )
+        self._remove_thread.start()
         self._thread = threading.Thread(
             target=self._run,
             name="tokencache-hint-receiver",
@@ -437,8 +473,85 @@ class LinkerHintReceiver:
         if self._thread is not None:
             self._thread.join(timeout=timeout_s)
             self._thread = None
+        if self._remove_thread is not None:
+            try:
+                self._remove_queue.put_nowait(None)
+            except queue.Full:
+                pass
+            self._remove_thread.join(timeout=timeout_s)
+            self._remove_thread = None
         if self._broadcaster is not None:
             self._broadcaster.close()
+        stats = self.get_remove_stats()
+        if stats["enqueued_batches"] > 0 or stats["dropped_batches"] > 0:
+            logger.info("LinkerHintReceiver async remove stats: %s", stats)
+
+    def get_remove_stats(self) -> dict[str, int]:
+        with self._remove_stats_lock:
+            return dict(self._remove_stats)
+
+    def _enqueue_async_remove(self, obj_keys: list[str]) -> bool:
+        if not obj_keys:
+            return False
+        if self._remove_thread is None or not self._remove_thread.is_alive():
+            with self._remove_stats_lock:
+                self._remove_stats["enqueued_batches"] += 1
+                self._remove_stats["enqueued_keys"] += len(obj_keys)
+            self._execute_chunked_remove(obj_keys)
+            return True
+        try:
+            self._remove_queue.put_nowait(obj_keys)
+        except queue.Full:
+            with self._remove_stats_lock:
+                self._remove_stats["dropped_batches"] += 1
+                self._remove_stats["dropped_keys"] += len(obj_keys)
+            logger.warning(
+                "Async remove queue full (%d batches); dropping %d keys",
+                self._max_pending_remove_batches,
+                len(obj_keys),
+            )
+            return False
+        with self._remove_stats_lock:
+            self._remove_stats["enqueued_batches"] += 1
+            self._remove_stats["enqueued_keys"] += len(obj_keys)
+        return True
+
+    def _remove_worker_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                obj_keys = self._remove_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if obj_keys is None:
+                return
+            self._execute_chunked_remove(obj_keys)
+
+    def _execute_chunked_remove(self, obj_keys: list[str]) -> None:
+        chunk_size = self._remove_chunk_keys
+        completed_chunks = 0
+        completed_keys = 0
+        failed_chunks = 0
+        for start in range(0, len(obj_keys), chunk_size):
+            if self._stop.is_set():
+                break
+            chunk = obj_keys[start : start + chunk_size]
+            try:
+                # Non-forced remove safely respects active read leases.
+                self.store.batch_remove(chunk, False)
+                completed_chunks += 1
+                completed_keys += len(chunk)
+            except Exception:
+                failed_chunks += 1
+                logger.debug(
+                    "batch_remove chunk (%d keys) on release_segment failed",
+                    len(chunk),
+                    exc_info=True,
+                )
+        with self._remove_stats_lock:
+            self._remove_stats["completed_batches"] += 1
+            self._remove_stats["completed_chunks"] += completed_chunks
+            self._remove_stats["completed_keys"] += completed_keys
+            self._remove_stats["failed_chunks"] += failed_chunks
 
     def _send_json(self, sock: Any, obj: dict[str, Any]) -> None:
         import zmq
@@ -806,13 +919,13 @@ class LinkerHintReceiver:
             if hasattr(self.store, "batch_update_soft_pin"):
                 self._apply_existing_object_pin(released_pages, 0)
             if evict_from_store and hasattr(self.store, "batch_remove"):
-                obj_keys = [k for _, k in expand_layout_keys(self.layout, released_pages)]
+                obj_keys = [
+                    k for _, k in expand_layout_keys(self.layout, released_pages)
+                ]
                 if obj_keys:
-                    try:
-                        # Non-forced remove safely respects active read leases.
-                        self.store.batch_remove(obj_keys, False)
-                    except Exception:
-                        logger.debug("batch_remove on release_segment failed", exc_info=True)
+                    # Offload chunked batch_remove off the ZMQ DEALER receive loop
+                    # so large session evictions never stall heartbeats or prefetches.
+                    self._enqueue_async_remove(obj_keys)
 
         if op_id:
             self._enqueue_reply(

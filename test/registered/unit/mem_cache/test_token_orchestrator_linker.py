@@ -1093,6 +1093,10 @@ class TestZmqWireProtocolAndTelemetry(unittest.TestCase):
             upd = _wait_reply("op-rel")
             self.assertEqual(upd["status"], "completed")
             self.assertFalse(policy_table.has_active_tier_policies)
+            # Async chunked batch_remove completes on the background remover thread.
+            deadline = time.monotonic() + 2.0
+            while not storage.removed_keys and time.monotonic() < deadline:
+                time.sleep(0.01)
             self.assertEqual(len(storage.removed_keys), 1)
             self.assertEqual(storage.removed_keys[0], ([f"model_{h0}_tp0_k"], False))
 
@@ -1844,6 +1848,316 @@ master_evicted_size_bytes_mem 386027758592
             idx_none = linker_empty.start_layer_wise_loading()
         self.assertEqual(idx_none, -1)
         self.assertEqual(events, [])
+
+    def test_async_chunked_batch_remove_nonblocking_and_bounded(self):
+        import zmq
+
+        ctx = zmq.Context()
+        router = ctx.socket(zmq.ROUTER)
+        router.setsockopt(zmq.LINGER, 0)
+        router.bind("tcp://127.0.0.1:0")
+        endpoint = router.getsockopt_string(zmq.LAST_ENDPOINT)
+
+        secret = "async-remove-secret"
+        secret_b = secret.encode()
+        layout = {
+            "page_size": 64,
+            "key_prefix": "model_",
+            "pools": [
+                {
+                    "pool": "kv",
+                    "suffixes": ["_tp0_k", "_tp1_k"],
+                    "trailing_pages": 0,
+                }
+            ],
+        }
+        config = {
+            "endpoint": endpoint,
+            "secret": secret,
+            "pool": "shared-pool",
+            "namespace": "Qwen3-32B",
+            "workers": ["http://127.0.0.1:30001"],
+            "heartbeat_interval_s": 5.0,
+            "telemetry_interval_ms": 5000,
+            "remove_chunk_keys": 256,
+            "max_pending_remove_batches": 2,
+        }
+
+        storage = _MockMooncakeStoreWrapper()
+        remove_chunks: list[tuple[list[str], bool]] = []
+        gate = threading.Event()
+        chunk_started = threading.Event()
+        all_chunks_done = threading.Event()
+
+        def _slow_batch_remove(keys, force=False):
+            chunk_started.set()
+            gate.wait(timeout=2.0)
+            remove_chunks.append((list(keys), force))
+            if sum(len(c) for c, _ in remove_chunks) >= 600:
+                all_chunks_done.set()
+            return [0] * len(keys)
+
+        storage.store.batch_remove = _slow_batch_remove
+
+        policy_table = BoundedPolicyTable(max_ttl_ms=15_000)
+        telemetry = LinkerTelemetryCollector()
+        receiver = LinkerHintReceiver(
+            storage=storage,
+            config=config,
+            layout=layout,
+            tenant_id="default",
+            policy_table=policy_table,
+            telemetry=telemetry,
+        )
+        receiver.start()
+
+        def _recv_router(timeout_ms: int = 2000):
+            if router.poll(timeout_ms) == 0:
+                raise TimeoutError("timed out waiting for ZMQ frame")
+            peer, sig, payload = router.recv_multipart()
+            self.assertTrue(verify_frame(secret_b, peer, sig, payload))
+            return peer, json.loads(payload)
+
+        def _send_router(peer: bytes, body: dict):
+            payload = json.dumps(body, separators=(",", ":")).encode()
+            sig = sign_frame(secret_b, peer, payload)
+            router.send_multipart([peer, sig, payload])
+
+        def _wait_reply(want_id: str, timeout_s: float = 2.0):
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                _, msg = _recv_router(timeout_ms=500)
+                if msg.get("kind") == "reply" and msg.get("id") == want_id:
+                    return msg["update"]
+            raise AssertionError(f"Missing reply for {want_id}")
+
+        try:
+            peer, reg = _recv_router()
+            # 300 pages * 2 TP shards = 600 keys -> 3 chunks (256 + 256 + 88).
+            pages = [_page_hash(1000 + i) for i in range(300)]
+            t0 = time.monotonic()
+            _send_router(
+                peer,
+                {
+                    "id": "op-big-rel",
+                    "domain": reg["domain"],
+                    "session_id": "s-big",
+                    "segment_id": "seg-big",
+                    "action": "release_segment",
+                    "deadline_ms": 5000,
+                    "max_objects": 0,
+                    "pages": pages,
+                    "release": {
+                        "reason": "finished",
+                        "cancel_inflight_prefetch": True,
+                        "evict_from_store": True,
+                    },
+                },
+            )
+            upd = _wait_reply("op-big-rel")
+            ack_elapsed = time.monotonic() - t0
+            # ZMQ ACK must return immediately even while batch_remove is blocked on gate!
+            self.assertEqual(upd["status"], "completed")
+            self.assertEqual(upd["affected_pages"], 300)
+            self.assertLess(ack_elapsed, 0.25)
+            self.assertTrue(chunk_started.wait(timeout=2.0))
+
+            # Bounded backlog test: 1 active + 2 queued = ok, 4th batch drops cleanly without blocking.
+            small_pages = [_page_hash(2000)]
+            for idx in range(3):
+                _send_router(
+                    peer,
+                    {
+                        "id": f"op-fill-{idx}",
+                        "domain": reg["domain"],
+                        "session_id": f"s-fill-{idx}",
+                        "segment_id": f"seg-fill-{idx}",
+                        "action": "release_segment",
+                        "deadline_ms": 5000,
+                        "max_objects": 0,
+                        "pages": small_pages,
+                        "release": {
+                            "reason": "compacted",
+                            "cancel_inflight_prefetch": True,
+                            "evict_from_store": True,
+                        },
+                    },
+                )
+                self.assertEqual(_wait_reply(f"op-fill-{idx}")["status"], "completed")
+
+            # Release gate and wait for all 600 keys from op-big-rel to execute in 256-key chunks.
+            gate.set()
+            self.assertTrue(all_chunks_done.wait(timeout=3.0))
+            self.assertEqual([len(c) for c, _ in remove_chunks[:3]], [256, 256, 88])
+            self.assertTrue(all(force is False for _, force in remove_chunks))
+
+            stats = receiver.get_remove_stats()
+            self.assertEqual(stats["enqueued_batches"], 3)
+            self.assertEqual(stats["dropped_batches"], 1)
+            self.assertEqual(stats["dropped_keys"], 2)
+        finally:
+            gate.set()
+            receiver.close()
+            router.close(linger=0)
+            ctx.term()
+
+    def test_additive_gpu_kv_and_l1_hit_ratio_telemetry(self):
+        from sglang.srt.mem_cache.storage.mooncake_store.token_orchestrator_policy import (
+            sample_inprocess_sglang_gauges,
+        )
+
+        # 1. Verify default_gpu_kv_total_tokens seeds REGISTER before Prometheus ticks,
+        #    and optional fields omit cleanly when gauges are absent.
+        clock = _FakeClock()
+        tel_seed = LinkerTelemetryCollector(
+            clock=clock, default_gpu_kv_total_tokens=260_864
+        )
+        s0 = tel_seed.snapshot_and_reset_deltas()
+        self.assertEqual(s0["gpu_kv_total_tokens"], 260_864)
+        self.assertIsInstance(s0["gpu_kv_total_tokens"], int)
+        self.assertNotIn("gpu_kv_evictable_tokens", s0)
+        self.assertNotIn("gpu_l1_hit_ratio", s0)
+        self.assertNotIn("linker_offloads_in_flight", s0)
+
+        # 2. Verify live Prometheus gauges compute exact total, evictable, offloads_in_flight,
+        #    and windowed EWMA gpu_l1_hit_ratio (device_hit / all modes).
+        samples = iter(
+            [
+                {
+                    "sglang:num_queue_reqs": 2.0,
+                    "sglang:num_running_reqs": 3.0,
+                    "sglang:token_usage": 0.40,
+                    "sglang:kv_used_tokens": 100_000.0,
+                    "sglang:kv_evictable_tokens": 120_000.0,
+                    "sglang:kv_available_tokens": 40_864.0,
+                    "sglang:linker_offloads_in_flight": 5.0,
+                    "sglang:prefill_device_hit_tokens_total": 0.0,
+                    "sglang:prefill_host_hit_tokens_total": 0.0,
+                    "sglang:prefill_storage_hit_tokens_total": 0.0,
+                    "sglang:prefill_input_tokens_total": 0.0,
+                },
+                # Window 2: 6,000 device_hit + 2,000 storage_hit + 2,000 input -> 0.60 hit ratio!
+                {
+                    "sglang:num_queue_reqs": 1.0,
+                    "sglang:num_running_reqs": 4.0,
+                    "sglang:token_usage": 0.50,
+                    "sglang:kv_used_tokens": 130_000.0,
+                    "sglang:kv_evictable_tokens": 90_000.0,
+                    "sglang:kv_available_tokens": 40_864.0,
+                    "sglang:linker_offloads_in_flight": 12.0,
+                    "sglang:prefill_device_hit_tokens_total": 6_000.0,
+                    "sglang:prefill_host_hit_tokens_total": 0.0,
+                    "sglang:prefill_storage_hit_tokens_total": 2_000.0,
+                    "sglang:prefill_input_tokens_total": 2_000.0,
+                },
+                # Window 3: no new prefill tokens -> retains 0.60 EWMA; evictable hits 0 cleanly.
+                {
+                    "sglang:num_queue_reqs": 0.0,
+                    "sglang:num_running_reqs": 4.0,
+                    "sglang:token_usage": 0.85,
+                    "sglang:kv_used_tokens": 221_734.0,
+                    "sglang:kv_evictable_tokens": 0.0,
+                    "sglang:kv_available_tokens": 39_130.0,
+                    "sglang:linker_offloads_in_flight": 0.0,
+                    "sglang:prefill_device_hit_tokens_total": 6_000.0,
+                    "sglang:prefill_host_hit_tokens_total": 0.0,
+                    "sglang:prefill_storage_hit_tokens_total": 2_000.0,
+                    "sglang:prefill_input_tokens_total": 2_000.0,
+                },
+                # Window 4: 8,000 device_hit + 2,000 input -> inst=0.80 -> EWMA=0.6*0.6 + 0.4*0.8 = 0.68.
+                {
+                    "sglang:num_queue_reqs": 0.0,
+                    "sglang:num_running_reqs": 2.0,
+                    "sglang:token_usage": 0.30,
+                    "sglang:kv_used_tokens": 78_259.0,
+                    "sglang:kv_evictable_tokens": 140_000.0,
+                    "sglang:kv_available_tokens": 42_605.0,
+                    "sglang:linker_offloads_in_flight": 3.0,
+                    "sglang:prefill_device_hit_tokens_total": 14_000.0,
+                    "sglang:prefill_host_hit_tokens_total": 0.0,
+                    "sglang:prefill_storage_hit_tokens_total": 2_000.0,
+                    "sglang:prefill_input_tokens_total": 4_000.0,
+                },
+            ]
+        )
+        tel = LinkerTelemetryCollector(
+            clock=clock,
+            engine_gauge_sampler=lambda: next(samples),
+            default_gpu_kv_total_tokens=100_000,
+        )
+        clock.advance(0.5)
+        w1 = tel.snapshot_and_reset_deltas()
+        self.assertEqual(w1["gpu_kv_total_tokens"], 260_864)
+        self.assertEqual(w1["gpu_kv_evictable_tokens"], 120_000)
+        self.assertEqual(w1["linker_offloads_in_flight"], 5)
+        self.assertNotIn("gpu_l1_hit_ratio", w1)
+
+        clock.advance(0.5)
+        w2 = tel.snapshot_and_reset_deltas()
+        self.assertEqual(w2["gpu_kv_total_tokens"], 260_864)
+        self.assertEqual(w2["gpu_kv_evictable_tokens"], 90_000)
+        self.assertEqual(w2["linker_offloads_in_flight"], 12)
+        self.assertAlmostEqual(w2["gpu_l1_hit_ratio"], 0.6, places=4)
+
+        clock.advance(0.5)
+        w3 = tel.snapshot_and_reset_deltas()
+        self.assertEqual(w3["gpu_kv_evictable_tokens"], 0)
+        self.assertEqual(w3["linker_offloads_in_flight"], 0)
+        self.assertAlmostEqual(w3["gpu_l1_hit_ratio"], 0.6, places=4)
+
+        clock.advance(0.5)
+        w4 = tel.snapshot_and_reset_deltas()
+        self.assertAlmostEqual(w4["gpu_l1_hit_ratio"], 0.68, places=4)
+        for u64_field in (
+            "gpu_kv_total_tokens",
+            "gpu_kv_evictable_tokens",
+            "linker_offloads_in_flight",
+        ):
+            self.assertIsInstance(w4[u64_field], int)
+            self.assertNotIsInstance(w4[u64_field], bool)
+
+        # 3. Smoke-test sample_inprocess_sglang_gauges() against real prometheus_client REGISTRY.
+        try:
+            from prometheus_client import REGISTRY, Counter, Gauge
+        except ImportError:
+            return
+        g_used = Gauge("sglang:kv_used_tokens", "test", ["tp_rank"], registry=REGISTRY)
+        g_evict = Gauge(
+            "sglang:kv_evictable_tokens", "test", ["tp_rank"], registry=REGISTRY
+        )
+        g_avail = Gauge(
+            "sglang:kv_available_tokens", "test", ["tp_rank"], registry=REGISTRY
+        )
+        g_off = Gauge(
+            "sglang:linker_offloads_in_flight", "test", ["tp_rank"], registry=REGISTRY
+        )
+        c_prefill = Counter(
+            "sglang:prefill_effective_tokens_total",
+            "test",
+            ["tp_rank", "mode"],
+            registry=REGISTRY,
+        )
+        try:
+            g_used.labels(tp_rank="0").set(50_000)
+            g_used.labels(tp_rank="1").set(99_999)  # TP1 must be ignored!
+            g_evict.labels(tp_rank="0").set(150_000)
+            g_avail.labels(tp_rank="0").set(60_864)
+            g_off.labels(tp_rank="0").set(7)
+            c_prefill.labels(tp_rank="0", mode="device_hit").inc(4096)
+            c_prefill.labels(tp_rank="0", mode="storage_hit").inc(2048)
+            c_prefill.labels(tp_rank="0", mode="input").inc(1024)
+            c_prefill.labels(tp_rank="1", mode="device_hit").inc(9999)
+            gauges = sample_inprocess_sglang_gauges()
+            self.assertEqual(gauges["sglang:kv_used_tokens"], 50_000.0)
+            self.assertEqual(gauges["sglang:kv_evictable_tokens"], 150_000.0)
+            self.assertEqual(gauges["sglang:kv_available_tokens"], 60_864.0)
+            self.assertEqual(gauges["sglang:linker_offloads_in_flight"], 7.0)
+            self.assertEqual(gauges["sglang:prefill_device_hit_tokens_total"], 4096.0)
+            self.assertEqual(gauges["sglang:prefill_storage_hit_tokens_total"], 2048.0)
+            self.assertEqual(gauges["sglang:prefill_input_tokens_total"], 1024.0)
+        finally:
+            for col in (g_used, g_evict, g_avail, g_off, c_prefill):
+                REGISTRY.unregister(col)
 
 
 if __name__ == "__main__":

@@ -838,6 +838,10 @@ def sample_inprocess_sglang_gauges() -> dict[str, Any]:
         "sglang:num_queue_reqs",
         "sglang:num_running_reqs",
         "sglang:token_usage",
+        "sglang:kv_used_tokens",
+        "sglang:kv_evictable_tokens",
+        "sglang:kv_available_tokens",
+        "sglang:linker_offloads_in_flight",
         "sglang:queue_time_seconds",
         "sglang:prompt_tokens_histogram",
         "sglang:prefill_effective_tokens",
@@ -866,9 +870,17 @@ def sample_inprocess_sglang_gauges() -> dict[str, Any]:
                     if tp_label is not None and tp_label != "0":
                         continue
                     if m_base == "sglang:prefill_effective_tokens":
-                        if sample.labels.get("mode") != "input":
+                        mode = sample.labels.get("mode")
+                        if mode == "input":
+                            key = "sglang:prefill_input_tokens_total"
+                        elif mode == "device_hit":
+                            key = "sglang:prefill_device_hit_tokens_total"
+                        elif mode == "host_hit":
+                            key = "sglang:prefill_host_hit_tokens_total"
+                        elif mode == "storage_hit":
+                            key = "sglang:prefill_storage_hit_tokens_total"
+                        else:
                             continue
-                        key = "sglang:prefill_input_tokens_total"
                     elif m_base == "sglang:scheduler_stage_seconds":
                         if sample.labels.get("category") != "run_batch":
                             continue
@@ -893,6 +905,7 @@ class LinkerTelemetryCollector:
         engine_gauge_sampler: Callable[[], dict[str, Any]] | None = None,
         layer_done_counter: Any = None,
         dram_capacity_bytes: int = 0,
+        default_gpu_kv_total_tokens: int = 0,
     ) -> None:
         self._clock = clock
         self._wall_clock_ms = wall_clock_ms
@@ -900,6 +913,7 @@ class LinkerTelemetryCollector:
         self._engine_gauge_sampler = engine_gauge_sampler
         self._layer_done_counter = layer_done_counter
         self._default_dram_capacity_bytes = max(0, int(dram_capacity_bytes))
+        self._default_gpu_kv_total_tokens = max(0, int(default_gpu_kv_total_tokens))
 
         self._lock = threading.Lock()
         self.on_demand_idle_cond = threading.Condition(self._lock)
@@ -937,6 +951,10 @@ class LinkerTelemetryCollector:
         self._queue_wait_ewma_ms: float = 0.0
         self._last_prompt_sum: float | None = None
         self._last_prefill_input_sum: float | None = None
+        self._last_device_hit_sum: float | None = None
+        self._last_host_hit_sum: float | None = None
+        self._last_storage_hit_sum: float | None = None
+        self._gpu_l1_hit_ratio_ewma: float | None = None
         self._last_run_batch_s: float | None = None
         self._prefill_tps_ewma: float | None = None
 
@@ -1131,6 +1149,7 @@ class LinkerTelemetryCollector:
             t_queue_est_ms = self._queue_wait_ewma_ms
 
         prefill_in = engine_raw.get("sglang:prefill_input_tokens_total")
+        prev_prefill_input = self._last_prefill_input_sum
         run_batch_s = engine_raw.get("sglang:run_batch_seconds_total")
         if prefill_in is not None:
             if (
@@ -1173,6 +1192,62 @@ class LinkerTelemetryCollector:
                     )
                 self._last_prompt_sum = p_sum
         prefill_tps: float | None = self._prefill_tps_ewma
+
+        dev_hit = engine_raw.get("sglang:prefill_device_hit_tokens_total")
+        host_hit = engine_raw.get("sglang:prefill_host_hit_tokens_total")
+        stor_hit = engine_raw.get("sglang:prefill_storage_hit_tokens_total")
+        if dev_hit is not None or stor_hit is not None:
+            cur_dev = float(dev_hit or 0.0)
+            cur_host = float(host_hit or 0.0)
+            cur_stor = float(stor_hit or 0.0)
+            cur_inp = float(prefill_in or 0.0)
+            if self._last_device_hit_sum is not None:
+                d_dev = max(0.0, cur_dev - self._last_device_hit_sum)
+                d_host = max(0.0, cur_host - (self._last_host_hit_sum or 0.0))
+                d_stor = max(0.0, cur_stor - (self._last_storage_hit_sum or 0.0))
+                d_inp = (
+                    max(0.0, cur_inp - prev_prefill_input)
+                    if prev_prefill_input is not None
+                    else 0.0
+                )
+                d_total = d_dev + d_host + d_stor + d_inp
+                if d_total > 0.0:
+                    inst_l1_hit = min(1.0, max(0.0, d_dev / d_total))
+                    self._gpu_l1_hit_ratio_ewma = (
+                        inst_l1_hit
+                        if self._gpu_l1_hit_ratio_ewma is None
+                        else 0.6 * self._gpu_l1_hit_ratio_ewma + 0.4 * inst_l1_hit
+                    )
+            self._last_device_hit_sum = cur_dev
+            self._last_host_hit_sum = cur_host
+            self._last_storage_hit_sum = cur_stor
+
+        kv_used = engine_raw.get("sglang:kv_used_tokens")
+        kv_evictable = engine_raw.get("sglang:kv_evictable_tokens")
+        kv_avail = engine_raw.get("sglang:kv_available_tokens")
+        gpu_kv_total_tokens: int | None = None
+        if kv_used is not None or kv_evictable is not None or kv_avail is not None:
+            total_est = round(
+                max(0.0, float(kv_used or 0.0))
+                + max(0.0, float(kv_evictable or 0.0))
+                + max(0.0, float(kv_avail or 0.0))
+            )
+            if total_est > 0:
+                gpu_kv_total_tokens = int(total_est)
+        if gpu_kv_total_tokens is None and self._default_gpu_kv_total_tokens > 0:
+            gpu_kv_total_tokens = self._default_gpu_kv_total_tokens
+
+        gpu_kv_evictable_tokens: int | None = (
+            max(0, round(float(kv_evictable)))
+            if kv_evictable is not None
+            else None
+        )
+        offloads_raw = engine_raw.get("sglang:linker_offloads_in_flight")
+        linker_offloads_in_flight: int | None = (
+            max(0, round(float(offloads_raw)))
+            if offloads_raw is not None
+            else None
+        )
 
         dram_cap = master_info.get(
             "dram_capacity_bytes", self._default_dram_capacity_bytes
@@ -1219,6 +1294,14 @@ class LinkerTelemetryCollector:
         }
         if gpu_kv_usage is not None:
             payload["gpu_kv_usage_ratio"] = round(float(gpu_kv_usage), 4)
+        if gpu_kv_total_tokens is not None:
+            payload["gpu_kv_total_tokens"] = gpu_kv_total_tokens
+        if gpu_kv_evictable_tokens is not None:
+            payload["gpu_kv_evictable_tokens"] = gpu_kv_evictable_tokens
+        if self._gpu_l1_hit_ratio_ewma is not None:
+            payload["gpu_l1_hit_ratio"] = round(float(self._gpu_l1_hit_ratio_ewma), 4)
+        if linker_offloads_in_flight is not None:
+            payload["linker_offloads_in_flight"] = linker_offloads_in_flight
         if prefill_tps is not None:
             payload["prefill_tok_per_sec"] = round(float(prefill_tps), 2)
         return payload
