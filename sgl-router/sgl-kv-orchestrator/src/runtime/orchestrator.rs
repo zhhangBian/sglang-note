@@ -217,9 +217,9 @@ impl Actor {
             None => advice.decision == RecomputeDecision::SkipL3Read,
             Some((prev_dec, prev_tok, sent_at)) => {
                 *prev_dec != advice.decision
-                    || (*prev_tok as i64 - max_tok as i64).unsigned_abs() >= 2_048
                     || (advice.decision == RecomputeDecision::SkipL3Read
-                        && now.saturating_duration_since(*sent_at) >= renew_interval)
+                        && ((*prev_tok as i64 - max_tok as i64).unsigned_abs() >= 512
+                            || now.saturating_duration_since(*sent_at) >= renew_interval))
             }
         };
         if !changed {
@@ -243,6 +243,14 @@ impl Actor {
             recompute: Some(advice),
             deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
         });
+    }
+
+    /// Bounded execution deadline for paced `PREFETCH_SEGMENT` hints (`>= 10s` headroom so
+    /// Linker's token-bucket `PrefetchScheduler` doesn't prematurely expire paced chunks while
+    /// yielding to active on-demand reads).
+    fn prefetch_deadline_ms(&self, t_use_ms: f64) -> u64 {
+        let max_budget = self.config.operation_ttl_ms.clamp(10_000, 30_000);
+        (t_use_ms.max(15_000.0) as u64).clamp(10_000, max_budget)
     }
 
     /// Hook called from `Actor::routed` when `token_orchestrator.enabled == true`.
@@ -274,6 +282,12 @@ impl Actor {
         }
 
         let sid = &task.session_id;
+        let worker_t_queue_ms = self
+            .v2
+            .telemetry
+            .worker(worker)
+            .map(|w| w.est_queue_wait_ms(0, 0, &cfg, at))
+            .unwrap_or(0.0);
         // 1. If session was waiting between turns, record observed tool-wait duration `G`.
         let mut prev_worker_switched: Option<(String, Domain)> = None;
         let mut pending_cancels: Vec<(String, Domain, String)> = Vec::new();
@@ -294,13 +308,16 @@ impl Actor {
                 prev_worker_switched =
                     Some((existing.last_worker.clone(), existing.domain.clone()));
             }
-            pending_cancels = std::mem::take(&mut existing.active_cancel_tokens);
+            // Only cancel in-flight speculative prefetches if the worker queue is short and
+            // on-demand load will start immediately; when queued behind a deep backlog, let
+            // already-dispatched SharedDram prefetches finish warming Mooncake DRAM.
+            if worker_t_queue_ms < 2_000.0 {
+                pending_cancels = std::mem::take(&mut existing.active_cancel_tokens);
+                existing.prefetched_this_wait.clear();
+            }
             existing.waiting_since = None;
-            existing.prefetched_this_wait.clear();
         }
 
-        // Cancel any still-queued speculative prefetches now that the actual request arrived
-        // (on-demand load path takes over immediately).
         for (cancel_tok, dom, w_url) in pending_cancels {
             if self
                 .transport
@@ -324,6 +341,15 @@ impl Actor {
                 });
             }
         }
+
+        // Capture prior cached prefix length before slicing the new turn so queued-arrival
+        // prefetch only promotes segments already backed in Mooncake DRAM/SSD.
+        let prev_end_token = self
+            .v2
+            .prefixes
+            .segments_for(task)
+            .last()
+            .map_or(0, |s| s.end_token);
 
         // 2. Detect semantic boundaries (system prompt / fork / compaction) + slice into Hybrid Segments.
         let max_sys_pages = (cfg.system_prompt_max_tokens / page_sz_usize).max(1);
@@ -526,6 +552,94 @@ impl Actor {
                 sid, worker, domain, &segments, &wait_est, policy_rev, at,
             );
         }
+
+        // 6. Present (queued-arrival prefetch): when a returning session or shared-prefix
+        // request arrives into a worker compute queue (`T_tool_rem = 0, p = 1.0, T_use = T_queue`),
+        // evaluate the same 3 admission inequalities to promote up to 2 historical segments
+        // into SharedDram ahead of GPU execution (turning 6-10s SSD stalls into ~0.3s DRAM loads).
+        if self
+            .transport
+            .select(domain, Hint::PrefetchSegment, worker)
+            .is_some()
+        {
+            let session_total_tokens = segments.last().map_or(0, |s| s.end_token);
+            let arrived_wait = crate::estimator::WaitEstimate {
+                will_return: true,
+                remaining_ms: 0.0,
+                confidence: 1.0,
+                survivor_samples: 1,
+                source: crate::estimator::EstimateSource::Session,
+            };
+            let is_rl_high_conf = group_id_clone.is_some() && rl_rem.unwrap_or(0) > 0;
+            let already_prefetched = self
+                .v2
+                .sessions
+                .get(sid)
+                .map(|s| s.prefetched_this_wait.clone())
+                .unwrap_or_default();
+            let mut admitted_on_arrival = 0usize;
+            for seg in &segments {
+                if admitted_on_arrival >= 2 {
+                    break;
+                }
+                if seg.kind == SegmentKind::CompactedHistory
+                    || already_prefetched.contains(&seg.segment_id)
+                    || (seg.end_token > prev_end_token && seg.shared_refs < 2)
+                {
+                    continue;
+                }
+                let cancel_token = format!("pf-arr-{sid}-{policy_rev}-{}", seg.start_token);
+                if let SegmentPrefetchDecision::Admit(payload) = evaluate_prefetch_admission(
+                    seg,
+                    session_total_tokens,
+                    &arrived_wait,
+                    worker,
+                    0,
+                    is_rl_high_conf,
+                    cancel_token.clone(),
+                    &self.v2.telemetry,
+                    &cfg,
+                    at,
+                ) {
+                    let target_workers = self
+                        .transport
+                        .workers_in_domain(domain, Hint::PrefetchSegment);
+                    let chosen_worker = self
+                        .v2
+                        .telemetry
+                        .least_busy_prefetch_worker(&target_workers, at)
+                        .cloned()
+                        .unwrap_or_else(|| worker.to_owned());
+                    if let Some(live_sess) = self.v2.sessions.get_mut(sid) {
+                        live_sess
+                            .prefetched_this_wait
+                            .insert(seg.segment_id.clone());
+                        live_sess.active_cancel_tokens.push((
+                            cancel_token,
+                            domain.clone(),
+                            chosen_worker.clone(),
+                        ));
+                    }
+                    let deadline_ms = self.prefetch_deadline_ms(worker_t_queue_ms);
+                    self.v2.enqueue(V2DeliveryItem {
+                        domain: domain.clone(),
+                        target: V2Target::ExactWorker(chosen_worker),
+                        session_id: sid.clone(),
+                        action: Hint::PrefetchSegment,
+                        pages: seg.page_hashes.clone(),
+                        segment_id: Some(seg.segment_id.clone()),
+                        token_range: Some(seg.token_range()),
+                        tier_policy: None,
+                        release: None,
+                        prefetch: Some(payload),
+                        cancel_token: None,
+                        recompute: None,
+                        deadline: at + Duration::from_millis(deadline_ms),
+                    });
+                    admitted_on_arrival += 1;
+                }
+            }
+        }
         self.sync_shared_view();
     }
 
@@ -596,6 +710,7 @@ impl Actor {
             sess.group_id = done.group_id;
         }
         sess.prefetched_this_wait.clear();
+        sess.active_cancel_tokens.clear();
         sess.policy_revision = sess.policy_revision.saturating_add(1);
         let identity = sess.identity.clone();
         let worker = sess.last_worker.clone();
@@ -736,6 +851,13 @@ impl Actor {
             }
 
             // Evaluate segments prefix-first (high-value shared prefix before tail chunks).
+            let session_total_tokens = segments.last().map_or(0, |s| s.end_token);
+            let worker_t_queue_ms = self
+                .v2
+                .telemetry
+                .worker(&sess.last_worker)
+                .map(|w| w.est_queue_wait_ms(0, 0, &cfg, now))
+                .unwrap_or(0.0);
             for seg in segments {
                 if sess.prefetched_this_wait.contains(&seg.segment_id)
                     || seg.kind == SegmentKind::CompactedHistory
@@ -745,6 +867,7 @@ impl Actor {
                 let cancel_token = format!("pf-{}-{}-{}", sid, seg.start_token, self.serial + 1);
                 let decision = evaluate_prefetch_admission(
                     &seg,
+                    session_total_tokens,
                     &wait_est,
                     &sess.last_worker,
                     0,
@@ -775,8 +898,8 @@ impl Actor {
                                 chosen_worker.clone(),
                             ));
                         }
-                        let deadline_ms = (wait_est.remaining_ms.max(1_000.0) as u64)
-                            .min(self.config.rpc_timeout_ms);
+                        let deadline_ms =
+                            self.prefetch_deadline_ms(wait_est.remaining_ms + worker_t_queue_ms);
                         let token_range = seg.token_range();
                         self.v2.enqueue(V2DeliveryItem {
                             domain: sess.domain.clone(),
@@ -793,51 +916,18 @@ impl Actor {
                             recompute: None,
                             deadline: now + Duration::from_millis(deadline_ms),
                         });
-                        // Limit speculative admission to at most 1-2 segments per session per tick
+                        // Limit speculative admission to at most 1 segment per session per tick
                         // to keep local PCIe and shared SSD bursts smooth.
                         break;
                     }
                     SegmentPrefetchDecision::FallbackRecompute { .. } => {
+                        // Worker-wide hysteresis-gated `maybe_emit_worker_recompute_advice`
+                        // owns bounded `RECOMPUTE_ADVICE`; never flood per-segment skip hints
+                        // on every 250ms tick or bypass `max_recompute_fallback_tokens`.
                         if let Ok(mut guard) = self.shared.write() {
                             guard
                                 .session_prefetch_status
                                 .insert(sid.clone(), "recompute_fallback".into());
-                        }
-                        if self
-                            .transport
-                            .select_exact_worker(
-                                &sess.domain,
-                                Hint::RecomputeAdvice,
-                                &sess.last_worker,
-                            )
-                            .is_some()
-                        {
-                            let token_range = seg.token_range();
-                            let seg_tokens = seg.token_len();
-                            let seg_start = seg.start_token;
-                            self.v2.enqueue(V2DeliveryItem {
-                                domain: sess.domain.clone(),
-                                target: V2Target::ExactWorker(sess.last_worker.clone()),
-                                session_id: sid.clone(),
-                                action: Hint::RecomputeAdvice,
-                                pages: seg.page_hashes,
-                                segment_id: Some(seg.segment_id),
-                                token_range: Some(token_range),
-                                tier_policy: None,
-                                release: None,
-                                prefetch: None,
-                                cancel_token: None,
-                                recompute: Some(RecomputeAdvicePayload {
-                                    scope: RecomputeScope::Segment,
-                                    decision: RecomputeDecision::SkipL3Read,
-                                    max_recompute_tokens: Some(seg_tokens),
-                                    dram_only_from_token: Some(seg_start),
-                                    t_io_queue_ms: Some(pressure.global_io_queue_ms),
-                                    prefill_tok_per_sec: None,
-                                    ttl_ms: cfg.min_pin_ttl_ms.max(4_000),
-                                }),
-                                deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
-                            });
                         }
                         break;
                     }
@@ -943,6 +1033,13 @@ impl Actor {
             Action::Prefetch => {
                 let is_rl_high_conf =
                     sess.group_id.is_some() && sess.rl_group_remaining.unwrap_or(0) > 0;
+                let session_total_tokens = segments.last().map_or(0, |s| s.end_token);
+                let worker_t_queue_ms = self
+                    .v2
+                    .telemetry
+                    .worker(&sess.last_worker)
+                    .map(|w| w.est_queue_wait_ms(0, 0, &cfg, now))
+                    .unwrap_or(0.0);
                 for seg in segments {
                     if seg.kind == SegmentKind::CompactedHistory {
                         continue;
@@ -951,6 +1048,7 @@ impl Actor {
                         format!("pf-{}-{}-{}", sid, seg.start_token, self.serial + 1);
                     match evaluate_prefetch_admission(
                         &seg,
+                        session_total_tokens,
                         &wait_est,
                         &sess.last_worker,
                         0,
@@ -978,6 +1076,8 @@ impl Actor {
                                     chosen.clone(),
                                 ));
                             }
+                            let deadline_ms = self
+                                .prefetch_deadline_ms(wait_est.remaining_ms + worker_t_queue_ms);
                             let token_range = seg.token_range();
                             self.v2.enqueue(V2DeliveryItem {
                                 domain: sess.domain.clone(),
@@ -992,7 +1092,7 @@ impl Actor {
                                 prefetch: Some(payload),
                                 cancel_token: None,
                                 recompute: None,
-                                deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
+                                deadline: now + Duration::from_millis(deadline_ms),
                             });
                             submitted_segments += 1;
                         }
@@ -1386,16 +1486,18 @@ impl Actor {
             for peer in target_peers {
                 let id = self.next_id();
                 let remaining = item.deadline.saturating_duration_since(now);
+                let max_deadline_ms = if item.action == Hint::PrefetchSegment {
+                    self.config.operation_ttl_ms.clamp(10_000, 30_000)
+                } else {
+                    self.config.rpc_timeout_ms
+                };
                 let delivery = Delivery {
                     id: &id,
                     domain: &item.domain,
                     session_id: &item.session_id,
                     action: item.action,
                     deadline_ms: now_ms()
-                        + remaining
-                            .as_millis()
-                            .min(self.config.rpc_timeout_ms as u128)
-                            as u64,
+                        + remaining.as_millis().min(max_deadline_ms as u128) as u64,
                     max_objects: self.config.max_prefetch_objects,
                     pages: &item.pages,
                     deadlines: BTreeMap::new(),

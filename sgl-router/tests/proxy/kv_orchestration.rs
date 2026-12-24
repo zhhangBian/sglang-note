@@ -1331,3 +1331,129 @@ async fn token_orchestrator_v2_gates_explicit_pin_and_prefetch_under_l2_pressure
         "exclusive tail prefetch must be blocked at 88% DRAM high watermark: {acts:?}"
     );
 }
+
+#[tokio::test]
+async fn token_orchestrator_v2_queued_arrival_prefetch_and_busy_gpu_recompute_guard() {
+    let engine = worker().await;
+    let fixture = Fixture::new_v2(
+        &[&engine],
+        json!({
+            "segment_chunk_tokens": 64
+        }),
+    )
+    .await;
+    // Steady-state Mooncake DRAM (0.83 < 0.86 high watermark) + deep compute queue (25s) +
+    // busy GPU (waiting_reqs=6) + moderate L3 queue (120ms) so SSD load beats recompute of
+    // this 320-token synthetic test prompt.
+    let recv = fixture
+        .v2_receiver(
+            &engine,
+            "linker-w0",
+            json!({
+                "dram_occupancy": 0.83,
+                "dram_capacity_bytes": 206_158_430_208u64,
+                "dram_eviction_rate_bps": 200_000_000.0,
+                "waiting_reqs": 6,
+                "t_queue_est_ms": 25_000.0,
+                "t_io_queue_ewma_ms": 120.0,
+                "prefill_tok_per_sec": 500.0
+            }),
+        )
+        .await;
+
+    // Turn 1 caches 256 tokens in Mooncake.
+    let resp1 = fixture
+        .post(
+            "/generate",
+            json!({
+                "input_ids": (0..256).collect::<Vec<u32>>(),
+                "kv_context": {
+                    "session_id": "s-queue",
+                    "incarnation": "replay",
+                    "branch_id": "main",
+                    "revision": 1,
+                    "branch_revision": 1,
+                    "request_id": "rq-1",
+                    "request_incarnation": "once"
+                }
+            }),
+        )
+        .header(AUTH, "Bearer secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let _: Value = resp1.json().await.unwrap();
+
+    // Wait briefly so telemetry & Turn 1 hints settle.
+    sleep(Duration::from_millis(80)).await;
+
+    // Turn 2 arrives with 320 tokens (256 historical + 64 new) while worker has 25s compute queue:
+    // queued-arrival admission MUST emit PREFETCH_SEGMENT(shared_dram) with >= 10s deadline headroom.
+    let before_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let resp2 = fixture
+        .post(
+            "/generate",
+            json!({
+                "input_ids": (0..320).collect::<Vec<u32>>(),
+                "kv_context": {
+                    "session_id": "s-queue",
+                    "incarnation": "replay",
+                    "branch_id": "main",
+                    "revision": 2,
+                    "branch_revision": 2,
+                    "request_id": "rq-2",
+                    "request_incarnation": "once"
+                }
+            }),
+        )
+        .header(AUTH, "Bearer secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let _: Value = resp2.json().await.unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let acts = recv.actions.lock().unwrap().clone();
+        if let Some(pf) = acts.iter().find(|a| a["action"] == "prefetch_segment") {
+            assert_eq!(pf["prefetch"]["target_scope"], "shared_dram");
+            let wire_deadline = pf["deadline_ms"].as_u64().unwrap();
+            assert!(
+                wire_deadline >= before_ms + 9_500,
+                "prefetch deadline must carry >=10s headroom for paced chunks: wire={wire_deadline}, before={before_ms}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing queued-arrival prefetch_segment: {acts:?}"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    // Even when L3 IO queue spikes to 8s, busy GPU (waiting_reqs=6) must suppress SkipL3Read!
+    recv.tele_tx
+        .send(json!({
+            "dram_occupancy": 0.83,
+            "waiting_reqs": 6,
+            "t_queue_est_ms": 25_000.0,
+            "t_io_queue_ewma_ms": 8_000.0,
+            "prefill_tok_per_sec": 5_500.0
+        }))
+        .unwrap();
+    sleep(Duration::from_millis(80)).await;
+    let acts = recv.actions.lock().unwrap().clone();
+    assert!(
+        !acts.iter().any(|a| {
+            a["action"] == "recompute_advice" && a["recompute"]["decision"] == "skip_l3_read"
+        }),
+        "must not emit skip_l3_read while GPU waiting_reqs=6: {acts:?}"
+    );
+}

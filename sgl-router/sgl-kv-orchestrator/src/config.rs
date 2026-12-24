@@ -218,13 +218,13 @@ fn default_system_prompt_max_tokens() -> usize {
     8_192
 }
 fn default_max_pin_ttl_ms() -> u64 {
-    30_000
+    120_000
 }
 fn default_min_pin_ttl_ms() -> u64 {
     2_000
 }
 fn default_routing_switch_margin_ms() -> f64 {
-    250.0
+    4_000.0
 }
 fn default_bytes_per_token() -> u64 {
     262_144
@@ -233,7 +233,7 @@ fn default_prefill_tok_per_sec() -> f64 {
     5_500.0
 }
 fn default_max_recompute_fallback_tokens() -> u64 {
-    32_768
+    4_096
 }
 fn default_ssd_bw_bps() -> f64 {
     2_500_000_000.0
@@ -248,7 +248,7 @@ fn default_per_worker_prefetch_concurrency() -> usize {
     2
 }
 fn default_l2_high_water() -> f64 {
-    0.80
+    0.86
 }
 fn default_l2_low_water() -> f64 {
     0.55

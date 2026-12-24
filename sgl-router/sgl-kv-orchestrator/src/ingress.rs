@@ -262,7 +262,7 @@ impl Runtime {
             .is_none_or(|ratio| ratio < 0.85);
         let prev_l1_hot = prev_gpu_not_full
             && prev.is_some_and(|(_, at)| {
-                now.saturating_duration_since(*at) <= Duration::from_secs(5)
+                now.saturating_duration_since(*at) <= Duration::from_secs(15)
             });
         let group_set = group_id.and_then(|gid| guard.group_workers.get(gid));
         let warm_window = Duration::from_secs(90);
