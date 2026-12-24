@@ -178,30 +178,44 @@ impl GateState {
             .max(1024)
     }
 
-    /// Model-agnostic concurrency cap auto-scaled from live engine-reported `gpu_kv_total_tokens`:
-    /// stays strictly `config.dispatch_max_active_per_worker` (`4`) on `262K`-L1 dense models and
-    /// scales proportionally (up to `16`) on high-L1 GQA/MoE models (e.g. `739K -> 11`), while
-    /// `cohort_token_budget_on` still strictly governs ultra-long contexts.
+    /// Model- and length-agnostic concurrency cap auto-scaled from BOTH live engine-reported
+    /// `gpu_kv_total_tokens` (`l1_cap`) AND request sequence length (`req_tokens`):
+    /// - For `req_tokens <= 65_536`: bit-identical to `p3e` (`262K -> 4` on `Qwen3-32B`,
+    ///   `739K -> 11` on `Qwen3-30B-A3B`).
+    /// - For ultra-long contexts (`req_tokens > 65_536`, e.g., `250K–512K` on `Qwen3-8B` with
+    ///   `795K` L1): bounded monotonically by `(l1_cap / req_tokens).clamp(1, max_cap)` (`250K -> 3`,
+    ///   `380K -> 2`, `512K -> 1`) so L1 is never oversubscribed by long requests.
     fn effective_base_cap(
         &self,
         worker_url: &str,
+        req_tokens: u64,
         telemetry: &ClusterTelemetry,
         config: &TokenOrchestratorConfig,
         now: Instant,
     ) -> usize {
         let configured = config.dispatch_max_active_per_worker.max(1);
         let ref_window = config.dispatch_l1_token_window.max(1);
-        let Some(live_l1) = telemetry
+        let max_cap = 16usize.max(configured);
+        let live_l1 = telemetry
             .worker(worker_url)
             .filter(|w| w.is_fresh(now))
             .and_then(|w| w.telemetry.gpu_kv_total_tokens)
-            .filter(|&t| t >= 1024)
-        else {
-            return configured;
+            .filter(|&t| t >= 1024);
+        let base_64k = match live_l1 {
+            Some(l1) => {
+                let scaled =
+                    ((configured as u128).saturating_mul(l1 as u128)) / (ref_window as u128);
+                (scaled as usize).clamp(configured, max_cap)
+            }
+            None => configured,
         };
-        let max_cap = 16usize.max(configured);
-        let scaled = ((configured as u128).saturating_mul(live_l1 as u128)) / (ref_window as u128);
-        (scaled as usize).clamp(configured, max_cap)
+        if req_tokens > 65_536 {
+            let l1_cap = live_l1.unwrap_or(ref_window).max(1024);
+            let tok_fit_cap = ((l1_cap / req_tokens) as usize).clamp(1, max_cap);
+            base_64k.min(tok_fit_cap)
+        } else {
+            base_64k
+        }
     }
 
     /// Classify request into `(LocalityTier, preferred_worker, is_active_cohort_member)`.
@@ -442,7 +456,7 @@ impl GateState {
             .unwrap_or(0.0);
         let offloads_in_flight = snap.map_or(0, |w| w.telemetry.linker_offloads_in_flight);
         let l1_cap = self.worker_l1_capacity_tokens(worker_url, telemetry, config, now);
-        let base_cap = self.effective_base_cap(worker_url, telemetry, config, now);
+        let base_cap = self.effective_base_cap(worker_url, tokens, telemetry, config, now);
 
         // Rule 2: Active Cohort Members (returning turns / active L1-hot RL siblings) bypass
         // cold-cohort gating so they hit GPU L1/L2 immediately and finish rapidly.
@@ -478,13 +492,15 @@ impl GateState {
 
         // Rule 3: Non-Cohort / Cold admissions.
         // 3a. Work-conserving floor: scales proportionally with `effective_base_cap` (`3 / 2` on
-        //     262K dense models, `5` on 739K MoE) so GPUs stay busy during tool waits while
-        //     remaining strictly inside live GPU L1.
-        let wc_floor = base_cap.min(if gpu_kv_usage < 0.72 {
-            (base_cap / 2).max(3)
-        } else {
-            (base_cap / 2).max(2)
-        });
+        //     262K dense models, `5` on 739K MoE, `<= 2-3` on 250K-512K) so GPUs stay busy during
+        //     tool waits while remaining strictly inside live GPU L1.
+        let wc_floor = base_cap
+            .min(if gpu_kv_usage < 0.72 {
+                (base_cap / 2).max(3)
+            } else {
+                (base_cap / 2).max(2)
+            })
+            .max(1);
         if active_reqs < wc_floor
             && gpu_kv_usage < 0.85
             && active_tokens.saturating_add(tokens) <= l1_cap
@@ -519,10 +535,14 @@ impl GateState {
         }
 
         // 3d. Soft one-at-a-time anti-starvation: admit ONLY the single oldest non-cohort waiter
-        //     past `dispatch_aging_deadline_ms`, strictly bounded by `active_reqs < base_cap`
-        //     and `gpu_kv_usage < 0.85` and paced (15s/worker) so aged rotations NEVER push
-        //     the concurrent working set past the GPU L1 cliff.
-        if is_oldest_aged_cold && active_reqs < base_cap && gpu_kv_usage < 0.85 {
+        //     past `dispatch_aging_deadline_ms`, strictly bounded by `active_reqs < base_cap`,
+        //     `gpu_kv_usage < 0.85`, live token fit (`active_tokens + tokens <= l1_cap`), and
+        //     15s/worker pacing so aged rotations NEVER overflow GPU L1 on ultra-long contexts.
+        if is_oldest_aged_cold
+            && active_reqs < base_cap
+            && gpu_kv_usage < 0.85
+            && (active_reqs == 0 || active_tokens.saturating_add(tokens) <= l1_cap)
+        {
             let pacing_ok = ws.and_then(|w| w.last_aged_cold_grant_at).is_none_or(|at| {
                 now.saturating_duration_since(at)
                     >= Duration::from_millis(
@@ -582,7 +602,8 @@ impl GateState {
         if tier == LocalityTier::L1Hot {
             if let Some(pref) = preferred_l1_worker {
                 if candidates.iter().any(|c| c == pref) {
-                    let pref_base_cap = self.effective_base_cap(pref, telemetry, config, now);
+                    let pref_base_cap =
+                        self.effective_base_cap(pref, tokens, telemetry, config, now);
                     let (pref_wait_reqs, pref_q_ms) = worker_tele_queue(pref);
                     let pref_overloaded_vs_sibling = (pref_q_ms >= 2_000.0
                         || pref_wait_reqs >= pref_base_cap)
@@ -1404,13 +1425,14 @@ mod tests {
                 Instant::now(),
             );
         }
-        // Occupy 2 active slots (work-conserving floor satisfied; base_cap=4).
+        // Occupy 2 active slots (work-conserving floor satisfied; base_cap=3 for 80K tokens,
+        // and 80K + 80K + 80K = 240K <= 262K L1 so 1 aged waiter fits cleanly inside L1).
         let p1 = gate
-            .acquire(req("s1", &["http://w0"], 120_000))
+            .acquire(req("s1", &["http://w0"], 80_000))
             .await
             .unwrap();
         let p2 = gate
-            .acquire(req("s2", &["http://w0"], 120_000))
+            .acquire(req("s2", &["http://w0"], 80_000))
             .await
             .unwrap();
 
@@ -1631,9 +1653,12 @@ mod tests {
             let st = gate.state.lock().unwrap();
             let snap = tele.read().unwrap();
             let now = Instant::now();
-            assert_eq!(st.effective_base_cap("http://moe-w0", &snap, &cfg, now), 11);
             assert_eq!(
-                st.effective_base_cap("http://dense-w0", &snap, &cfg, now),
+                st.effective_base_cap("http://moe-w0", 58_000, &snap, &cfg, now),
+                11
+            );
+            assert_eq!(
+                st.effective_base_cap("http://dense-w0", 58_000, &snap, &cfg, now),
                 4
             );
         }
@@ -1745,6 +1770,101 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(p_c1);
+        assert_eq!(gate.metrics().total_active, 0);
+        assert_eq!(gate.metrics().current_queued, 0);
+    }
+
+    #[tokio::test]
+    async fn effective_base_cap_and_soft_aging_respect_ultra_long_250k_token_fit() {
+        let cfg = TokenOrchestratorConfig {
+            enabled: true,
+            dispatch_gate_enabled: true,
+            dispatch_aging_deadline_ms: 100,
+            ..Default::default()
+        };
+        let tele = Arc::new(RwLock::new(ClusterTelemetry::new()));
+        {
+            let mut t = tele.write().unwrap();
+            t.update_worker(
+                "http://long-w0",
+                "pool",
+                WorkerTelemetry {
+                    dram_occupancy: 0.70,
+                    gpu_kv_usage_ratio: Some(0.65),
+                    gpu_kv_total_tokens: Some(795_000), // Qwen3-8B 2xTP2 live L1
+                    ..Default::default()
+                },
+                None,
+                Instant::now(),
+            );
+        }
+        let gate = Arc::new(DispatchGate::new(cfg.clone(), Arc::clone(&tele), None));
+        {
+            let st = gate.state.lock().unwrap();
+            let snap = tele.read().unwrap();
+            let now = Instant::now();
+            assert_eq!(
+                st.effective_base_cap("http://long-w0", 250_000, &snap, &cfg, now),
+                3
+            );
+            assert_eq!(
+                st.effective_base_cap("http://long-w0", 380_000, &snap, &cfg, now),
+                2
+            );
+            assert_eq!(
+                st.effective_base_cap("http://long-w0", 512_000, &snap, &cfg, now),
+                1
+            );
+            assert_eq!(
+                st.effective_base_cap("http://long-w0", 64_000, &snap, &cfg, now),
+                12
+            );
+        }
+
+        // Admit 3 concurrent 250K requests (`active_tokens = 750K <= 795K` L1).
+        let p1 = gate
+            .acquire(req("long-1", &["http://long-w0"], 250_000))
+            .await
+            .unwrap();
+        let p2 = gate
+            .acquire(req("long-2", &["http://long-w0"], 250_000))
+            .await
+            .unwrap();
+        let p3 = gate
+            .acquire(req("long-3", &["http://long-w0"], 250_000))
+            .await
+            .unwrap();
+        assert_eq!(gate.metrics().total_active, 3);
+
+        // 4th 250K request (`750K + 250K = 1,000K > 795K`) MUST stay queued even AFTER
+        // crossing the 100ms soft-aging deadline (never overflowing L1!).
+        let g4 = Arc::clone(&gate);
+        let h4 = tokio::spawn(async move {
+            g4.acquire(req("long-4", &["http://long-w0"], 250_000))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        let snap = tele.read().unwrap().clone();
+        gate.poke_waiters(&snap);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            gate.metrics().current_queued,
+            1,
+            "aged 4th 250K request must wait cleanly instead of overflowing 795K L1"
+        );
+        assert_eq!(gate.metrics().total_active, 3);
+
+        // Releasing 1 active 250K slot drops active_tokens to 500K (500K + 250K = 750K <= 795K)
+        // and immediately admits the aged 4th 250K request!
+        drop(p1);
+        let p4 = tokio::time::timeout(Duration::from_millis(200), h4)
+            .await
+            .expect("aged 250K waiter must admit once 250K L1 headroom opens")
+            .unwrap();
+        drop(p2);
+        drop(p3);
+        drop(p4);
         assert_eq!(gate.metrics().total_active, 0);
         assert_eq!(gate.metrics().current_queued, 0);
     }
