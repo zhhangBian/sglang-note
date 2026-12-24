@@ -233,7 +233,8 @@
       "linker_config": {
         "enable_v2_actions": true,
         "enable_recompute_advice": true,
-        "max_prefetch_concurrency": 4
+        "max_prefetch_concurrency": 1,
+        "max_prefetch_bps": 1073741824
       },
       "rl_dispatch_mode": "passive"
     },
@@ -256,7 +257,8 @@
       "linker_config": {
         "enable_v2_actions": true,
         "enable_recompute_advice": true,
-        "max_prefetch_concurrency": 4
+        "max_prefetch_concurrency": 1,
+        "max_prefetch_bps": 1073741824
       },
       "rl_dispatch_mode": "feedback"
     },
@@ -279,7 +281,8 @@
       "linker_config": {
         "enable_v2_actions": true,
         "enable_recompute_advice": true,
-        "max_prefetch_concurrency": 4
+        "max_prefetch_concurrency": 1,
+        "max_prefetch_bps": 1073741824
       },
       "rl_dispatch_mode": "feedback"
     }

@@ -431,6 +431,11 @@ def test_render_configs_and_ideal_timing_guard() -> None:
             if name == "triplekv_style":
                 assert to["shadow_cost_gating_enabled"] is False
                 assert to["l3_throttle_enabled"] is False
+                assert rendered["receiver_configs"][0]["max_prefetch_concurrency"] == 16
+                assert rendered["receiver_configs"][0]["max_prefetch_bps"] == 0
+            if name.startswith("token_orchestrator_"):
+                assert rendered["receiver_configs"][0]["max_prefetch_concurrency"] == 1
+                assert rendered["receiver_configs"][0]["max_prefetch_bps"] == 1073741824
             if name == "flatcake_style":
                 assert to["dynamic_prefetch_enabled"] is False
                 assert to["static_dram_max_tokens"] == 32768
