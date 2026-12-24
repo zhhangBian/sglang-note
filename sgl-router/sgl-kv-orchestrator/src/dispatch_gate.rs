@@ -178,6 +178,32 @@ impl GateState {
             .max(1024)
     }
 
+    /// Model-agnostic concurrency cap auto-scaled from live engine-reported `gpu_kv_total_tokens`:
+    /// stays strictly `config.dispatch_max_active_per_worker` (`4`) on `262K`-L1 dense models and
+    /// scales proportionally (up to `16`) on high-L1 GQA/MoE models (e.g. `739K -> 11`), while
+    /// `cohort_token_budget_on` still strictly governs ultra-long contexts.
+    fn effective_base_cap(
+        &self,
+        worker_url: &str,
+        telemetry: &ClusterTelemetry,
+        config: &TokenOrchestratorConfig,
+        now: Instant,
+    ) -> usize {
+        let configured = config.dispatch_max_active_per_worker.max(1);
+        let ref_window = config.dispatch_l1_token_window.max(1);
+        let Some(live_l1) = telemetry
+            .worker(worker_url)
+            .filter(|w| w.is_fresh(now))
+            .and_then(|w| w.telemetry.gpu_kv_total_tokens)
+            .filter(|&t| t >= 1024)
+        else {
+            return configured;
+        };
+        let max_cap = 16usize.max(configured);
+        let scaled = ((configured as u128).saturating_mul(live_l1 as u128)) / (ref_window as u128);
+        (scaled as usize).clamp(configured, max_cap)
+    }
+
     /// Classify request into `(LocalityTier, preferred_worker, is_active_cohort_member)`.
     fn classify_request(
         &self,
@@ -413,7 +439,7 @@ impl GateState {
             .unwrap_or(0.0);
         let offloads_in_flight = snap.map_or(0, |w| w.telemetry.linker_offloads_in_flight);
         let l1_cap = self.worker_l1_capacity_tokens(worker_url, telemetry, config, now);
-        let base_cap = config.dispatch_max_active_per_worker.max(1);
+        let base_cap = self.effective_base_cap(worker_url, telemetry, config, now);
 
         // Rule 2: Active Cohort Members (returning turns / active L1-hot RL siblings) bypass
         // cold-cohort gating so they hit GPU L1/L2 immediately and finish rapidly.
@@ -448,14 +474,14 @@ impl GateState {
         }
 
         // Rule 3: Non-Cohort / Cold admissions.
-        // 3a. Work-conserving floor: keep at least `min(base_cap, 2)` active requests (expanding
-        //     to `min(base_cap, 3)` when GPU KV has abundant headroom `< 0.72`) so GPUs never drop
-        //     idle during tool waits while staying strictly inside L1.
-        let wc_floor = if gpu_kv_usage < 0.72 {
-            base_cap.min(3)
+        // 3a. Work-conserving floor: scales proportionally with `effective_base_cap` (`3 / 2` on
+        //     262K dense models, `5` on 739K MoE) so GPUs stay busy during tool waits while
+        //     remaining strictly inside live GPU L1.
+        let wc_floor = base_cap.min(if gpu_kv_usage < 0.72 {
+            (base_cap / 2).max(3)
         } else {
-            base_cap.min(2)
-        };
+            (base_cap / 2).max(2)
+        });
         if active_reqs < wc_floor
             && gpu_kv_usage < 0.85
             && active_tokens.saturating_add(tokens) <= l1_cap
@@ -529,7 +555,6 @@ impl GateState {
         if candidates.is_empty() {
             return None;
         }
-        let base_cap = config.dispatch_max_active_per_worker.max(1);
         let worker_tele_queue = |w: &str| -> (usize, f64) {
             telemetry
                 .worker(w)
@@ -554,9 +579,10 @@ impl GateState {
         if tier == LocalityTier::L1Hot {
             if let Some(pref) = preferred_l1_worker {
                 if candidates.iter().any(|c| c == pref) {
+                    let pref_base_cap = self.effective_base_cap(pref, telemetry, config, now);
                     let (pref_wait_reqs, pref_q_ms) = worker_tele_queue(pref);
                     let pref_overloaded_vs_sibling = (pref_q_ms >= 2_000.0
-                        || pref_wait_reqs >= base_cap)
+                        || pref_wait_reqs >= pref_base_cap)
                         && candidates.iter().any(|other| {
                             if other == pref {
                                 return false;
@@ -1556,6 +1582,89 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(p_c2);
+        assert_eq!(gate.metrics().total_active, 0);
+        assert_eq!(gate.metrics().current_queued, 0);
+    }
+
+    #[tokio::test]
+    async fn effective_base_cap_scales_with_live_gpu_l1_capacity_for_moe_models() {
+        let cfg = TokenOrchestratorConfig {
+            enabled: true,
+            dispatch_gate_enabled: true,
+            ..Default::default()
+        };
+        let tele = Arc::new(RwLock::new(ClusterTelemetry::new()));
+        {
+            let mut t = tele.write().unwrap();
+            t.update_worker(
+                "http://moe-w0",
+                "pool",
+                WorkerTelemetry {
+                    dram_occupancy: 0.45,
+                    gpu_kv_usage_ratio: Some(0.51),
+                    gpu_kv_total_tokens: Some(739_456), // Qwen3-30B-A3B 2xTP2 live L1
+                    ..Default::default()
+                },
+                None,
+                Instant::now(),
+            );
+            t.update_worker(
+                "http://dense-w0",
+                "pool",
+                WorkerTelemetry {
+                    dram_occupancy: 0.45,
+                    gpu_kv_usage_ratio: Some(0.51),
+                    gpu_kv_total_tokens: Some(262_144), // Qwen3-32B 2xTP2 live L1
+                    ..Default::default()
+                },
+                None,
+                Instant::now(),
+            );
+        }
+        let gate = Arc::new(DispatchGate::new(cfg.clone(), Arc::clone(&tele), None));
+        {
+            let st = gate.state.lock().unwrap();
+            let snap = tele.read().unwrap();
+            let now = Instant::now();
+            assert_eq!(st.effective_base_cap("http://moe-w0", &snap, &cfg, now), 11);
+            assert_eq!(
+                st.effective_base_cap("http://dense-w0", &snap, &cfg, now),
+                4
+            );
+        }
+
+        // Under low pressure on 739K MoE (gpu_kv_usage=0.51), all 11 concurrent 58K requests
+        // admit immediately with zero artificial throttling!
+        let mut permits = Vec::new();
+        for i in 0..11 {
+            let p = tokio::time::timeout(
+                Duration::from_millis(100),
+                gate.acquire(req(&format!("moe-s{i}"), &["http://moe-w0"], 58_000)),
+            )
+            .await
+            .expect("MoE must admit full 11-slot L1 concurrency with zero queuing")
+            .unwrap();
+            permits.push(p);
+        }
+        assert_eq!(gate.metrics().total_active, 11);
+        assert_eq!(gate.metrics().current_queued, 0);
+
+        // 12th cold request exceeds effective_base_cap (11) and queues cleanly!
+        let g12 = Arc::clone(&gate);
+        let h12 = tokio::spawn(async move {
+            g12.acquire(req("moe-s11", &["http://moe-w0"], 58_000))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(gate.metrics().current_queued, 1);
+
+        drop(permits);
+        let p12 = tokio::time::timeout(Duration::from_millis(200), h12)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(p12);
         assert_eq!(gate.metrics().total_active, 0);
         assert_eq!(gate.metrics().current_queued, 0);
     }
