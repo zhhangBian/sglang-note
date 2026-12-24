@@ -721,7 +721,7 @@ def main() -> None:
     parser.add_argument("--namespace", default=None, help="Defaults to served model name")
     parser.add_argument("--max-prefetch-bps", type=int, default=None)
     parser.add_argument("--max-prefetch-concurrency", type=int, default=None)
-    parser.add_argument("--max-ttl-ms", type=int, default=30000)
+    parser.add_argument("--max-ttl-ms", type=int, default=120000)
     parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--duration", type=int, default=600)
     parser.add_argument("--stabilize", type=int, default=60)

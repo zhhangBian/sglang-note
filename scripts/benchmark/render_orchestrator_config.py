@@ -47,7 +47,7 @@ def render_configs(
     bytes_per_token: int | None = None,
     max_prefetch_bps: int | None = None,
     max_prefetch_concurrency: int | None = None,
-    max_ttl_ms: int = 30000,
+    max_ttl_ms: int = 120000,
 ) -> dict[str, Any]:
     baselines = baselines_cfg["baselines"]
     if baseline_name not in baselines:
@@ -145,7 +145,7 @@ def main() -> None:
     parser.add_argument("--bytes-per-token", type=int, default=None)
     parser.add_argument("--max-prefetch-bps", type=int, default=None)
     parser.add_argument("--max-prefetch-concurrency", type=int, default=None)
-    parser.add_argument("--max-ttl-ms", type=int, default=30000)
+    parser.add_argument("--max-ttl-ms", type=int, default=120000)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
 

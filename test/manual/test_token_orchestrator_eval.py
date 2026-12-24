@@ -455,6 +455,9 @@ def test_run_agentx_linker_dry_run_and_guards() -> None:
         assert (out / "receiver-1.json").is_file()
         rcfg0 = json.loads((out / "receiver-0.json").read_text(encoding="utf-8"))
         assert rcfg0["master_metrics_url"].endswith("/metrics")
+        assert rcfg0["max_ttl_ms"] == 120000
+        ocfg = json.loads((out / "orchestrator.json").read_text(encoding="utf-8"))
+        assert ocfg["token_orchestrator"]["max_pin_ttl_ms"] == 120000
 
         # Verify map_lifecycle_mode aligns with Dec 16 agentx_lifecycle.py choices.
         runner_mod = _load_module("run_agentx_linker", SCRIPTS / "run_agentx_linker.py")

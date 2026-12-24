@@ -196,6 +196,7 @@
         "recompute_fallback_enabled": true,
         "bidirectional_feedback_enabled": false,
         "allow_ideal_timing": false,
+        "max_pin_ttl_ms": 120000,
         "segment_chunk_tokens": 16384,
         "max_session_tokens": 524288
       },
@@ -218,6 +219,7 @@
         "recompute_fallback_enabled": true,
         "bidirectional_feedback_enabled": true,
         "allow_ideal_timing": false,
+        "max_pin_ttl_ms": 120000,
         "segment_chunk_tokens": 16384,
         "max_session_tokens": 524288
       },
@@ -240,6 +242,7 @@
         "recompute_fallback_enabled": true,
         "bidirectional_feedback_enabled": true,
         "allow_ideal_timing": true,
+        "max_pin_ttl_ms": 120000,
         "segment_chunk_tokens": 16384,
         "max_session_tokens": 524288
       },
