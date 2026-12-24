@@ -28,8 +28,10 @@ DEFAULT_MAX_TTL_MS = 300_000  # 5 minutes hard upper bound (no permanent PIN)
 DEFAULT_MAX_POLICY_PAGES = 65_536
 DEFAULT_MAX_PREFETCH_CONCURRENCY = 1
 DEFAULT_MAX_PREFETCH_BPS = 2 * 1024 * 1024 * 1024  # 2 GiB/s per-worker cap
-DEFAULT_PREFETCH_CHUNK_PAGES = 16
+DEFAULT_PREFETCH_CHUNK_PAGES = 64
 DEFAULT_PREFETCH_DEDUP_TTL_S = 2.0
+DEFAULT_HIGH_PRIORITY_YIELD_CAP_S = 0.25
+DEFAULT_EVICTION_RATE_WINDOW_S = 60.0
 DEFAULT_EST_OBJECT_BYTES = 16 * 1024 * 1024  # Fallback only if size unknown
 
 VALID_TIER_MODES = frozenset(
@@ -430,11 +432,45 @@ class BoundedPolicyTable:
                 self._refresh_fast_flags_locked(now)
             return policies if any_non_default else None
 
-    def is_deprioritized_page(self, page_hash: str) -> bool:
+    def is_suppressed_page(self, page_hash: str, session_id: str = "") -> bool:
+        if not self.has_active_suppress:
+            return False
+        now = self._clock()
+        with self._lock:
+            if self._pool_suppress_until > now:
+                return True
+            if session_id:
+                sess = self._session_policies.get(session_id)
+                if (
+                    sess is not None
+                    and sess.expires_at > now
+                    and sess.mode == "suppress_l3_write"
+                ):
+                    return True
+            entry = self._page_policies.get(page_hash)
+            if entry is None:
+                return False
+            if entry.expires_at <= now:
+                self._remove_page_policy_locked(page_hash)
+                self._refresh_fast_flags_locked(now)
+                return False
+            return entry.mode == "suppress_l3_write"
+
+    def is_deprioritized_page(self, page_hash: str, session_id: str = "") -> bool:
         if not self.has_active_tier_policies and not self.has_active_suppress:
             return False
         now = self._clock()
         with self._lock:
+            if self._pool_suppress_until > now:
+                return True
+            if session_id:
+                sess = self._session_policies.get(session_id)
+                if (
+                    sess is not None
+                    and sess.expires_at > now
+                    and sess.mode in ("deprioritize_l2", "suppress_l3_write")
+                ):
+                    return True
             entry = self._page_policies.get(page_hash)
             if entry is None:
                 return False
@@ -664,11 +700,19 @@ def parse_prometheus_text(text: str) -> dict[str, float]:
 class MasterMetricsScraper:
     """Best-effort off-loop Mooncake Master /metrics scraper for L2 DRAM telemetry."""
 
-    def __init__(self, metrics_url: str, timeout_s: float = 0.15) -> None:
+    def __init__(
+        self,
+        metrics_url: str,
+        timeout_s: float = 0.15,
+        eviction_rate_window_s: float = DEFAULT_EVICTION_RATE_WINDOW_S,
+    ) -> None:
         self.metrics_url = metrics_url
         self.timeout_s = timeout_s
+        self.eviction_rate_window_s = max(1.0, float(eviction_rate_window_s))
         self._last_evicted_bytes: float | None = None
         self._last_evicted_keys: float | None = None
+        self._elapsed_s: float = 0.0
+        self._evict_history: deque[tuple[float, float]] = deque()
 
     def sample(
         self, window_s: float, est_bytes_per_object: int = DEFAULT_EST_OBJECT_BYTES
@@ -717,20 +761,45 @@ class MasterMetricsScraper:
             ("master_evicted_key_count_mem", "master_evicted_key_count"),
         )
 
+        self._elapsed_s += max(1e-3, float(window_s))
         evict_delta = 0
+        cur_evicted_total: float | None = None
         if evicted_bytes is not None:
+            cur_evicted_total = float(evicted_bytes)
             if self._last_evicted_bytes is not None:
+                if evicted_bytes < self._last_evicted_bytes:
+                    self._evict_history.clear()
                 evict_delta = max(0, int(evicted_bytes - self._last_evicted_bytes))
             self._last_evicted_bytes = evicted_bytes
         elif evicted_keys is not None:
+            cur_evicted_total = float(evicted_keys) * est_bytes_per_object
             if self._last_evicted_keys is not None:
+                if evicted_keys < self._last_evicted_keys:
+                    self._evict_history.clear()
                 key_delta = max(0.0, evicted_keys - self._last_evicted_keys)
                 evict_delta = int(key_delta * est_bytes_per_object)
             self._last_evicted_keys = evicted_keys
 
+        # Smooth discrete batch evictions (e.g. Mooncake 5% watermark batches every ~30s)
+        # over a rolling sliding window so Router T_stay reflects steady-state turnover
+        # instead of oscillating between 0 B/s and 18 GB/s on 500ms scrapes.
+        evict_rate_bps = 0.0
+        if cur_evicted_total is not None:
+            self._evict_history.append((self._elapsed_s, cur_evicted_total))
+            cutoff = self._elapsed_s - self.eviction_rate_window_s
+            while len(self._evict_history) >= 2 and self._evict_history[1][0] <= cutoff:
+                self._evict_history.popleft()
+            if len(self._evict_history) >= 2:
+                oldest_t, oldest_val = self._evict_history[0]
+                span_s = self._elapsed_s - oldest_t
+                if span_s > 0.0:
+                    evict_rate_bps = max(0.0, cur_evicted_total - oldest_val) / span_s
+        elif window_s > 0.0:
+            evict_rate_bps = evict_delta / window_s
+
         out: dict[str, Any] = {
             "dram_eviction_bytes_delta": evict_delta,
-            "dram_eviction_rate_bps": (evict_delta / window_s) if window_s > 0 else 0.0,
+            "dram_eviction_rate_bps": evict_rate_bps,
         }
         if used is not None:
             out["dram_used_bytes"] = max(0, int(used))
@@ -872,20 +941,23 @@ class LinkerTelemetryCollector:
         bytes_read: int,
         elapsed_s: float,
         stall_s: float = 0.0,
+        io_queue_s: float | None = None,
     ) -> None:
         est = max(0, int(est_bytes))
         read_b = max(0, int(bytes_read))
-        elapsed_ms = max(0.0, float(elapsed_s) * 1000.0)
+        io_q_ms = max(
+            0.0, float(elapsed_s if io_queue_s is None else io_queue_s) * 1000.0
+        )
         with self._lock:
             self.active_on_demand_reads = max(0, self.active_on_demand_reads - 1)
             self.inflight_load_bytes = max(0, self.inflight_load_bytes - est)
-            if elapsed_ms > 0.0:
-                self._io_latencies_ms.append(elapsed_ms)
+            if io_q_ms > 0.0:
+                self._io_latencies_ms.append(io_q_ms)
                 if self._io_queue_ewma_ms == 0.0:
-                    self._io_queue_ewma_ms = elapsed_ms
+                    self._io_queue_ewma_ms = io_q_ms
                 else:
                     self._io_queue_ewma_ms = (
-                        0.75 * self._io_queue_ewma_ms + 0.25 * elapsed_ms
+                        0.75 * self._io_queue_ewma_ms + 0.25 * io_q_ms
                     )
             if read_b > 0 and elapsed_s > 0.0:
                 bw = read_b / elapsed_s
@@ -1211,6 +1283,7 @@ class PrefetchScheduler:
         max_prefetch_bps: int = DEFAULT_MAX_PREFETCH_BPS,
         chunk_pages: int = DEFAULT_PREFETCH_CHUNK_PAGES,
         dedup_ttl_s: float = DEFAULT_PREFETCH_DEDUP_TTL_S,
+        high_priority_yield_cap_s: float = DEFAULT_HIGH_PRIORITY_YIELD_CAP_S,
         est_object_bytes: int = DEFAULT_EST_OBJECT_BYTES,
         max_queue_size: int = 256,
         clock: Callable[[], float] = time.monotonic,
@@ -1226,6 +1299,7 @@ class PrefetchScheduler:
         self.max_prefetch_bps = max(0, int(max_prefetch_bps))
         self.chunk_pages = max(1, int(chunk_pages))
         self.dedup_ttl_s = max(0.0, float(dedup_ttl_s))
+        self.high_priority_yield_cap_s = float(high_priority_yield_cap_s)
         self.est_object_bytes = max(1, int(est_object_bytes))
         self.max_queue_size = max(1, int(max_queue_size))
         self._clock = clock
@@ -1248,7 +1322,34 @@ class PrefetchScheduler:
         # Short-TTL physical-key dedup cache.
         self._recent_keys: OrderedDict[str, float] = OrderedDict()
 
+        # Lightweight outcome counters (logged on stop for run-level auditability).
+        self._stats: dict[str, int] = {
+            "submitted_ops": 0,
+            "partial_ops": 0,
+            "already_dram_ops": 0,
+            "expired_ops": 0,
+            "canceled_ops": 0,
+            "budget_capped_ops": 0,
+            "no_eligible_ops": 0,
+            "missing_ops": 0,
+            "yield_events": 0,
+            "submitted_objs": 0,
+            "submitted_bytes": 0,
+            "skipped_dram_pages": 0,
+            "skipped_budget_pages": 0,
+        }
+
         self._workers: list[threading.Thread] = []
+
+    def get_stats(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._stats)
+
+    def _inc_stats(self, **deltas: int) -> None:
+        with self._lock:
+            for k, v in deltas.items():
+                if v:
+                    self._stats[k] = self._stats.get(k, 0) + v
 
     def start(self) -> None:
         with self._lock:
@@ -1273,6 +1374,7 @@ class PrefetchScheduler:
         for t in self._workers:
             t.join(timeout=timeout_s)
         self._workers.clear()
+        logger.info("PrefetchScheduler stats: %s", self.get_stats())
 
     def submit(
         self,
@@ -1293,6 +1395,7 @@ class PrefetchScheduler:
         deadline_mono = now + max(0.0, float(deadline_rel_s))
         if deadline_mono <= now:
             self._telemetry.on_prefetch_outcome(expired=1)
+            self._inc_stats(expired_ops=1)
             self._reply_fn(
                 op_id,
                 {
@@ -1401,6 +1504,7 @@ class PrefetchScheduler:
 
         for item in canceled_queued:
             self._telemetry.on_prefetch_outcome(canceled=1)
+            self._inc_stats(canceled_ops=1)
             elapsed_ms = int(max(0.0, (self._clock() - item.enqueued_mono) * 1000.0))
             self._reply_fn(
                 item.op_id,
@@ -1446,20 +1550,52 @@ class PrefetchScheduler:
             )
 
     def _wait_for_on_demand_idle(self, item: _PrefetchItem) -> bool:
-        """Yield background prefetch strictly while on-demand inference reads run."""
+        """Yield background prefetch strictly while on-demand inference reads run.
+
+        - `on_demand` (rank 0) never yields.
+        - `high` (rank 1, e.g. already-queued returning turns / RL prompt groups)
+          yields for up to `high_priority_yield_cap_s` when 1 on-demand read runs
+          (protecting initial layer loads without starving imminent promotions for
+          10s into deadline expiry), and yields strictly when >= 2 on-demand reads run.
+        - `normal` / `background` (rank >= 2) yield strictly whenever any on-demand
+          read is active.
+        """
         if item.priority_rank == 0:
             return True
-        while True:
-            if self._stop or self._is_canceled(item):
-                return False
-            now = self._clock()
-            if now >= item.deadline_mono:
-                return False
-            with self._telemetry.on_demand_idle_cond:
-                if self._telemetry.active_on_demand_reads == 0:
-                    return True
-                wait_s = min(0.02, max(0.001, item.deadline_mono - now))
-                self._telemetry.on_demand_idle_cond.wait(timeout=wait_s)
+        yield_start = self._clock()
+        yielded = False
+        try:
+            while True:
+                if self._stop or self._is_canceled(item):
+                    return False
+                now = self._clock()
+                if now >= item.deadline_mono:
+                    return False
+                with self._telemetry.on_demand_idle_cond:
+                    active = self._telemetry.active_on_demand_reads
+                    if active == 0:
+                        return True
+                    if (
+                        item.priority_rank == 1
+                        and active == 1
+                        and self.high_priority_yield_cap_s >= 0.0
+                        and (now - yield_start) >= self.high_priority_yield_cap_s
+                    ):
+                        return True
+                    yielded = True
+                    wait_s = min(0.02, max(0.001, item.deadline_mono - now))
+                    if (
+                        item.priority_rank == 1
+                        and active == 1
+                        and self.high_priority_yield_cap_s > 0.0
+                    ):
+                        rem_cap = self.high_priority_yield_cap_s - (now - yield_start)
+                        if rem_cap > 0.0:
+                            wait_s = min(wait_s, max(0.001, rem_cap))
+                    self._telemetry.on_demand_idle_cond.wait(timeout=wait_s)
+        finally:
+            if yielded:
+                self._inc_stats(yield_events=1)
 
     def _acquire_rate_budget(self, num_bytes: int, item: _PrefetchItem) -> bool:
         if self.max_prefetch_bps <= 0 or num_bytes <= 0 or item.priority_rank == 0:
@@ -1553,6 +1689,7 @@ class PrefetchScheduler:
         start_mono = self._clock()
         if self._is_canceled(item):
             self._telemetry.on_prefetch_outcome(canceled=1)
+            self._inc_stats(canceled_ops=1)
             self._reply_fn(
                 item.op_id,
                 {
@@ -1572,6 +1709,7 @@ class PrefetchScheduler:
 
         if start_mono >= item.deadline_mono:
             self._telemetry.on_prefetch_outcome(expired=1)
+            self._inc_stats(expired_ops=1)
             self._reply_fn(
                 item.op_id,
                 {
@@ -1589,14 +1727,25 @@ class PrefetchScheduler:
             )
             return
 
-        # Skip deprioritized pages before expanding.
-        eligible_pages = [
-            h for h in item.pages if not self._policy_table.is_deprioritized_page(h)
-        ]
+        # Skip suppressed pages (and deprioritized pages for speculative normal/background prefetches).
+        # Explicit on_demand/high prefetches override stale write-time deprioritize_l2 hints.
+        if item.priority_rank <= 1:
+            eligible_pages = [
+                h
+                for h in item.pages
+                if not self._policy_table.is_suppressed_page(h, item.session_id)
+            ]
+        else:
+            eligible_pages = [
+                h
+                for h in item.pages
+                if not self._policy_table.is_deprioritized_page(h, item.session_id)
+            ]
         pairs = expand_layout_keys(
             self._layout, eligible_pages, max_objects=item.max_objects
         )
         if not pairs:
+            self._inc_stats(no_eligible_ops=1)
             self._reply_fn(
                 item.op_id,
                 {
@@ -1731,26 +1880,45 @@ class PrefetchScheduler:
                 break
 
         elapsed_ms = int(max(0.0, (self._clock() - start_mono) * 1000.0))
+        stat_deltas: dict[str, int] = {
+            "submitted_objs": submitted_objs,
+            "submitted_bytes": submitted_bytes,
+            "skipped_dram_pages": len(skipped_dram_pages_set),
+            "skipped_budget_pages": len(skipped_budget_pages_set),
+        }
         if canceled_midway:
             self._telemetry.on_prefetch_outcome(canceled=1)
             status = "partial" if submitted_objs > 0 else "cancelled"
             code = "canceled_with_non_retractable" if submitted_objs > 0 else "canceled"
+            stat_deltas["canceled_ops"] = 1
+            if submitted_objs > 0:
+                stat_deltas["partial_ops"] = 1
         elif expired_midway:
             self._telemetry.on_prefetch_outcome(expired=1)
             status = "partial" if submitted_objs > 0 else "expired"
             code = "deadline_exceeded"
+            stat_deltas["expired_ops"] = 1
+            if submitted_objs > 0:
+                stat_deltas["partial_ops"] = 1
         elif submitted_objs == 0 and skipped_dram_pages_set and missing_objs == 0:
             status = "completed"
             code = "already_in_dram"
+            stat_deltas["already_dram_ops"] = 1
         elif submitted_objs == 0 and missing_objs > 0:
             status = "missing"
             code = None
+            stat_deltas["missing_ops"] = 1
         elif budget_exhausted or missing_objs > 0:
             status = "partial" if submitted_objs > 0 else "skipped"
             code = "byte_budget_cap" if budget_exhausted else "partial_missing"
+            stat_deltas["partial_ops"] = 1
+            if budget_exhausted:
+                stat_deltas["budget_capped_ops"] = 1
         else:
             status = "submitted"
             code = None
+            stat_deltas["submitted_ops"] = 1
+        self._inc_stats(**stat_deltas)
 
         self._reply_fn(
             item.op_id,

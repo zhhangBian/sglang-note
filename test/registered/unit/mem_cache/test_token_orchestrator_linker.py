@@ -1333,6 +1333,211 @@ master_evicted_size_bytes_mem 386027758592
         }
         self.assertEqual(linker._estimate_page_bytes(), 8 << 20)
 
+    def test_master_scraper_rolling_eviction_rate_smooths_discrete_batches(self):
+        from unittest.mock import patch
+
+        class _Resp:
+            def __init__(self, body: str) -> None:
+                self._body = body.encode()
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _metrics(evicted: int) -> _Resp:
+            return _Resp(
+                f"master_allocated_bytes 160000000000\n"
+                f"master_total_capacity_bytes 192000000000\n"
+                f"master_evicted_size_bytes_mem {evicted}\n"
+            )
+
+        # Simulate 60s of 1s scrapes with two discrete 9 GB batch evictions (true rate = 300 MB/s),
+        # followed by 65s of idle (rate returns to 0) and a counter reset (Master restart).
+        ev_values = [0] * 10 + [9_000_000_000] * 30 + [18_000_000_000] * 21
+        ev_values += [18_000_000_000] * 65  # >60s with no new evictions
+        ev_values += [1_000_000_000]  # counter reset (restart)
+
+        scraper = MasterMetricsScraper(
+            "http://127.0.0.1:28742/metrics", eviction_rate_window_s=60.0
+        )
+        outputs = []
+        with patch("urllib.request.urlopen", side_effect=[_metrics(v) for v in ev_values]):
+            for _ in ev_values:
+                outputs.append(scraper.sample(window_s=1.0))
+
+        # At t=61s (index 60): 18 GB evicted across 60s window -> 300 MB/s even though evict_delta == 0!
+        steady = outputs[60]
+        self.assertEqual(steady["dram_eviction_bytes_delta"], 0)
+        self.assertAlmostEqual(steady["dram_eviction_rate_bps"], 300_000_000.0, places=1)
+        # After >60s with zero new evictions (index 125), rolling rate decays cleanly to 0.
+        self.assertEqual(outputs[125]["dram_eviction_rate_bps"], 0.0)
+        # After Master counter decrease (restart, index 126), history resets without negative rate.
+        self.assertEqual(outputs[126]["dram_eviction_bytes_delta"], 0)
+        self.assertEqual(outputs[126]["dram_eviction_rate_bps"], 0.0)
+
+    def test_io_queue_telemetry_separates_first_group_latency_from_full_transfer(self):
+        telemetry = LinkerTelemetryCollector()
+        telemetry.on_demand_load_start(8_000_000_000)
+        # Full 64-layer transfer took 8.0s (1 GB/s), but first layer group (I/O queue + group 0) took 0.7s.
+        telemetry.on_demand_load_end(
+            8_000_000_000,
+            8_000_000_000,
+            elapsed_s=8.0,
+            io_queue_s=0.7,
+        )
+        snap = telemetry.snapshot_and_reset_deltas()
+        self.assertAlmostEqual(snap["t_io_queue_ewma_ms"], 700.0, places=1)
+        self.assertAlmostEqual(snap["t_io_queue_p95_ms"], 700.0, places=1)
+        self.assertAlmostEqual(snap["local_load_bw_bps"], 1_000_000_000.0, places=1)
+
+        # Verify MooncakeDirectLinker._complete_groups records group-0 completion timestamp.
+        from concurrent.futures import Future
+
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.layer_done_counter = LayerWiseLoadCounter(num_layers=4)
+        idx = linker.layer_done_counter.update_producer()
+        f0, f1 = Future(), Future()
+        f0.set_result(None)
+        f1.set_result(None)
+        first_ts: list[float] = []
+        done = linker._complete_groups(
+            idx,
+            [range(2), range(2, 4)],
+            [[f0], [f1]],
+            0,
+            block=True,
+            first_group_ts=first_ts,
+        )
+        self.assertEqual(done, 2)
+        self.assertEqual(len(first_ts), 1)
+
+    def test_high_priority_bounded_yield_and_deprioritize_override(self):
+        layout = {
+            "page_size": 64,
+            "key_prefix": "model_",
+            "pools": [{"pool": "kv", "suffixes": ["_tp0_k"], "trailing_pages": 0}],
+        }
+        dispatched: list[str] = []
+        replies: dict[str, dict] = {}
+        hi_done = threading.Event()
+        all_done = threading.Event()
+
+        def _prefetch(keys):
+            dispatched.extend(keys)
+            return [1] * len(keys)
+
+        def _reply(op_id, upd):
+            replies[op_id] = upd
+            if op_id == "op-hi":
+                hi_done.set()
+            if len(replies) >= 4:
+                all_done.set()
+
+        table = BoundedPolicyTable()
+        telemetry = LinkerTelemetryCollector()
+        h_hi, h_bg, h_dep_bg, h_sup = (
+            _page_hash(80),
+            _page_hash(81),
+            _page_hash(82),
+            _page_hash(83),
+        )
+        # Mark h_hi and h_dep_bg as stale deprioritize_l2, and h_sup as suppress_l3_write.
+        table.apply_tier_policy(
+            scope="segment",
+            mode="deprioritize_l2",
+            ttl_ms=5000,
+            session_id="s1",
+            segment_id="seg-stale",
+            pages=[h_hi, h_dep_bg],
+        )
+        table.apply_tier_policy(
+            scope="segment",
+            mode="suppress_l3_write",
+            ttl_ms=5000,
+            session_id="s1",
+            segment_id="seg-sup",
+            pages=[h_sup],
+        )
+
+        sched = PrefetchScheduler(
+            layout=layout,
+            policy_table=table,
+            telemetry=telemetry,
+            prefetch_fn=_prefetch,
+            replica_residency_fn=None,
+            reply_fn=_reply,
+            max_concurrency=2,
+            max_prefetch_bps=0,
+            dedup_ttl_s=0.0,
+            high_priority_yield_cap_s=0.05,
+            est_object_bytes=1024,
+        )
+        telemetry.on_demand_load_start(4096)
+        sched.start()
+        try:
+            # High priority overrides stale deprioritize_l2 and proceeds after 50ms head-start cap.
+            sched.submit(
+                op_id="op-hi",
+                session_id="s1",
+                segment_id="seg-hi",
+                pages=[h_hi],
+                priority_class="high",
+                deadline_rel_s=5.0,
+            )
+            # High priority still respects suppress_l3_write.
+            sched.submit(
+                op_id="op-hi-sup",
+                session_id="s1",
+                segment_id="seg-sup",
+                pages=[h_sup],
+                priority_class="high",
+                deadline_rel_s=5.0,
+            )
+            # Background skips deprioritize_l2 and yields strictly during active on-demand load.
+            sched.submit(
+                op_id="op-bg-dep",
+                session_id="s1",
+                segment_id="seg-bg-dep",
+                pages=[h_dep_bg],
+                priority_class="background",
+                deadline_rel_s=5.0,
+            )
+            sched.submit(
+                op_id="op-bg",
+                session_id="s1",
+                segment_id="seg-bg",
+                pages=[h_bg],
+                priority_class="background",
+                deadline_rel_s=5.0,
+            )
+
+            self.assertTrue(hi_done.wait(timeout=2.0))
+            self.assertIn(f"model_{h_hi}_tp0_k", dispatched)
+            # Background op must still be waiting while active_on_demand_reads == 1!
+            self.assertNotIn(f"model_{h_bg}_tp0_k", dispatched)
+
+            # Complete on-demand read -> background op proceeds.
+            telemetry.on_demand_load_end(4096, 4096, 0.1)
+            self.assertTrue(all_done.wait(timeout=2.0))
+            stats = sched.get_stats()
+        finally:
+            sched.stop()
+
+        self.assertEqual(replies["op-hi"]["status"], "submitted")
+        self.assertEqual(replies["op-hi-sup"]["status"], "skipped")
+        self.assertEqual(replies["op-hi-sup"]["code"], "no_eligible_keys")
+        self.assertEqual(replies["op-bg-dep"]["status"], "skipped")
+        self.assertEqual(replies["op-bg-dep"]["code"], "no_eligible_keys")
+        self.assertEqual(replies["op-bg"]["status"], "submitted")
+        self.assertGreaterEqual(stats["yield_events"], 1)
+        self.assertEqual(stats["submitted_ops"], 2)
+        self.assertEqual(stats["no_eligible_ops"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

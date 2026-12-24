@@ -984,6 +984,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         load_started = False
         load_succeeded = False
         t0 = 0.0
+        first_group_ts: list[float] = []
         try:
             batches: dict[PoolName, tuple[list[str], list[int]]] = {}
             for transfers in request_transfers:
@@ -1059,9 +1060,21 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 # Publish groups that landed during this submit: the next submit
                 # can take longer than the earlier groups' reads.
                 completed = self._complete_groups(
-                    counter_index, groups, futures, completed, block=False
+                    counter_index,
+                    groups,
+                    futures,
+                    completed,
+                    block=False,
+                    first_group_ts=first_group_ts,
                 )
-            self._complete_groups(counter_index, groups, futures, completed, block=True)
+            self._complete_groups(
+                counter_index,
+                groups,
+                futures,
+                completed,
+                block=True,
+                first_group_ts=first_group_ts,
+            )
             load_succeeded = True
         except BaseException as error:
             # Failure wakes consumers, which may release the destination rows.
@@ -1074,10 +1087,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             logger.exception("Mooncake layer-wise load batch failed")
         finally:
             if load_started and telemetry is not None:
+                elapsed_s = time.perf_counter() - t0
+                io_queue_s = (
+                    max(0.0, first_group_ts[0] - t0) if first_group_ts else elapsed_s
+                )
                 telemetry.on_demand_load_end(
                     est_bytes,
                     est_bytes if load_succeeded else 0,
-                    time.perf_counter() - t0,
+                    elapsed_s,
+                    io_queue_s=io_queue_s,
                 )
             if session_keys:
                 try:
@@ -1094,6 +1112,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         completed: int,
         *,
         block: bool,
+        first_group_ts: list[float] | None = None,
     ) -> int:
         """Complete submitted groups in order, from ``completed``; return the next one.
 
@@ -1107,6 +1126,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 return group_index
             for future in group_futures:
                 future.result()
+            if group_index == 0 and first_group_ts is not None and not first_group_ts:
+                first_group_ts.append(time.perf_counter())
             for layer in groups[group_index]:
                 self.layer_done_counter.complete(counter_index, layer)
         return len(futures)

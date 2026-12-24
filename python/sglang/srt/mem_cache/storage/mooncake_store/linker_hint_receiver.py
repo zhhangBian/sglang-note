@@ -27,6 +27,7 @@ from typing import Any
 
 from sglang.srt.mem_cache.storage.mooncake_store.token_orchestrator_policy import (
     DEFAULT_EST_OBJECT_BYTES,
+    DEFAULT_HIGH_PRIORITY_YIELD_CAP_S,
     DEFAULT_MAX_PREFETCH_BPS,
     DEFAULT_MAX_PREFETCH_CONCURRENCY,
     DEFAULT_MAX_TTL_MS,
@@ -322,6 +323,11 @@ class LinkerHintReceiver:
         dedup_ttl_s = float(
             self.config.get("prefetch_dedup_ttl_s", DEFAULT_PREFETCH_DEDUP_TTL_S)
         )
+        high_yield_cap_s = float(
+            self.config.get(
+                "high_priority_yield_cap_s", DEFAULT_HIGH_PRIORITY_YIELD_CAP_S
+            )
+        )
         est_obj_bytes = int(
             self.config.get("est_object_bytes", DEFAULT_EST_OBJECT_BYTES)
         )
@@ -343,6 +349,7 @@ class LinkerHintReceiver:
             max_prefetch_bps=max_bps,
             chunk_pages=chunk_pages,
             dedup_ttl_s=dedup_ttl_s,
+            high_priority_yield_cap_s=high_yield_cap_s,
             est_object_bytes=self._est_object_bytes,
             clock=self._clock,
         )
