@@ -233,32 +233,32 @@ pub fn decide_tier_policy(
     let score = (value / (value + 1.0)) as f32;
 
     // Deprioritize cold exclusive tails once DRAM enters the warm operating band
-    // (preserving soft-pin space for shared/high-value multi-turn prefix segments).
+    // (preserving soft-pin space for genuinely shared multi-session prefix segments).
     let l2_warm_water = if config.l2_high_water > 0.0 {
         (0.5 * (config.l2_low_water + config.l2_high_water)).min(config.l2_high_water)
     } else {
         0.0
     };
-    if matches!(
-        seg.kind,
-        SegmentKind::SharedSystem | SegmentKind::SharedAncestor
-    ) {
-        // Mooncake 0.3.14 applies soft_pin TTL at write time: grant shared prefixes the full
-        // bounded `max_pin_ttl_ms` on write (still immediately released via RELEASE_SEGMENT).
+    let is_proven_shared = seg.shared_refs >= 2;
+    if is_proven_shared
+        && matches!(
+            seg.kind,
+            SegmentKind::SharedSystem | SegmentKind::SharedAncestor | SegmentKind::HistoryChunk
+        )
+    {
+        // Mooncake 0.3.14 applies soft_pin TTL at write time: grant genuinely shared prefixes
+        // (`shared_refs >= 2`, e.g., RL groups / shared system prompts / forked branches) the
+        // full bounded `max_pin_ttl_ms` on write (still immediately released via RELEASE_SEGMENT).
         TierPolicyPayload {
             scope: TierScope::Segment,
             mode: TierMode::PreferDram,
             priority_score: score,
             ttl_ms: config.max_pin_ttl_ms,
             revision,
-            reason: Some(if seg.shared_refs >= 2 {
-                "shared_high_value".into()
-            } else {
-                "shared_prefix_bounded_pin".into()
-            }),
+            reason: Some("shared_high_value".into()),
         }
     } else if seg.kind == SegmentKind::ExclusiveTail
-        && seg.shared_refs <= 1
+        && !is_proven_shared
         && (pressure.l2_utilization >= l2_warm_water || t_use_ms > config.max_pin_ttl_ms as f64)
     {
         TierPolicyPayload {
@@ -269,10 +269,14 @@ pub fn decide_tier_policy(
             revision,
             reason: Some("cold_exclusive_tail".into()),
         }
-    } else if value >= dynamic_threshold
+    } else if pressure.l2_utilization < config.l2_low_water
+        && value >= dynamic_threshold
         && (wait.confidence >= config.min_prefetch_confidence
             || (is_prior_fallback && seg.kind == SegmentKind::HistoryChunk))
     {
+        // Only soft-pin single-session segments (`shared_refs == 1`) while L2 DRAM still has
+        // abundant headroom (`< l2_low_water`); once DRAM is warm, reserving SoftPin strictly
+        // for `shared_refs >= 2` avoids shrinking the active unpinned FIFO pool.
         TierPolicyPayload {
             scope: TierScope::Segment,
             mode: TierMode::PreferDram,
@@ -820,9 +824,11 @@ mod tests {
         assert_eq!(p_sys_cold.mode, TierMode::PreferDram);
         assert_eq!(p_sys_cold.ttl_ms, cfg.max_pin_ttl_ms);
 
-        // Value(s) normalization keeps multi-turn HistoryChunk eligible for PreferDram under
-        // steady-state 0.83 DRAM across 32B (256 KiB/tok) and 30B-MoE (98 KiB/tok) while
-        // keeping single-session ExclusiveTail DeprioritizeL2!
+        // Under warm L2 DRAM (0.83 >= l2_low_water 0.55):
+        // - Proven shared prefixes (`shared_refs >= 2`) earn PreferDram (120s bounded TTL);
+        // - Unshared single-session HistoryChunk (`shared_refs == 1`, e.g. cache-busted Turn 0)
+        //   stays Normal so it never shrinks the active unpinned FIFO pool;
+        // - Unshared ExclusiveTail gets DeprioritizeL2!
         tele.update_worker(
             "http://w0:30000",
             "pool",
@@ -835,6 +841,7 @@ mod tests {
             now,
         );
         let hist = sample_segment(16_384, 1, SegmentKind::HistoryChunk);
+        let unshared_sys = sample_segment(4_096, 1, SegmentKind::SharedSystem);
         let active_wait = WaitEstimate {
             will_return: true,
             remaining_ms: 2_000.0,
@@ -842,7 +849,7 @@ mod tests {
             survivor_samples: 12,
             source: EstimateSource::Global,
         };
-        let p_hist_32b = decide_tier_policy(
+        let p_hist_warm = decide_tier_policy(
             &hist,
             65_536,
             &active_wait,
@@ -852,8 +859,18 @@ mod tests {
             &cfg,
             now,
         );
-        assert_eq!(p_hist_32b.mode, TierMode::PreferDram);
-        assert!(p_hist_32b.ttl_ms >= 60_000 && p_hist_32b.ttl_ms <= cfg.max_pin_ttl_ms);
+        assert_eq!(p_hist_warm.mode, TierMode::Normal);
+        let p_unshared_sys = decide_tier_policy(
+            &unshared_sys,
+            65_536,
+            &active_wait,
+            "http://w0:30000",
+            1,
+            &tele,
+            &cfg,
+            now,
+        );
+        assert_eq!(p_unshared_sys.mode, TierMode::Normal);
         let p_tail_steady = decide_tier_policy(
             &cold_tail,
             65_536,
@@ -865,6 +882,32 @@ mod tests {
             now,
         );
         assert_eq!(p_tail_steady.mode, TierMode::DeprioritizeL2);
+
+        // Under cold L2 DRAM (0.40 < l2_low_water 0.55): single-session HistoryChunk elastically
+        // uses PreferDram without risking FIFO shrinkage.
+        tele.update_worker(
+            "http://w0:30000",
+            "pool",
+            WorkerTelemetry {
+                dram_occupancy: 0.40,
+                t_queue_est_ms: 75_000.0,
+                ..Default::default()
+            },
+            None,
+            now,
+        );
+        let p_hist_cold = decide_tier_policy(
+            &hist,
+            65_536,
+            &active_wait,
+            "http://w0:30000",
+            1,
+            &tele,
+            &cfg,
+            now,
+        );
+        assert_eq!(p_hist_cold.mode, TierMode::PreferDram);
+        assert!(p_hist_cold.ttl_ms >= 60_000 && p_hist_cold.ttl_ms <= cfg.max_pin_ttl_ms);
 
         // Model-density invariance: same dimensionless score across 256 KiB/tok and 98 KiB/tok.
         let mut moe_cfg = cfg.clone();
@@ -1120,6 +1163,72 @@ mod tests {
         assert!(
             matches!(d_steady, SegmentPrefetchDecision::Admit(_)),
             "expected Admit in Mooncake 0.83 steady band during queue wait, got {d_steady:?}"
+        );
+
+        // Also verify real group-0 low io_queue (~800ms) + slow measured SSD local_load_bw_bps
+        // (~2.2 GB/s) does NOT cancel SSD-vs-DRAM savings or falsely reject p=1.0 queued arrival!
+        tele.update_worker(
+            "http://w0:30000",
+            "pool",
+            WorkerTelemetry {
+                dram_occupancy: 0.83,
+                dram_capacity_bytes: 192 * (1 << 30),
+                dram_eviction_rate_bps: 300_000_000.0,
+                waiting_reqs: 6,
+                t_queue_est_ms: 75_000.0,
+                t_io_queue_ewma_ms: 800.0,
+                local_load_bw_bps: 2_200_000_000.0,
+                active_on_demand_reads: 1,
+                prefill_tok_per_sec: Some(5_500.0),
+                ..Default::default()
+            },
+            None,
+            now,
+        );
+        assert!(
+            dram_xfer_ms(hist.bytes, "http://w0:30000", &tele, &cfg, now) < 300.0,
+            "dram_xfer_ms must use DRAM bus speed, not slow SSD local_load_bw_bps"
+        );
+        let d_group0 = evaluate_prefetch_admission(
+            &hist,
+            49_152,
+            &arrived,
+            "http://w0:30000",
+            6,
+            false,
+            "tok-group0".into(),
+            &tele,
+            &cfg,
+            now,
+        );
+        assert!(
+            matches!(d_group0, SegmentPrefetchDecision::Admit(_)),
+            "queued arrival (p=1.0) under true group-0 io_queue (800ms) must Admit, got {d_group0:?}"
+        );
+        let low_conf_spec = WaitEstimate {
+            will_return: true,
+            remaining_ms: 1_500.0,
+            confidence: 0.25,
+            survivor_samples: 6,
+            source: EstimateSource::Global,
+        };
+        let d_low_conf = evaluate_prefetch_admission(
+            &hist,
+            49_152,
+            &low_conf_spec,
+            "http://w0:30000",
+            6,
+            false,
+            "tok-low-conf".into(),
+            &tele,
+            &cfg,
+            now,
+        );
+        assert_eq!(
+            d_low_conf,
+            SegmentPrefetchDecision::Skip {
+                reason: "shadow_cost_exceeds_benefit"
+            }
         );
 
         // Above high watermark (0.88 >= 0.86): exclusive tail is blocked while shared prefix still admits.

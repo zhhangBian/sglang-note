@@ -131,15 +131,16 @@ impl WorkerSnapshot {
     pub fn effective_ssd_bw_bps(&self, config: &TokenOrchestratorConfig, now: Instant) -> f64 {
         if self.is_fresh(now)
             && (self.telemetry.active_on_demand_reads > 0
-                || self.telemetry.t_io_queue_ewma_ms >= 500.0)
+                || self.telemetry.t_io_queue_ewma_ms >= 250.0)
             && self.telemetry.local_load_bw_bps.is_finite()
             && self.telemetry.local_load_bw_bps >= 100_000_000.0
         {
-            // Bound measured bandwidth to physical SSD range so DRAM-only bursts don't distort it.
+            // Bound measured bandwidth to physical SSD range (<= default_ssd_bw_bps) so
+            // mixed DRAM+SSD load EWMAs cannot overstate pure SSD throughput.
             return self
                 .telemetry
                 .local_load_bw_bps
-                .clamp(250_000_000.0, config.default_ssd_bw_bps * 2.0);
+                .clamp(250_000_000.0, config.default_ssd_bw_bps);
         }
         config.default_ssd_bw_bps
     }
@@ -159,10 +160,14 @@ impl WorkerSnapshot {
         config.default_prefill_tok_per_sec
     }
 
+    /// Effective L2 DRAM -> GPU bus bandwidth (bytes/s). Never allows slow L3 SSD
+    /// `local_load_bw_bps` measurements to masquerade as DRAM transfer speed (which would
+    /// cancel SSD-vs-DRAM savings in `dT_saved` and inflate `C_local_bw` by >10x).
     pub fn effective_local_bw_bps(&self, config: &TokenOrchestratorConfig, now: Instant) -> f64 {
+        let dram_floor = (config.default_dram_bw_bps * 0.5).max(1e9);
         if self.is_fresh(now)
             && self.telemetry.local_load_bw_bps.is_finite()
-            && self.telemetry.local_load_bw_bps > 1e6
+            && self.telemetry.local_load_bw_bps >= dram_floor
         {
             return self.telemetry.local_load_bw_bps;
         }

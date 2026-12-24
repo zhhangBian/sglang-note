@@ -1471,12 +1471,12 @@ async fn token_orchestrator_v2_enforces_strict_soft_pin_dram_budget_cap() {
         }),
     )
     .await;
-    let _recv = fixture
+    let recv = fixture
         .v2_receiver(
             &engine,
             "linker-w0",
             json!({
-                "dram_occupancy": 0.60,
+                "dram_occupancy": 0.83,
                 "dram_capacity_bytes": 40 * 1024 * 1024,
                 "t_io_queue_ewma_ms": 100.0,
                 "prefill_tok_per_sec": 5_500.0
@@ -1484,8 +1484,54 @@ async fn token_orchestrator_v2_enforces_strict_soft_pin_dram_budget_cap() {
         )
         .await;
 
-    // 192 tokens -> 3 segments of 64 tok (16 MiB each): 2 HistoryChunks + 1 ExclusiveTail.
-    // 45% of 40 MiB = 18 MiB -> only 1 HistoryChunk (16 MiB) fits; 2nd must be downgraded!
+    // 1. Under warm DRAM (0.83 >= l2_low_water=0.55), an unshared single-session prompt
+    // (shared_refs == 1) must NOT consume SoftPin budget (active_soft_pin_bytes == 0).
+    let resp_warm = fixture
+        .post(
+            "/generate",
+            json!({
+                "input_ids": (1000..1192).collect::<Vec<u32>>(),
+                "kv_context": {
+                    "session_id": "s-unshared-warm",
+                    "incarnation": "inc-1",
+                    "branch_id": "main",
+                    "revision": 1,
+                    "branch_revision": 1,
+                    "request_id": "r-warm-1",
+                    "request_incarnation": "once"
+                }
+            }),
+        )
+        .header(AUTH, "Bearer secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let _: Value = resp_warm.json().await.unwrap();
+    let url = format!("{}{CAPS}", fixture.server.0);
+    sleep(Duration::from_millis(60)).await;
+    let caps_warm = data(fixture.client.get(&url).bearer_auth("secret")).await;
+    assert_eq!(
+        caps_warm["token_orchestrator"]["active_soft_pin_bytes"]
+            .as_u64()
+            .unwrap(),
+        0,
+        "unshared single-session segments must not consume SoftPin DRAM under warm L2"
+    );
+
+    // 2. Under cold DRAM (< l2_low_water=0.55), elastic HistoryChunk SoftPin is active AND
+    // strictly bounded by 45% of 40 MiB (18 MiB -> 1st 16 MiB fits, 2nd downgraded).
+    recv.tele_tx
+        .send(json!({
+            "dram_occupancy": 0.45,
+            "dram_capacity_bytes": 40 * 1024 * 1024,
+            "t_io_queue_ewma_ms": 100.0,
+            "prefill_tok_per_sec": 5_500.0
+        }))
+        .unwrap();
+    sleep(Duration::from_millis(60)).await;
+
     let resp = fixture
         .post(
             "/generate",
@@ -1510,7 +1556,6 @@ async fn token_orchestrator_v2_enforces_strict_soft_pin_dram_budget_cap() {
         .unwrap();
     let _: Value = resp.json().await.unwrap();
 
-    let url = format!("{}{CAPS}", fixture.server.0);
     let deadline = Instant::now() + WAIT;
     loop {
         let caps = data(fixture.client.get(&url).bearer_auth("secret")).await;
