@@ -396,6 +396,9 @@ impl GateState {
         config: &TokenOrchestratorConfig,
         now: Instant,
     ) -> bool {
+        if config.dispatch_hard_aging_deadline_ms == 0 {
+            return false;
+        }
         let hard_deadline = config
             .dispatch_hard_aging_deadline_ms
             .max(config.dispatch_aging_deadline_ms)
@@ -804,12 +807,14 @@ impl GateState {
             .as_secs_f64()
             * 1000.0;
         let deadline = config.dispatch_aging_deadline_ms.max(100) as f64;
-        let hard_deadline = config
-            .dispatch_hard_aging_deadline_ms
-            .max(config.dispatch_aging_deadline_ms)
-            .max(100) as f64;
         let soft_aged = !waiter.in_cohort && wait_ms >= deadline;
-        let hard_aged = !waiter.in_cohort && wait_ms >= hard_deadline;
+        let hard_aged = config.dispatch_hard_aging_deadline_ms > 0 && {
+            let hard_deadline = config
+                .dispatch_hard_aging_deadline_ms
+                .max(config.dispatch_aging_deadline_ms)
+                .max(100) as f64;
+            !waiter.in_cohort && wait_ms >= hard_deadline
+        };
         let score = if hard_aged {
             // Strict top priority over even L1Hot arrivals once hard-aging SLA deadline hits.
             -1_000_000.0 - wait_ms
@@ -1665,6 +1670,81 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(p12);
+        assert_eq!(gate.metrics().total_active, 0);
+        assert_eq!(gate.metrics().current_queued, 0);
+    }
+
+    #[tokio::test]
+    async fn default_hard_aging_disabled_preserves_l1_cohort_without_preemption() {
+        let cfg = TokenOrchestratorConfig {
+            enabled: true,
+            dispatch_gate_enabled: true,
+            dispatch_max_active_per_worker: 2,
+            dispatch_aging_deadline_ms: 100,
+            ..Default::default()
+        };
+        assert_eq!(cfg.dispatch_hard_aging_deadline_ms, 0);
+        let tele = Arc::new(RwLock::new(ClusterTelemetry::new()));
+        let gate = Arc::new(DispatchGate::new(cfg, Arc::clone(&tele), None));
+
+        let p_hot0 = gate
+            .acquire(req("s-hot", &["http://w0"], 65_536))
+            .await
+            .unwrap();
+        drop(p_hot0);
+
+        let p1 = gate
+            .acquire(req("s1", &["http://w0"], 80_000))
+            .await
+            .unwrap();
+        let p2 = gate
+            .acquire(req("s2", &["http://w0"], 80_000))
+            .await
+            .unwrap();
+        {
+            let mut t = tele.write().unwrap();
+            t.update_worker(
+                "http://w0",
+                "pool",
+                WorkerTelemetry {
+                    dram_occupancy: 0.80,
+                    gpu_kv_usage_ratio: Some(0.87),
+                    gpu_kv_total_tokens: Some(262_144),
+                    ..Default::default()
+                },
+                None,
+                Instant::now(),
+            );
+        }
+
+        let g_c1 = Arc::clone(&gate);
+        let h_c1 = tokio::spawn(async move {
+            g_c1.acquire(req("s-cold-wait", &["http://w0"], 65_536))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(160)).await;
+
+        // With default hard_aging=0, L1Hot still fast-tracks cleanly while cold waiter stays
+        // strictly gated behind base_cap (never preempting L1Hot or triggering hard-aged promotion).
+        let p_hot1 = tokio::time::timeout(
+            Duration::from_millis(150),
+            gate.acquire(req("s-hot", &["http://w0"], 70_000)),
+        )
+        .await
+        .expect("L1Hot must not be preempted when hard aging is disabled")
+        .unwrap();
+        assert_eq!(gate.metrics().hard_aged_promotions, 0);
+        assert_eq!(gate.metrics().current_queued, 1);
+
+        drop(p_hot1);
+        drop(p1);
+        drop(p2);
+        let p_c1 = tokio::time::timeout(Duration::from_millis(200), h_c1)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(p_c1);
         assert_eq!(gate.metrics().total_active, 0);
         assert_eq!(gate.metrics().current_queued, 0);
     }

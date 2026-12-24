@@ -136,8 +136,9 @@ pub struct TokenOrchestratorConfig {
     /// One-at-a-time anti-starvation aging deadline (ms) for waiting non-cohort sessions.
     #[serde(default = "default_dispatch_aging_deadline_ms")]
     pub dispatch_aging_deadline_ms: u64,
-    /// Hard-aging Tail SLA deadline (ms) at which the SINGLE oldest waiting non-cohort session
-    /// preempts even Tier-0 L1-hot arrivals (paced 1 every 8s per worker) to cap p95/p99 TTFT.
+    /// Optional hard-aging Tail SLA deadline (ms). Defaults to `0` (disabled, preserving the
+    /// L1 working-set cohort without preempting L1Hot or exceeding `base_cap`); when `>= 100`,
+    /// opts into one-at-a-time hard-aging preemption (`p3d` ablation knob).
     #[serde(default = "default_dispatch_hard_aging_deadline_ms")]
     pub dispatch_hard_aging_deadline_ms: u64,
     /// Idle window (ms) during which a session stays a member of its worker's active cohort.
@@ -227,7 +228,8 @@ impl TokenOrchestratorConfig {
                 && self.estimator_window_size >= 8
                 && self.dispatch_max_active_per_worker > 0
                 && self.dispatch_aging_deadline_ms >= 100
-                && self.dispatch_hard_aging_deadline_ms >= 100
+                && (self.dispatch_hard_aging_deadline_ms == 0
+                    || self.dispatch_hard_aging_deadline_ms >= 100)
                 && self.dispatch_l1_token_window >= 64,
             "token_orchestrator rates and budgets must be positive"
         );
@@ -285,7 +287,7 @@ fn default_dispatch_aging_deadline_ms() -> u64 {
     60_000
 }
 fn default_dispatch_hard_aging_deadline_ms() -> u64 {
-    85_000
+    0
 }
 fn default_dispatch_cohort_idle_timeout_ms() -> u64 {
     45_000
