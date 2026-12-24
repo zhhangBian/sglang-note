@@ -23,6 +23,10 @@ use crate::{
 use std::collections::VecDeque;
 
 const MAX_V2_OUTBOX: usize = 256;
+const UNSHARED_PROMO_CHURN_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum fraction of cluster Mooncake DRAM that unshared (`shared_refs == 1`) proactive
+/// promotions may consume per 60s window while DRAM is operating inside the warm eviction band.
+const MAX_UNSHARED_PROMO_DRAM_FRAC_PER_MIN: f64 = 0.03;
 
 /// Target peer selection policy for an automated v2 ZMQ hint.
 #[derive(Clone, Debug)]
@@ -107,6 +111,9 @@ pub(super) struct OrchestratorV2 {
     /// Active soft-pinned segments (`segment_id -> (bytes, expires_at)`) enforcing the strict
     /// `max_soft_pin_dram_ratio` (default 45%) cluster DRAM cap.
     pub active_soft_pins: BTreeMap<String, (u64, Instant)>,
+    /// Rolling 60s window of unshared (`shared_refs == 1`) proactive promotion bytes so FIFO
+    /// churn under warm L2 stays bounded near natural eviction baseline.
+    pub recent_unshared_promotions: VecDeque<(Instant, u64)>,
     pub metrics: V2Metrics,
     pub last_planner_tick: Instant,
 }
@@ -123,9 +130,27 @@ impl OrchestratorV2 {
             inflight: BTreeMap::new(),
             last_recompute_decision: BTreeMap::new(),
             active_soft_pins: BTreeMap::new(),
+            recent_unshared_promotions: VecDeque::new(),
             metrics: V2Metrics::default(),
             last_planner_tick: Instant::now(),
         }
+    }
+
+    pub fn unshared_promo_bytes_in_window(&mut self, now: Instant) -> u64 {
+        while self
+            .recent_unshared_promotions
+            .front()
+            .is_some_and(|&(at, _)| now.saturating_duration_since(at) > UNSHARED_PROMO_CHURN_WINDOW)
+        {
+            self.recent_unshared_promotions.pop_front();
+        }
+        self.recent_unshared_promotions
+            .iter()
+            .fold(0u64, |acc, &(_, b)| acc.saturating_add(b))
+    }
+
+    pub fn record_unshared_promo(&mut self, now: Instant, bytes: u64) {
+        self.recent_unshared_promotions.push_back((now, bytes));
     }
 
     pub fn prune_soft_pins(&mut self, now: Instant) -> u64 {
@@ -608,15 +633,47 @@ impl Actor {
                 .get(sid)
                 .map(|s| s.prefetched_this_wait.clone())
                 .unwrap_or_default();
+            let pressure_now = self.v2.telemetry.pressure(&cfg, at);
+            // Under warm DRAM near the eviction watermark, limit unshared queued-arrival
+            // promotions to at most 1 leading prefix segment so we stay inside post-eviction
+            // headroom without cascading extra FIFO eviction cycles; allow up to 4 segments
+            // when DRAM has clear headroom or for shared prefixes (`shared_refs >= 2`).
+            let warm_eviction_band =
+                pressure_now.l2_utilization >= (cfg.l2_high_water - 0.06).max(cfg.l2_low_water);
+            let max_unshared_on_arrival = if warm_eviction_band { 1usize } else { 4usize };
+            let unshared_promo_cap_bytes = if cfg.shadow_cost_gating_enabled
+                && warm_eviction_band
+                && pressure_now.cluster_dram_capacity_bytes > 0
+            {
+                Some(
+                    (pressure_now.cluster_dram_capacity_bytes as f64
+                        * MAX_UNSHARED_PROMO_DRAM_FRAC_PER_MIN) as u64,
+                )
+            } else {
+                None
+            };
+            let mut recent_unshared_bytes = self.v2.unshared_promo_bytes_in_window(at);
             let mut admitted_on_arrival = 0usize;
+            let mut admitted_unshared = 0usize;
             for seg in &segments {
                 if admitted_on_arrival >= 4 {
                     break;
                 }
+                let is_shared = seg.shared_refs >= 2;
+                if !is_shared && admitted_unshared >= max_unshared_on_arrival {
+                    continue;
+                }
                 if seg.kind == SegmentKind::CompactedHistory
                     || already_prefetched.contains(&seg.segment_id)
-                    || (seg.end_token > prev_end_token && seg.shared_refs < 2)
+                    || (seg.end_token > prev_end_token && !is_shared)
                 {
+                    continue;
+                }
+                if !is_shared
+                    && unshared_promo_cap_bytes
+                        .is_some_and(|cap| recent_unshared_bytes.saturating_add(seg.bytes) > cap)
+                {
+                    self.v2.record_prefetch_skip("unshared_promo_churn_budget");
                     continue;
                 }
                 let cancel_token = format!("pf-arr-{sid}-{policy_rev}-{}", seg.start_token);
@@ -669,6 +726,11 @@ impl Actor {
                             deadline: at + Duration::from_millis(deadline_ms),
                         });
                         admitted_on_arrival += 1;
+                        if !is_shared {
+                            admitted_unshared += 1;
+                            recent_unshared_bytes = recent_unshared_bytes.saturating_add(seg.bytes);
+                            self.v2.record_unshared_promo(at, seg.bytes);
+                        }
                     }
                     SegmentPrefetchDecision::FallbackRecompute { .. } => {
                         self.v2.record_prefetch_skip("arrival_fallback_recompute");
@@ -942,10 +1004,35 @@ impl Actor {
                 .worker(&sess.last_worker)
                 .map(|w| w.est_queue_wait_ms(0, 0, &cfg, now))
                 .unwrap_or(0.0);
+            let warm_eviction_band =
+                pressure.l2_utilization >= (cfg.l2_high_water - 0.06).max(cfg.l2_low_water);
+            let unshared_promo_cap_bytes = if cfg.shadow_cost_gating_enabled
+                && warm_eviction_band
+                && pressure.cluster_dram_capacity_bytes > 0
+            {
+                Some(
+                    (pressure.cluster_dram_capacity_bytes as f64
+                        * MAX_UNSHARED_PROMO_DRAM_FRAC_PER_MIN) as u64,
+                )
+            } else {
+                None
+            };
             for seg in segments {
                 if sess.prefetched_this_wait.contains(&seg.segment_id)
                     || seg.kind == SegmentKind::CompactedHistory
                 {
+                    continue;
+                }
+                let is_shared = seg.shared_refs >= 2 || is_rl_high_conf;
+                if !is_shared
+                    && unshared_promo_cap_bytes.is_some_and(|cap| {
+                        self.v2
+                            .unshared_promo_bytes_in_window(now)
+                            .saturating_add(seg.bytes)
+                            > cap
+                    })
+                {
+                    self.v2.record_prefetch_skip("unshared_promo_churn_budget");
                     continue;
                 }
                 let cancel_token = format!("pf-{}-{}-{}", sid, seg.start_token, self.serial + 1);
@@ -963,6 +1050,9 @@ impl Actor {
                 );
                 match decision {
                     SegmentPrefetchDecision::Admit(payload) => {
+                        if !is_shared {
+                            self.v2.record_unshared_promo(now, seg.bytes);
+                        }
                         let target_worker = self
                             .transport
                             .workers_in_domain(&sess.domain, Hint::PrefetchSegment);
@@ -1479,6 +1569,7 @@ impl Actor {
             self.v2.telemetry.invalidate_all_cache_state();
             self.v2.last_recompute_decision.clear();
             self.v2.active_soft_pins.clear();
+            self.v2.recent_unshared_promotions.clear();
             self.v2.outbox.clear();
             if let Ok(mut guard) = self.shared.write() {
                 guard.session_last_worker.clear();

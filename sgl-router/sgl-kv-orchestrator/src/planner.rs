@@ -429,11 +429,18 @@ pub fn evaluate_prefetch_admission(
     let dt_saved_ms = (critical_path_without_prefetch - t_xfer_dram_ms).max(0.0)
         * (seg.shared_refs.max(1) as f64).min(4.0);
     let shadow = telemetry.shadow_costs(worker_url, seg.bytes, config, now);
-    // Speculative prefetches (low `p`) bear full shared-L3 waste penalty; guaranteed queued
-    // turns (`p -> 1.0`) will read those exact SSD bytes anyway, so only pacing contention (25%)
-    // + full DRAM eviction & local bus costs apply.
-    let effective_shared_io_ms =
-        shadow.c_shared_io_ms * (0.25 + 0.75 * (1.0 - wait.confidence.clamp(0.0, 1.0)));
+    // Unshared promotions into a near-full FIFO pool (`occ >= l2_high_water - 0.05`) displace
+    // live DRAM blocks and trigger extra victim L3 re-reads later, so they pay full shared-L3
+    // cost; shared prefixes (`shared_refs >= 2` / RL groups) or promotions with real DRAM
+    // headroom discount the guaranteed `p -> 1.0` component to pacing contention (25%).
+    let allow_shared_io_discount = seg.shared_refs >= 2
+        || is_rl_high_confidence
+        || pressure.l2_utilization < (config.l2_high_water - 0.05).max(config.l2_low_water);
+    let effective_shared_io_ms = if allow_shared_io_discount {
+        shadow.c_shared_io_ms * (0.25 + 0.75 * (1.0 - wait.confidence.clamp(0.0, 1.0)))
+    } else {
+        shadow.c_shared_io_ms
+    };
     let effective_shadow_ms = shadow.c_evict_ms + shadow.c_local_bw_ms + effective_shared_io_ms;
     if config.shadow_cost_gating_enabled && wait.confidence * dt_saved_ms <= effective_shadow_ms {
         return SegmentPrefetchDecision::Skip {
@@ -1122,18 +1129,20 @@ mod tests {
         let cfg = TokenOrchestratorConfig::default();
         let now = Instant::now();
         let mut tele = ClusterTelemetry::new();
-        // Steady-state Mooncake operating band (0.83 < 0.86 high watermark) with deep queue:
+        // Post-eviction dip (0.805 < 0.86 high watermark) with deep queue:
         // arriving/queued turn (`wait=0, p=1.0`, 96K total prompt, T_stay=500s) MUST admit!
         tele.update_worker(
             "http://w0:30000",
             "pool",
             WorkerTelemetry {
-                dram_occupancy: 0.83,
+                dram_occupancy: 0.805,
                 dram_capacity_bytes: 192 * (1 << 30),
-                dram_eviction_rate_bps: 300_000_000.0, // T_stay ~ 687s >> T_queue 80s
+                dram_eviction_rate_bps: 300_000_000.0, // T_stay ~ 580s >> T_queue 80s
                 waiting_reqs: 8,
                 t_queue_est_ms: 80_000.0,
-                t_io_queue_ewma_ms: 5_000.0,
+                t_io_queue_ewma_ms: 800.0,
+                local_load_bw_bps: 2_200_000_000.0,
+                active_on_demand_reads: 1,
                 prefill_tok_per_sec: Some(5_500.0),
                 ..Default::default()
             },
@@ -1148,30 +1157,36 @@ mod tests {
             source: EstimateSource::Session,
         };
         let hist = sample_segment(16_384, 1, SegmentKind::HistoryChunk);
-        let d_steady = evaluate_prefetch_admission(
+        assert!(
+            dram_xfer_ms(hist.bytes, "http://w0:30000", &tele, &cfg, now) < 300.0,
+            "dram_xfer_ms must use DRAM bus speed, not slow SSD local_load_bw_bps"
+        );
+        let d_post_evict_dip = evaluate_prefetch_admission(
             &hist,
             98_304,
             &arrived,
             "http://w0:30000",
             8,
             false,
-            "tok-steady".into(),
+            "tok-dip".into(),
             &tele,
             &cfg,
             now,
         );
         assert!(
-            matches!(d_steady, SegmentPrefetchDecision::Admit(_)),
-            "expected Admit in Mooncake 0.83 steady band during queue wait, got {d_steady:?}"
+            matches!(d_post_evict_dip, SegmentPrefetchDecision::Admit(_)),
+            "expected Admit in post-eviction dip (0.805) during queue wait, got {d_post_evict_dip:?}"
         );
 
-        // Also verify real group-0 low io_queue (~800ms) + slow measured SSD local_load_bw_bps
-        // (~2.2 GB/s) does NOT cancel SSD-vs-DRAM savings or falsely reject p=1.0 queued arrival!
+        // Upper half of FIFO eviction band (0.835 with active evictions): true physical
+        // 1-for-1 FIFO victim displacement cost `C_evict` MUST block unshared (`shared_refs=1`)
+        // queued-arrival promotions (preventing 46-eviction churn!), while STILL admitting
+        // genuinely shared segments (`shared_refs >= 2`) whose 2x-4x savings beat 1x displacement!
         tele.update_worker(
             "http://w0:30000",
             "pool",
             WorkerTelemetry {
-                dram_occupancy: 0.83,
+                dram_occupancy: 0.835,
                 dram_capacity_bytes: 192 * (1 << 30),
                 dram_eviction_rate_bps: 300_000_000.0,
                 waiting_reqs: 6,
@@ -1185,25 +1200,41 @@ mod tests {
             None,
             now,
         );
-        assert!(
-            dram_xfer_ms(hist.bytes, "http://w0:30000", &tele, &cfg, now) < 300.0,
-            "dram_xfer_ms must use DRAM bus speed, not slow SSD local_load_bw_bps"
-        );
-        let d_group0 = evaluate_prefetch_admission(
+        let d_unshared_full = evaluate_prefetch_admission(
             &hist,
             49_152,
             &arrived,
             "http://w0:30000",
             6,
             false,
-            "tok-group0".into(),
+            "tok-unshared-full".into(),
+            &tele,
+            &cfg,
+            now,
+        );
+        assert_eq!(
+            d_unshared_full,
+            SegmentPrefetchDecision::Skip {
+                reason: "shadow_cost_exceeds_benefit"
+            },
+            "unshared queued promotion at 0.835 under active FIFO evictions must be gated by C_evict"
+        );
+        let shared_hist = sample_segment(16_384, 2, SegmentKind::SharedAncestor);
+        let d_shared_full = evaluate_prefetch_admission(
+            &shared_hist,
+            49_152,
+            &arrived,
+            "http://w0:30000",
+            6,
+            false,
+            "tok-shared-full".into(),
             &tele,
             &cfg,
             now,
         );
         assert!(
-            matches!(d_group0, SegmentPrefetchDecision::Admit(_)),
-            "queued arrival (p=1.0) under true group-0 io_queue (800ms) must Admit, got {d_group0:?}"
+            matches!(d_shared_full, SegmentPrefetchDecision::Admit(_)),
+            "shared segment (shared_refs=2) at 0.835 must still Admit (2x savings > 1x displacement), got {d_shared_full:?}"
         );
         let low_conf_spec = WaitEstimate {
             will_return: true,

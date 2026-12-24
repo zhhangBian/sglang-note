@@ -476,8 +476,9 @@ impl ClusterTelemetry {
         let worker = self.worker(worker_url);
         let seg_gib = (segment_bytes as f64) / GIB;
 
-        // 1. C_evict: near zero while L2 has headroom (< l2_low_water), ramps quadratically above.
-        // Use the higher of worker-reported and cluster pool occupancy (shared Mooncake DRAM).
+        // 1. C_evict: near zero while L2 has headroom (< l2_low_water), ramps quadratically
+        // across `[l2_low_water, l2_high_water]` toward the true physical 1-for-1 FIFO victim
+        // reload cost `victim_ssd_reload_ms` (amplified when active evictions are confirmed).
         let occ = worker
             .filter(|w| w.is_fresh(now))
             .map(|w| w.telemetry.dram_occupancy)
@@ -487,17 +488,39 @@ impl ClusterTelemetry {
         let evict_pressure = if occ <= config.l2_low_water {
             0.05 * (occ / config.l2_low_water.max(0.01))
         } else {
-            let span = (1.0 - config.l2_low_water).max(0.05);
+            let span = (config.l2_high_water - config.l2_low_water).max(0.05);
             let norm = ((occ - config.l2_low_water) / span).clamp(0.0, 1.0);
             0.05 + 0.95 * norm * norm
         };
-        let c_evict_ms = config.shadow_evict_weight_ms * seg_gib * evict_pressure;
+        let ssd_bw = worker
+            .map(|w| w.effective_ssd_bw_bps(config, now))
+            .unwrap_or(config.default_ssd_bw_bps)
+            .max(1e6);
+        let dram_bw = worker
+            .map(|w| w.effective_local_bw_bps(config, now))
+            .unwrap_or(config.default_dram_bw_bps)
+            .max(1e6);
+        let victim_ssd_reload_ms = (pressure.global_io_queue_ms
+            + (segment_bytes as f64 / ssd_bw) * 1000.0
+            - (segment_bytes as f64 / dram_bw) * 1000.0)
+            .max(0.0);
+        let active_evictions = self
+            .workers
+            .values()
+            .filter(|w| w.is_fresh(now))
+            .any(|w| w.rolling_eviction_rate_bps(now) > 1.0);
+        let evict_activity_factor =
+            if active_evictions && occ >= (config.l2_high_water - 0.06).max(config.l2_low_water) {
+                1.20
+            } else {
+                1.0
+            };
+        let base_evict_unit_ms =
+            (config.shadow_evict_weight_ms * seg_gib).max(victim_ssd_reload_ms);
+        let c_evict_ms = base_evict_unit_ms * (evict_pressure * evict_activity_factor).min(1.15);
 
         // 2. C_local_bw: local PCIe/DRAM bus pressure scales with transfer duration & concurrent demand.
-        let local_bw = worker
-            .map(|w| w.effective_local_bw_bps(config, now))
-            .unwrap_or(config.default_dram_bw_bps);
-        let local_xfer_s = (segment_bytes as f64) / local_bw.max(1e6);
+        let local_xfer_s = (segment_bytes as f64) / dram_bw;
         let local_demand = worker
             .filter(|w| w.is_fresh(now))
             .map(|w| w.telemetry.active_on_demand_reads)
@@ -506,7 +529,7 @@ impl ClusterTelemetry {
             config.shadow_local_bw_weight_ms * local_xfer_s * (1.0 + 0.75 * local_demand as f64);
 
         // 3. C_shared_io: shared L3 SSD contention across all workers in the pool.
-        let ssd_xfer_s = (segment_bytes as f64) / config.default_ssd_bw_bps.max(1e6);
+        let ssd_xfer_s = (segment_bytes as f64) / ssd_bw;
         let c_shared_io_ms =
             config.shadow_shared_io_weight_ms * ssd_xfer_s * (0.2 + 3.0 * pressure.l3_congestion);
 

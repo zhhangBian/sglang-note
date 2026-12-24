@@ -1342,15 +1342,15 @@ async fn token_orchestrator_v2_queued_arrival_prefetch_and_busy_gpu_recompute_gu
         }),
     )
     .await;
-    // Steady-state Mooncake DRAM (0.83 < 0.86 high watermark) + deep compute queue (25s) +
+    // Post-eviction Mooncake DRAM dip (0.805 < 0.86 high watermark) + deep compute queue (25s) +
     // busy GPU (waiting_reqs=6) + moderate L3 queue (120ms) so SSD load beats recompute of
-    // this 320-token synthetic test prompt.
+    // this 320-token synthetic test prompt and C_evict admits the leading historical segment.
     let recv = fixture
         .v2_receiver(
             &engine,
             "linker-w0",
             json!({
-                "dram_occupancy": 0.83,
+                "dram_occupancy": 0.805,
                 "dram_capacity_bytes": 206_158_430_208u64,
                 "dram_eviction_rate_bps": 200_000_000.0,
                 "waiting_reqs": 6,
