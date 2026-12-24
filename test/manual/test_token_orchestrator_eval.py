@@ -615,6 +615,62 @@ def test_rl_feedback_wave_gating_and_events() -> None:
         assert suppress_idxs[0] < weight_idxs[0]
 
 
+def test_build_results_table_and_expansion_workloads() -> None:
+    analysis_script = REPO_ROOT / "scripts" / "analysis" / "build_results_table.py"
+    phase0_dir = REPO_ROOT / "experiments" / "results" / "phase0"
+    if phase0_dir.is_dir():
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out_md = tmp / "summary.md"
+            out_csv = tmp / "summary.csv"
+            out_sums = tmp / "SHA256SUMS"
+            subprocess.check_call([
+                sys.executable, str(analysis_script), str(phase0_dir),
+                "--baseline-label", "p0_final_native",
+                "--out-md", str(out_md),
+                "--out-csv", str(out_csv),
+                "--out-sha256sums", str(out_sums),
+            ])
+            md_text = out_md.read_text(encoding="utf-8")
+            assert "p0_final_native" in md_text
+            assert "p0_final_rfc_base" in md_text
+            assert "(+" in md_text or "(-" in md_text
+            csv_lines = out_csv.read_text(encoding="utf-8").splitlines()
+            assert len(csv_lines) == 3  # header + 2 phase0 runs
+            subprocess.check_call(["sha256sum", "-c", str(out_sums)], cwd=str(tmp))
+
+    # Verify Qwen3-30B-A3B and Qwen3-8B expansion dry-runs + parent manifest SHA fallback.
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        pool_root = tmp / "lc_pool"
+        dev_dir = pool_root / "development"
+        dev_dir.mkdir(parents=True)
+        (pool_root / "manifest.json").write_text('{"dataset":"lc"}\n', encoding="utf-8")
+        for wname, gpus, tp, dram in (
+            ("agentx_128k_qwen3_30b_a3b", "0,1,2,3", "2", "18"),
+            ("long_context_256k_512k_qwen3_8b", "0,1,2,3", "2", "24"),
+        ):
+            out = tmp / wname
+            subprocess.check_call([
+                sys.executable, str(SCRIPTS / "run_agentx_linker.py"),
+                "--workload", wname, "--baseline", "token_orchestrator_online",
+                "--out-dir", str(out),
+                "--model-path", str(tmp / "model"),
+                "--pool-dir", str(dev_dir),
+                "--router-bin", str(tmp / "sgl-router"),
+                "--mooncake-master", str(tmp / "mooncake_master"),
+                "--discard-so", str(tmp / "discard.so"),
+                "--ssd-dir", str(tmp / "ssd"),
+                "--gpus", gpus, "--tp", tp, "--workers", "2",
+                "--dram-gib-per-rank", dram, "--dry-run",
+            ])
+            launch = json.loads((out / "launch.json").read_text(encoding="utf-8"))
+            assert launch["provenance"]["pool_manifest_sha256"] is not None
+            oc = json.loads((out / "orchestrator.json").read_text(encoding="utf-8"))
+            expected_bpt = 98304 if "30b" in wname else 147456
+            assert oc["token_orchestrator"]["bytes_per_token"] == expected_bpt
+
+
 if __name__ == "__main__":
     test_long_context_generator()
     test_split_feedback_headers()
@@ -625,4 +681,5 @@ if __name__ == "__main__":
     test_run_agentx_linker_dry_run_and_guards()
     test_compare_runs()
     test_rl_feedback_wave_gating_and_events()
+    test_build_results_table_and_expansion_workloads()
     print("ALL TESTS PASSED")

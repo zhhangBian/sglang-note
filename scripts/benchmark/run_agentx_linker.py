@@ -378,7 +378,10 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         "aiperf_cmd": aiperf_cmd,
         "provenance": {
             "pool_dir": str(args.pool_dir),
-            "pool_manifest_sha256": sha256_file(args.pool_dir / "manifest.json"),
+            "pool_manifest_sha256": (
+                sha256_file(args.pool_dir / "manifest.json")
+                or sha256_file(args.pool_dir.parent / "manifest.json")
+            ),
             "baselines_sha256": sha256_file(args.baselines),
             "router_bin_sha256": sha256_file(args.router_bin),
             "discard_so_sha256": sha256_file(args.discard_so) if args.discard_so else None,

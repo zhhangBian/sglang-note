@@ -62,7 +62,22 @@
       },
       "default_tp": 2,
       "default_workers": 2,
-      "dataset_subdir": "pools/development-qualified"
+      "dataset_subdir": "pools/development-qualified",
+      "recommended_calibration": {
+        "dram_gib_per_rank": 18,
+        "eviction_high_watermark": 0.85,
+        "ssd_max_gb": 200,
+        "ssd_buffer_gb": 16,
+        "concurrency": 24,
+        "duration_s": 660,
+        "stabilize_s": 180,
+        "trajectory_start_min_ratio": 0.0,
+        "trajectory_start_max_ratio": 0.0,
+        "attention_backend": "flashinfer",
+        "marker_id": "linker-moe-tp2-v1",
+        "seed": 20261223,
+        "note": "Scaled from Qwen3-32B 48 GiB/rank by KV ratio 98304/262144=0.375x (6 MiB/64-tok page, 12 GiB@128K)"
+      }
     },
     "long_context_256k_512k_qwen3_8b": {
       "model_name": "Qwen3-8B",
@@ -78,9 +93,24 @@
           "original_max_position_embeddings": 32768
         }
       },
-      "default_tp": 1,
+      "default_tp": 2,
       "default_workers": 2,
-      "dataset_subdir": "datasets/long_context_256k_512k/development"
+      "dataset_subdir": "datasets/long_context_256k_512k/development",
+      "recommended_calibration": {
+        "dram_gib_per_rank": 24,
+        "eviction_high_watermark": 0.85,
+        "ssd_max_gb": 200,
+        "ssd_buffer_gb": 16,
+        "concurrency": 8,
+        "duration_s": 660,
+        "stabilize_s": 180,
+        "trajectory_start_min_ratio": 0.0,
+        "trajectory_start_max_ratio": 0.0,
+        "attention_backend": "flashinfer",
+        "marker_id": "linker-8b-512k-v1",
+        "seed": 20261223,
+        "note": "512K KV = 72 GiB BF16 (9 MiB/64-tok page); use TP2 (160 GB VRAM) for full 512K traces or cap ctx<=320K on TP1 80GB"
+      }
     },
     "rl_rollout_swerebench_qwen3_32b": {
       "model_name": "Qwen3-32B",
