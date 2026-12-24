@@ -525,11 +525,10 @@ pub fn compute_worker_recompute_advice(
 /// Present: Joint Routing + Delayed GPU Binding (`min_w(T_queue(w) + T_load(s, w))`).
 ///
 /// Compares staying on `baseline_worker` vs switching to a less loaded worker `w` in the
-/// same shared Mooncake pool. Uses forward-looking 0ms-lag live backlog (`live_reqs` scaled
-/// by a shared pool-calibrated service time per request + live token backlog) so lagging
-/// per-worker EWMA queue metrics never cause herding oscillation. Only overrides
-/// `baseline_worker` when expected wait improves by `max(routing_switch_margin_ms, 15%)`
-/// AND the target worker has a genuine backlog advantage.
+/// same shared Mooncake pool. Uses 0ms-lag live backlog with shared pool-calibrated
+/// service/prefill rates (immune to per-worker EWMA lag and low-traffic throughput collapse),
+/// dampened local bus factor (shared L3 NVMe), strict load-monotonicity (never switches onto
+/// a busier worker), and anti-skew rebalancing whenever `baseline_reqs >= best_reqs + 2`.
 #[allow(clippy::too_many_arguments)]
 pub fn recommend_joint_worker(
     candidates: &[RoutingCandidate<'_>],
@@ -547,11 +546,13 @@ pub fn recommend_joint_worker(
     let pressure = telemetry.pressure(config, now);
     let prefix_bytes = input_tokens.saturating_mul(config.bytes_per_token);
 
-    // Calibrate one shared pool-wide ms-per-in-flight-request across fresh workers so
-    // lagging per-worker historical queue EWMAs cannot herd requests onto an already-busier
-    // worker.
+    // Calibrate shared pool-wide ms-per-request and prefill rate across fresh replicas so
+    // lagging per-worker historical EWMAs or low-traffic throughput dips never create
+    // positive-feedback herding onto an already-busier worker.
     let mut sum_queue_ms = 0.0f64;
     let mut sum_tele_reqs = 0usize;
+    let mut sum_prefill_tps = 0.0f64;
+    let mut prefill_tps_count = 0usize;
     for c in candidates {
         if let Some(w) = telemetry.worker(c.worker_url).filter(|w| w.is_fresh(now)) {
             let tele_reqs = w
@@ -562,6 +563,12 @@ pub fn recommend_joint_worker(
                 sum_queue_ms += w.telemetry.t_queue_est_ms;
                 sum_tele_reqs = sum_tele_reqs.saturating_add(tele_reqs);
             }
+            if let Some(rate) = w.telemetry.prefill_tok_per_sec {
+                if rate.is_finite() && rate >= 500.0 {
+                    sum_prefill_tps += rate;
+                    prefill_tps_count += 1;
+                }
+            }
         }
     }
     let pool_ms_per_req = if sum_tele_reqs > 0 {
@@ -569,27 +576,33 @@ pub fn recommend_joint_worker(
     } else {
         2_500.0
     };
+    let pool_prefill_rate = if prefill_tps_count > 0 {
+        (sum_prefill_tps / prefill_tps_count as f64).max(1_000.0)
+    } else {
+        config.default_prefill_tok_per_sec.max(1_000.0)
+    };
+    // Prefer 0ms-lag authoritative Router in-flight counts whenever live traffic is present;
+    // fall back to telemetry queue gauges only when all Router counters are zero.
+    let any_router_inflight = candidates.iter().any(|c| c.router_inflight > 0);
 
     let live_backlog = |c: &RoutingCandidate<'_>| -> (usize, f64) {
-        let tele_reqs = telemetry
-            .worker(c.worker_url)
-            .filter(|w| w.is_fresh(now))
-            .map(|w| {
-                w.telemetry
-                    .waiting_reqs
-                    .saturating_add(w.telemetry.running_reqs) as usize
-            })
-            .unwrap_or(0);
-        let live_reqs = c.router_inflight.max(tele_reqs);
+        let live_reqs = if any_router_inflight {
+            c.router_inflight
+        } else {
+            telemetry
+                .worker(c.worker_url)
+                .filter(|w| w.is_fresh(now))
+                .map(|w| {
+                    w.telemetry
+                        .waiting_reqs
+                        .saturating_add(w.telemetry.running_reqs) as usize
+                })
+                .unwrap_or(0)
+        };
         let req_queue_ms = live_reqs as f64 * pool_ms_per_req;
-        let prefill_rate = telemetry
-            .worker(c.worker_url)
-            .map(|w| w.effective_prefill_tok_per_sec(config, now))
-            .unwrap_or(config.default_prefill_tok_per_sec)
-            .max(100.0);
         // Only treat `router_inflight_tokens` as raw tokens when it exceeds per-request counters.
         let token_queue_ms = if c.router_inflight_tokens > c.router_inflight.saturating_mul(32) {
-            (c.router_inflight_tokens as f64 * 0.35 / prefill_rate) * 1000.0
+            (c.router_inflight_tokens as f64 * 0.35 / pool_prefill_rate) * 1000.0
         } else {
             0.0
         };
@@ -603,19 +616,22 @@ pub fn recommend_joint_worker(
             .filter(|w| w.is_fresh(now))
             .map(|w| w.telemetry.active_on_demand_reads)
             .unwrap_or(0);
-        let local_bus_factor = 1.0 + 0.35 * (local_demand as f64);
+        // L3 NVMe is shared across the pool; keep local PCIe contention adjustment mild (<= 1.10x)
+        // so active demand reads never create fake +15-30s penalties that herd traffic away.
+        let local_bus_factor = 1.0 + 0.05 * (local_demand.min(2) as f64);
 
         let t_load = if c.is_previous_worker && prev_worker_l1_hot {
             // Still warm in previous worker's GPU L1.
             0.0
         } else if shared_dram_warm || c.hosts_same_group {
             // Preheated in shared Mooncake DRAM (accessible from ANY compatible worker in pool).
-            dram_xfer_ms(prefix_bytes, c.worker_url, telemetry, config, now) * local_bus_factor
+            ((prefix_bytes as f64 / config.default_dram_bw_bps.max(1e6)) * 1000.0)
+                * local_bus_factor
         } else {
             let t_ssd = (pressure.global_io_queue_ms
-                + ssd_xfer_ms(prefix_bytes, c.worker_url, telemetry, config, now))
+                + (prefix_bytes as f64 / config.default_ssd_bw_bps.max(1e6)) * 1000.0)
                 * local_bus_factor;
-            let t_rec = recompute_ms(input_tokens, c.worker_url, telemetry, config, now);
+            let t_rec = (input_tokens as f64 / pool_prefill_rate) * 1000.0;
             t_ssd.min(t_rec)
         };
 
@@ -634,24 +650,37 @@ pub fn recommend_joint_worker(
 
     let mut best_worker = baseline_cand.worker_url;
     let mut best_reqs = baseline_reqs;
-    let mut best_t_queue = baseline_t_queue;
     let mut best_cost = baseline_cost;
     for cand in candidates {
+        if cand.worker_url == baseline_worker {
+            continue;
+        }
         let (reqs, t_queue, cost) = eval_cost(cand);
+        // Strict load-monotonicity: never switch onto a worker with MORE in-flight requests,
+        // or equal in-flight requests without a genuine live token-backlog advantage.
+        let load_monotonic = reqs < baseline_reqs
+            || (reqs == baseline_reqs
+                && (baseline_t_queue - t_queue) >= config.routing_switch_margin_ms);
+        if !load_monotonic {
+            continue;
+        }
         if cost + 1e-6 < best_cost {
             best_cost = cost;
             best_reqs = reqs;
-            best_t_queue = t_queue;
             best_worker = cand.worker_url;
         }
     }
 
-    let required_margin_ms = config.routing_switch_margin_ms.max(0.15 * baseline_cost);
-    let has_backlog_advantage = baseline_reqs > best_reqs
-        || (baseline_t_queue - best_t_queue) >= config.routing_switch_margin_ms;
-    let should_switch = best_worker != baseline_worker
-        && has_backlog_advantage
-        && best_cost + required_margin_ms < baseline_cost;
+    // Immediate anti-skew rebalance whenever baseline leads by >= 2 in-flight requests
+    // (clamping |R_inf(w0) - R_inf(w1)| <= 2); keep full 15% relative hysteresis when
+    // balanced within <= 1 request to preserve GPU L1 cache locality.
+    let required_margin_ms = if baseline_reqs >= best_reqs.saturating_add(2) {
+        config.routing_switch_margin_ms
+    } else {
+        config.routing_switch_margin_ms.max(0.15 * baseline_cost)
+    };
+    let should_switch =
+        best_worker != baseline_worker && best_cost + required_margin_ms < baseline_cost;
     let chosen = if should_switch {
         best_worker
     } else {
@@ -1173,6 +1202,99 @@ mod tests {
         .unwrap();
         assert_eq!(switch.selected_worker, "http://w1:30000");
         assert!(switch.switched_from_baseline);
+
+        // Strict anti-herding: NEVER switch from a lighter worker (3 reqs, noisy low prefill_tps,
+        // active demand reads) onto a busier worker (16 reqs), and rebalance immediately at +2 diff!
+        tele.update_worker(
+            "http://w0:30000",
+            "pool",
+            WorkerTelemetry {
+                waiting_reqs: 2,
+                running_reqs: 1,
+                t_queue_est_ms: 85_000.0,
+                t_io_queue_ewma_ms: 6_000.0,
+                active_on_demand_reads: 3,
+                prefill_tok_per_sec: Some(500.0),
+                ..Default::default()
+            },
+            None,
+            now,
+        );
+        tele.update_worker(
+            "http://w1:30000",
+            "pool",
+            WorkerTelemetry {
+                waiting_reqs: 12,
+                running_reqs: 4,
+                t_queue_est_ms: 60_000.0,
+                t_io_queue_ewma_ms: 6_000.0,
+                active_on_demand_reads: 0,
+                prefill_tok_per_sec: Some(12_000.0),
+                ..Default::default()
+            },
+            None,
+            now,
+        );
+        let anti_herd = [
+            RoutingCandidate {
+                worker_url: "http://w0:30000",
+                router_inflight: 3,
+                router_inflight_tokens: 300_000,
+                is_previous_worker: true,
+                hosts_same_group: false,
+            },
+            RoutingCandidate {
+                worker_url: "http://w1:30000",
+                router_inflight: 16,
+                router_inflight_tokens: 900_000,
+                is_previous_worker: false,
+                hosts_same_group: false,
+            },
+        ];
+        let keep_light = recommend_joint_worker(
+            &anti_herd,
+            "http://w0:30000",
+            65_536,
+            false,
+            false,
+            &tele,
+            &cfg,
+            now,
+        )
+        .unwrap();
+        assert_eq!(keep_light.selected_worker, "http://w0:30000");
+        assert!(!keep_light.switched_from_baseline);
+
+        // +2 request skew (13 vs 11) immediately triggers anti-skew rebalance (clamps |diff| <= 2).
+        let plus_two = [
+            RoutingCandidate {
+                worker_url: "http://w0:30000",
+                router_inflight: 13,
+                router_inflight_tokens: 650_000,
+                is_previous_worker: true,
+                hosts_same_group: false,
+            },
+            RoutingCandidate {
+                worker_url: "http://w1:30000",
+                router_inflight: 11,
+                router_inflight_tokens: 550_000,
+                is_previous_worker: false,
+                hosts_same_group: false,
+            },
+        ];
+        let rebal = recommend_joint_worker(
+            &plus_two,
+            "http://w0:30000",
+            65_536,
+            false,
+            true,
+            &tele,
+            &cfg,
+            now,
+        )
+        .unwrap();
+        assert_eq!(rebal.selected_worker, "http://w1:30000");
+        assert!(rebal.switched_from_baseline);
     }
 
     #[test]

@@ -555,7 +555,7 @@ impl Actor {
 
         // 6. Present (queued-arrival prefetch): when a returning session or shared-prefix
         // request arrives into a worker compute queue (`T_tool_rem = 0, p = 1.0, T_use = T_queue`),
-        // evaluate the same 3 admission inequalities to promote up to 2 historical segments
+        // evaluate the same 3 admission inequalities to promote up to 4 historical segments
         // into SharedDram ahead of GPU execution (turning 6-10s SSD stalls into ~0.3s DRAM loads).
         if self
             .transport
@@ -579,7 +579,7 @@ impl Actor {
                 .unwrap_or_default();
             let mut admitted_on_arrival = 0usize;
             for seg in &segments {
-                if admitted_on_arrival >= 2 {
+                if admitted_on_arrival >= 4 {
                     break;
                 }
                 if seg.kind == SegmentKind::CompactedHistory
