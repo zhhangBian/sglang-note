@@ -273,16 +273,16 @@ fn default_max_soft_pin_dram_ratio() -> f64 {
     0.45
 }
 fn default_dispatch_max_active_per_worker() -> usize {
-    6
+    4
 }
 fn default_dispatch_aging_deadline_ms() -> u64 {
-    35_000
+    60_000
 }
 fn default_dispatch_cohort_idle_timeout_ms() -> u64 {
     45_000
 }
 fn default_dispatch_l1_sleeping_grace_ms() -> u64 {
-    4_000
+    8_000
 }
 fn default_dispatch_l1_token_window() -> u64 {
     262_144
