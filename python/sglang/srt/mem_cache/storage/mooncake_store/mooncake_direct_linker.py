@@ -140,6 +140,35 @@ def _storage_sharing(
     return suffixes, offload_pools, tp_shared
 
 
+def _should_tcp_sync_load(
+    *,
+    protocol: str,
+    load_mode: str,
+    tp_size: int,
+    tp_group,
+    dist_initialized: bool,
+    override: bool | None = None,
+) -> bool:
+    """Return whether layer-wise loads must complete across TP ranks before
+    ``forward()`` begins.
+
+    Mooncake's ``TcpTransport`` invokes synchronous ``cudaMemcpy()`` inside its
+    ``asio`` I/O pool threads. Under ``TP > 1``, overlapping layer-wise loads
+    with ``forward()`` can deadlock when a faster rank enters an NCCL collective
+    while its ``asio`` I/O threads block in ``cudaMemcpy()`` and starve a slower
+    peer waiting inside ``LayerWiseLoadCounter.wait_until()``.
+    """
+    if override is not None:
+        return bool(override)
+    return (
+        protocol.lower() == "tcp"
+        and load_mode == "layer_wise"
+        and tp_size > 1
+        and tp_group is not None
+        and dist_initialized
+    )
+
+
 def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> list[int]:
     num_pages = len(page_exists)
     if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
@@ -198,6 +227,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
         self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
+        tcp_sync_override = extra_config.pop("linker_tcp_sync_load", None)
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -222,6 +252,21 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.storage = MooncakeStore(storage_config, mem_pool=None)
         else:
             self.storage = storage
+        self._tp_size = tp_size
+        storage_protocol = str(
+            getattr(getattr(self.storage, "config", None), "protocol", "") or ""
+        ).lower()
+        self._tcp_sync_load = _should_tcp_sync_load(
+            protocol=storage_protocol,
+            load_mode=self.load_mode,
+            tp_size=tp_size,
+            tp_group=tp_group,
+            dist_initialized=(
+                torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+            ),
+            override=tcp_sync_override,
+        )
         self.device = device_module.current_device()
         # Whole-object reads into this device buffer, then one scatter launch:
         # NVLink range reads cost a fixed few us each, which dominates for
@@ -266,7 +311,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         logger.info(
             "Mooncake direct linker storage topology: "
             "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s, "
-            "tp_shared=%s, offload_pools=%s",
+            "tp_shared=%s, offload_pools=%s, tcp_sync_load=%s",
             rank_replicated,
             tp_rank,
             tp_size,
@@ -274,6 +319,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             storage_suffix,
             sorted(tp_shared),
             sorted(self.offload_pools),
+            self._tcp_sync_load,
         )
         self.pp_rank = params.pp_rank
         local_suffixes = {
@@ -866,7 +912,28 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             if any(other != digest for other in digests):
                 logger.warning("MLA linker load plans differ; using all-rank reads.")
                 broadcaster = None
-        if not self.pending_loads:
+        tcp_sync = bool(getattr(self, "_tcp_sync_load", False))
+        has_tp_group = (
+            tcp_sync
+            and getattr(self, "tp_group", None) is not None
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size(self.tp_group) > 1
+        )
+        if tcp_sync and has_tp_group:
+            has_loads = [None] * torch.distributed.get_world_size(self.tp_group)
+            torch.distributed.all_gather_object(
+                has_loads, bool(self.pending_loads), group=self.tp_group
+            )
+            if not any(has_loads):
+                return -1
+            if not self.pending_loads:
+                # Another TP rank is finishing a TCP load; wait on the CPU
+                # group before entering forward() so no NCCL collective stalls
+                # while peer TCP I/O threads execute synchronous cudaMemcpy().
+                torch.distributed.barrier(group=self.tp_group)
+                return -1
+        elif not self.pending_loads:
             return -1
         self.freeze_gc_once()
         pending = self.pending_loads
@@ -891,7 +958,34 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if broadcaster is None or broadcaster.is_src:
             self.load_queue.put((counter_index, pending, ready))
         self.stats["load"] += len(pending)
+        if tcp_sync:
+            self._wait_for_layer_wise_load_ready(
+                counter_index,
+                wait_queue=(broadcaster is None or broadcaster.is_src),
+            )
+            if has_tp_group:
+                torch.distributed.barrier(group=self.tp_group)
         return counter_index
+
+    def _wait_for_layer_wise_load_ready(
+        self, counter_index: int, *, wait_queue: bool = True
+    ) -> None:
+        """Wait for all layers of ``counter_index`` to resolve without consuming
+        the counter entry, preserving blocked-seconds telemetry and letting
+        :meth:`finish_layer_wise_loading` report any failure cleanly."""
+        start = time.perf_counter()
+        load_thread = getattr(self, "load_thread", None)
+        if wait_queue and load_thread is not None and load_thread.is_alive():
+            self.load_queue.join()
+        futures = self.layer_done_counter.futures.get(counter_index)
+        if futures:
+            for future in futures:
+                future.exception()
+        waited = time.perf_counter() - start
+        self.layer_done_counter.blocked_seconds[counter_index] = (
+            self.layer_done_counter.blocked_seconds.get(counter_index, 0.0) + waited
+        )
+        self.layer_done_counter.total_blocked_seconds += waited
 
     def _broadcast_loaded_layers(self, index: int, threshold: int) -> None:
         batch = self.broadcast_loads.get(index)

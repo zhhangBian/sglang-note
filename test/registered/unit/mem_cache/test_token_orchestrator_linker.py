@@ -1658,6 +1658,193 @@ master_evicted_size_bytes_mem 386027758592
         # Second 1024 B chunk at 4096 B/s with 1024 B burst cap must wait ~0.25s (>= 0.15s).
         self.assertGreaterEqual(elapsed_after_release, 0.15)
 
+    def test_tcp_sync_load_guard_policy_and_barrier_ordering(self):
+        from queue import Queue
+        from unittest.mock import patch
+
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+            _should_tcp_sync_load,
+        )
+
+        dummy_group = object()
+        self.assertTrue(
+            _should_tcp_sync_load(
+                protocol="tcp",
+                load_mode="layer_wise",
+                tp_size=2,
+                tp_group=dummy_group,
+                dist_initialized=True,
+            )
+        )
+        self.assertFalse(
+            _should_tcp_sync_load(
+                protocol="rdma",
+                load_mode="layer_wise",
+                tp_size=2,
+                tp_group=dummy_group,
+                dist_initialized=True,
+            )
+        )
+        self.assertFalse(
+            _should_tcp_sync_load(
+                protocol="tcp",
+                load_mode="prefetch",
+                tp_size=2,
+                tp_group=dummy_group,
+                dist_initialized=True,
+            )
+        )
+        self.assertFalse(
+            _should_tcp_sync_load(
+                protocol="tcp",
+                load_mode="layer_wise",
+                tp_size=1,
+                tp_group=dummy_group,
+                dist_initialized=True,
+            )
+        )
+        self.assertFalse(
+            _should_tcp_sync_load(
+                protocol="tcp",
+                load_mode="layer_wise",
+                tp_size=2,
+                tp_group=dummy_group,
+                dist_initialized=True,
+                override=False,
+            )
+        )
+
+        # Verify load completes and joins BEFORE TP barrier, preserves failure
+        # reporting via finish_layer_wise_loading, and accounts blocked_seconds.
+        events: list[str] = []
+
+        def _make_linker(should_fail: bool = False):
+            linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+            linker.mla_broadcaster = None
+            linker._tcp_sync_load = True
+            linker.tp_group = dummy_group
+            linker.num_layers = 4
+            linker.pending_loads = {}
+            linker.gc_frozen = True
+            linker.layer_done_counter = LayerWiseLoadCounter(num_layers=4)
+            linker.load_queue = Queue()
+            linker.stats = {"lookup": 0, "load": 0, "offload": 0}
+            linker.record_transfer_ready = lambda: SimpleNamespace(
+                synchronize=lambda: None, synchronize_indices=lambda: None
+            )
+
+            def _worker():
+                task = linker.load_queue.get()
+                try:
+                    if task is None:
+                        return
+                    idx = task[0]
+                    time.sleep(0.03)
+                    events.append("load_done")
+                    if should_fail:
+                        linker.layer_done_counter.fail(idx, RuntimeError("boom"))
+                    else:
+                        for layer in range(linker.num_layers):
+                            linker.layer_done_counter.complete(idx, layer)
+                finally:
+                    linker.load_queue.task_done()
+
+            linker.load_thread = threading.Thread(target=_worker, daemon=True)
+            linker.load_thread.start()
+            return linker
+
+        def _fake_all_gather(out, val, group=None):
+            out[0] = val
+            out[1] = val
+
+        def _fake_barrier(group=None):
+            events.append("barrier")
+
+        # 1. Success path: load completes BEFORE barrier, finish returns True.
+        linker_ok = _make_linker(should_fail=False)
+        linker_ok.pending_loads["req-1"] = [
+            PoolTransfer(name=PoolName.KV, keys=["k1"], host_indices=torch.tensor([0]))
+        ]
+        with (
+            patch.object(torch.distributed, "is_available", return_value=True),
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "get_world_size", return_value=2),
+            patch.object(
+                torch.distributed, "all_gather_object", side_effect=_fake_all_gather
+            ),
+            patch.object(torch.distributed, "barrier", side_effect=_fake_barrier),
+        ):
+            idx = linker_ok.start_layer_wise_loading()
+        linker_ok.load_thread.join(timeout=2.0)
+        self.assertEqual(idx, 0)
+        self.assertEqual(events, ["load_done", "barrier"])
+        self.assertGreater(linker_ok.layer_done_counter.total_blocked_seconds, 0.01)
+        self.assertTrue(linker_ok.finish_layer_wise_loading(idx))
+
+        # 2. Failure path: start_layer_wise_loading does not raise, barrier still runs,
+        #    and finish_layer_wise_loading reports False cleanly.
+        events.clear()
+        linker_fail = _make_linker(should_fail=True)
+        linker_fail.pending_loads["req-2"] = [
+            PoolTransfer(name=PoolName.KV, keys=["k2"], host_indices=torch.tensor([0]))
+        ]
+        with (
+            patch.object(torch.distributed, "is_available", return_value=True),
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "get_world_size", return_value=2),
+            patch.object(
+                torch.distributed, "all_gather_object", side_effect=_fake_all_gather
+            ),
+            patch.object(torch.distributed, "barrier", side_effect=_fake_barrier),
+        ):
+            idx_fail = linker_fail.start_layer_wise_loading()
+        linker_fail.load_thread.join(timeout=2.0)
+        self.assertEqual(idx_fail, 0)
+        self.assertEqual(events, ["load_done", "barrier"])
+        self.assertFalse(linker_fail.finish_layer_wise_loading(idx_fail))
+
+        # 3. Asymmetric empty rank: peer has loads -> empty rank still hits barrier and returns -1.
+        events.clear()
+        linker_empty = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker_empty.mla_broadcaster = None
+        linker_empty._tcp_sync_load = True
+        linker_empty.tp_group = dummy_group
+        linker_empty.pending_loads = {}
+
+        def _fake_all_gather_asym(out, val, group=None):
+            out[0] = val
+            out[1] = True
+
+        with (
+            patch.object(torch.distributed, "is_available", return_value=True),
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "get_world_size", return_value=2),
+            patch.object(
+                torch.distributed,
+                "all_gather_object",
+                side_effect=_fake_all_gather_asym,
+            ),
+            patch.object(torch.distributed, "barrier", side_effect=_fake_barrier),
+        ):
+            idx_empty = linker_empty.start_layer_wise_loading()
+        self.assertEqual(idx_empty, -1)
+        self.assertEqual(events, ["barrier"])
+
+        # 4. All-empty ranks -> no barrier, returns -1 immediately.
+        events.clear()
+        with (
+            patch.object(torch.distributed, "is_available", return_value=True),
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "get_world_size", return_value=2),
+            patch.object(
+                torch.distributed, "all_gather_object", side_effect=_fake_all_gather
+            ),
+            patch.object(torch.distributed, "barrier", side_effect=_fake_barrier),
+        ):
+            idx_none = linker_empty.start_layer_wise_loading()
+        self.assertEqual(idx_none, -1)
+        self.assertEqual(events, [])
+
 
 if __name__ == "__main__":
     unittest.main()
