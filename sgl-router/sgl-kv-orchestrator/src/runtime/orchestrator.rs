@@ -455,7 +455,10 @@ impl Actor {
         );
         let (segments, superseded_exclusive) = self.v2.prefixes.update_session(task, raw_segments);
 
-        // 3. Emit RELEASE_SEGMENT for any exclusive segments superseded (e.g. compaction).
+        // 3. Emit local-only RELEASE_SEGMENT for truly superseded exclusive pages (e.g. branch
+        // reset). Page-level refcounting in SharedPrefixTracker already filters out all live
+        // pages from monotonically growing turns; keep `evict_from_store: false` here so live
+        // store objects are ONLY removed on explicit session termination or compaction.
         for dead in &superseded_exclusive {
             self.v2.active_soft_pins.remove(&dead.segment_id);
         }
@@ -465,6 +468,9 @@ impl Actor {
             .is_some()
         {
             for dead in superseded_exclusive {
+                if dead.page_hashes.is_empty() {
+                    continue;
+                }
                 let token_range = dead.token_range();
                 self.v2.enqueue(V2DeliveryItem {
                     domain: domain.clone(),
@@ -482,7 +488,7 @@ impl Actor {
                             ReleaseReason::BranchDead
                         },
                         cancel_inflight_prefetch: true,
-                        evict_from_store: true,
+                        evict_from_store: false,
                     }),
                     prefetch: None,
                     cancel_token: None,
@@ -1478,14 +1484,22 @@ impl Actor {
         }
         for seg in segs {
             if seg.end_token <= watermark_tokens && seg.shared_refs <= 1 {
+                let exclusive_pages: Vec<String> = seg
+                    .page_hashes
+                    .into_iter()
+                    .filter(|h| self.v2.prefixes.page_ref_count(h) <= 1)
+                    .collect();
+                if exclusive_pages.is_empty() {
+                    continue;
+                }
                 self.v2.active_soft_pins.remove(&seg.segment_id);
-                let token_range = seg.token_range();
+                let token_range = [seg.start_token, seg.end_token];
                 self.v2.enqueue(V2DeliveryItem {
                     domain: domain.clone(),
                     target: V2Target::ExactWorker(worker.clone()),
                     session_id: task.session_id.clone(),
                     action: Hint::ReleaseSegment,
-                    pages: seg.page_hashes,
+                    pages: exclusive_pages,
                     segment_id: Some(seg.segment_id),
                     token_range: Some(token_range),
                     tier_policy: None,

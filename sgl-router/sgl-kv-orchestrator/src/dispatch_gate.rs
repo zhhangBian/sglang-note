@@ -36,7 +36,7 @@ const MAX_TRACKED_GROUPS: usize = 1024;
 const L1_AFFINITY_HOLD_MS: f64 = 2_000.0;
 /// Minimum spacing between one-at-a-time aged cold admissions on the same worker so
 /// multiple cold waiters crossing `dispatch_aging_deadline_ms` never flood L1 at once.
-const AGED_COLD_PACING_MS: u64 = 10_000;
+const AGED_COLD_PACING_MS: u64 = 6_000;
 
 /// Locality tier used by the Router Priority Queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -322,9 +322,9 @@ impl GateState {
     ) -> u64 {
         let l1_cap = self.worker_l1_capacity_tokens(worker_url, telemetry, config, now);
         let l2_util = telemetry.pressure(config, now).l2_utilization;
-        // Fit cohort inside ~1.15x GPU L1 under warm DRAM; allow bounded L2 headroom (up to 1.45x)
-        // when L2 DRAM is comfortably below 0.78.
-        let mult = if l2_util < 0.78 { 1.35 } else { 1.15 };
+        // Fit cohort inside ~1.50x GPU L1+L2 headroom when L2 DRAM is comfortably below 0.82,
+        // tightening to 1.25x under warm DRAM eviction pressure.
+        let mult = if l2_util < 0.82 { 1.50 } else { 1.25 };
         ((l1_cap as f64) * mult) as u64
     }
 
@@ -418,30 +418,37 @@ impl GateState {
         }
 
         // Rule 3: Non-Cohort / Cold admissions.
-        // 3a. Work-conserving floor: keep at least 2 active requests when GPU KV headroom exists
-        //     so GPUs never sit idle while cohort members are in external tool calls.
-        if active_reqs < 2 && gpu_kv_usage < 0.85 && active_tokens.saturating_add(tokens) <= l1_cap
+        // 3a. Work-conserving floor: keep at least `min(base_cap, 3)` active requests when GPU KV
+        //     headroom exists so GPUs stay saturated while cohort members are in external tool calls.
+        let wc_floor = base_cap.min(3);
+        if active_reqs < wc_floor
+            && gpu_kv_usage < 0.88
+            && active_tokens.saturating_add(tokens) <= ((l1_cap as f64) * 1.15) as u64
         {
             return Some((false, true));
         }
 
         // 3b. Denning Working-Set Cohort headroom: admit new session into W's cohort only if
-        //     the active cohort stays inside L1 (+ bounded L2 headroom) without offloading thrash.
+        //     the active cohort stays inside L1 + bounded L2 headroom without offloading thrash.
         let cohort_tokens = self.cohort_tokens_on(worker_url, config, now);
         let cohort_budget = self.cohort_token_budget_on(worker_url, telemetry, config, now);
-        let sleeping = self.l1_sleeping_sessions_on(worker_url, telemetry, config, now);
+        let sleeping_reserved = self
+            .l1_sleeping_sessions_on(worker_url, telemetry, config, now)
+            .min(2);
         if active_reqs < base_cap
-            && gpu_kv_usage < 0.80
-            && offloads_in_flight < 8
-            && active_reqs.saturating_add(sleeping) <= base_cap
+            && gpu_kv_usage < 0.86
+            && offloads_in_flight < 12
+            && active_reqs.saturating_add(sleeping_reserved) <= base_cap
             && cohort_tokens.saturating_add(tokens) <= cohort_budget
         {
             return Some((false, false));
         }
 
         // 3c. One-at-a-time anti-starvation: admit ONLY the single oldest non-cohort waiter
-        //     past `dispatch_aging_deadline_ms`, paced per worker so cold sessions never flood L1.
-        if is_oldest_aged_cold && active_reqs < base_cap && gpu_kv_usage < 0.85 {
+        //     past `dispatch_aging_deadline_ms`, competing at equal concurrency headroom
+        //     (`base_cap + 2`) with Tier-0 turns and paced per worker (6s) without blocking
+        //     on offloads_in_flight or cohort budget so cold sessions drain boundedly.
+        if is_oldest_aged_cold && active_reqs < base_cap.saturating_add(2) && gpu_kv_usage < 0.92 {
             let pacing_ok = ws.and_then(|w| w.last_aged_cold_grant_at).is_none_or(|at| {
                 now.saturating_duration_since(at)
                     >= Duration::from_millis(
@@ -1261,21 +1268,18 @@ mod tests {
                 "pool",
                 WorkerTelemetry {
                     dram_occupancy: 0.82,
-                    gpu_kv_usage_ratio: Some(0.81), // blocks normal cold (<0.80), allows 1 aged (<0.85)
+                    gpu_kv_usage_ratio: Some(0.89), // blocks normal cold (<0.86) & wc (<0.88), allows 1 aged (<0.92)
                     gpu_kv_total_tokens: Some(262_144),
+                    linker_offloads_in_flight: 16, // aged cold must NOT be blocked by offloads_in_flight
                     ..Default::default()
                 },
                 None,
                 Instant::now(),
             );
         }
-        // Occupy 2 active slots (work-conserving floor satisfied; base_cap=4).
+        // Occupy 1 active slot (gpu_kv_usage=0.89 blocks normal cold & work-conserving floor).
         let p1 = gate
             .acquire(req("s1", &["http://w0"], 120_000))
-            .await
-            .unwrap();
-        let p2 = gate
-            .acquire(req("s2", &["http://w0"], 120_000))
             .await
             .unwrap();
 
@@ -1309,7 +1313,6 @@ mod tests {
 
         drop(p3);
         drop(p1);
-        drop(p2);
         let p4 = tokio::time::timeout(Duration::from_millis(200), h4)
             .await
             .unwrap()

@@ -1944,3 +1944,80 @@ async fn token_orchestrator_v2_unshared_churn_budget_ignores_zero_byte_dram_hits
         "expected queued-arrival prefetches to succeed when submitted_bytes=0: {caps}"
     );
 }
+
+#[tokio::test]
+async fn token_orchestrator_v2_multiturn_growth_never_evicts_live_prefix_pages() {
+    let engine = worker().await;
+    let fixture = Fixture::new_v2(&[&engine], json!({"segment_chunk_tokens": 64})).await;
+    let recv = fixture
+        .v2_receiver(&engine, "linker-w0", json!({"dram_occupancy": 0.65}))
+        .await;
+
+    // Multi-turn monotonic growth across segment chunk boundaries:
+    // Turn 1: [0..64, 64..96] -> Turn 2: [0..64, 64..128, 128..144] -> Turn 3: [0..64, 64..128, 128..192, 192..208]
+    for (rev, end) in [(1u64, 96u32), (2u64, 144u32), (3u64, 208u32)] {
+        let resp = fixture
+            .post(
+                "/generate",
+                json!({
+                    "input_ids": (0..end).collect::<Vec<u32>>(),
+                    "kv_context": {
+                        "session_id": "s-grow-live",
+                        "incarnation": "inc",
+                        "branch_id": "main",
+                        "revision": rev,
+                        "branch_revision": rev,
+                        "request_id": format!("rg-{rev}"),
+                        "request_incarnation": "once"
+                    }
+                }),
+            )
+            .header(AUTH, "Bearer secret")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let _: Value = resp.json().await.unwrap();
+        sleep(Duration::from_millis(30)).await;
+    }
+
+    // ZERO release_segment / evict_from_store hints may be emitted while the session grows!
+    let acts_during_growth = recv.actions.lock().unwrap().clone();
+    assert!(
+        !acts_during_growth
+            .iter()
+            .any(|a| a["action"] == "release_segment"),
+        "multi-turn prefix growth must NEVER release or evict live prefix pages: {acts_during_growth:?}"
+    );
+
+    // Only once session_finished arrives may unreferenced pages be evicted from store.
+    data(
+        fixture
+            .post(
+                "/v1/kv/session/events",
+                json!({
+                    "session_id": "s-grow-live",
+                    "event": "session_finished"
+                }),
+            )
+            .bearer_auth("secret"),
+    )
+    .await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let acts = recv.actions.lock().unwrap().clone();
+        if acts.iter().any(|a| {
+            a["action"] == "release_segment"
+                && a["release"]["reason"] == "finished"
+                && a["release"]["evict_from_store"] == true
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing finished evict: {acts:?}"
+        );
+        sleep(Duration::from_millis(15)).await;
+    }
+}

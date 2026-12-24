@@ -13,7 +13,7 @@
 
 use crate::models::SessionIdentity;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Classification of a sliced prefix segment used by Past/Present/Future scoring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,7 +187,8 @@ impl SegmentKey {
 }
 
 /// Tracks active sessions' sliced segments in O(active_sessions * segments_per_session)
-/// so shared prefix counts and longest common prefix boundaries are known immediately.
+/// with exact page-level refcounting so growing tails and shared prefixes across different
+/// segment boundaries can NEVER be emitted as unreferenced/evictable while any session holds them.
 #[derive(Default)]
 pub struct SharedPrefixTracker {
     /// Segment content key -> active owning sessions.
@@ -196,6 +197,8 @@ pub struct SharedPrefixTracker {
     session_segments: BTreeMap<SessionIdentity, Vec<Segment>>,
     /// First-page hash -> active sessions sharing the leading page (fast system-prompt detection).
     leading_page_owners: BTreeMap<String, BTreeSet<SessionIdentity>>,
+    /// Exact per-page reference count across all active sessions.
+    page_refs: HashMap<String, u32>,
 }
 
 impl SharedPrefixTracker {
@@ -241,7 +244,8 @@ impl SharedPrefixTracker {
 
     /// Register or replace a session's segments, updating `shared_refs` and upgrading
     /// segments referenced by >= 2 active sessions to `SharedSystem` / `SharedAncestor`.
-    /// Returns the updated segment list and any superseded exclusive segments that now have 0 refs.
+    /// Returns the updated segment list and any superseded exclusive segments filtered strictly
+    /// to pages whose cluster-wide `page_refs` dropped to 0 (never includes live growing tails!).
     pub fn update_session(
         &mut self,
         session: &SessionIdentity,
@@ -250,6 +254,15 @@ impl SharedPrefixTracker {
         let old = self.session_segments.remove(session).unwrap_or_default();
         let new_keys: BTreeSet<SegmentKey> =
             segments.iter().map(SegmentKey::from_segment).collect();
+
+        // Increment page_refs for the NEW turn FIRST before decrementing old pages so any page
+        // retained across growing turns (`[16K..30K]` -> `[16K..32K]`) stays >= 1!
+        for seg in &segments {
+            for hash in &seg.page_hashes {
+                let cnt = self.page_refs.entry(hash.clone()).or_insert(0);
+                *cnt = cnt.saturating_add(1);
+            }
+        }
 
         // Remove old references that are no longer present in the updated session.
         let mut released_exclusive = Vec::new();
@@ -261,7 +274,7 @@ impl SharedPrefixTracker {
                 }
             }
         }
-        for seg in old {
+        for mut seg in old {
             let key = SegmentKey::from_segment(&seg);
             let mut became_unreferenced = false;
             if let Some(set) = self.owners.get_mut(&key) {
@@ -271,7 +284,26 @@ impl SharedPrefixTracker {
                     became_unreferenced = true;
                 }
             }
-            if became_unreferenced && !new_keys.contains(&key) {
+            let mut dead_pages = Vec::new();
+            for hash in seg.page_hashes {
+                let dropped_to_zero = match self.page_refs.get_mut(&hash) {
+                    Some(cnt) if *cnt > 1 => {
+                        *cnt -= 1;
+                        false
+                    }
+                    Some(_) => {
+                        self.page_refs.remove(&hash);
+                        true
+                    }
+                    None => true,
+                };
+                if dropped_to_zero {
+                    dead_pages.push(hash);
+                }
+            }
+            if became_unreferenced && !new_keys.contains(&key) && !dead_pages.is_empty() {
+                seg.page_hashes = dead_pages;
+                seg.shared_refs = 0;
                 released_exclusive.push(seg);
             }
         }
@@ -302,8 +334,9 @@ impl SharedPrefixTracker {
         (segments, released_exclusive)
     }
 
-    /// Remove a finished/cancelled session and return segments whose refcount dropped to 0
-    /// (safe to release/unpin/evict without affecting any other active session).
+    /// Remove a finished/cancelled session and return segments filtered strictly to pages whose
+    /// cluster-wide `page_refs` dropped to 0 (safe to evict without touching any live session,
+    /// even when sessions share pages across differing segment boundaries).
     pub fn remove_session(&mut self, session: &SessionIdentity) -> Vec<Segment> {
         let Some(old) = self.session_segments.remove(session) else {
             return Vec::new();
@@ -323,12 +356,37 @@ impl SharedPrefixTracker {
                 set.remove(session);
                 if set.is_empty() {
                     self.owners.remove(&key);
-                    seg.shared_refs = 0;
-                    unreferenced.push(seg);
                 }
+            }
+            let mut dead_pages = Vec::new();
+            for hash in seg.page_hashes {
+                let dropped_to_zero = match self.page_refs.get_mut(&hash) {
+                    Some(cnt) if *cnt > 1 => {
+                        *cnt -= 1;
+                        false
+                    }
+                    Some(_) => {
+                        self.page_refs.remove(&hash);
+                        true
+                    }
+                    None => true,
+                };
+                if dropped_to_zero {
+                    dead_pages.push(hash);
+                }
+            }
+            if !dead_pages.is_empty() {
+                seg.page_hashes = dead_pages;
+                seg.shared_refs = 0;
+                unreferenced.push(seg);
             }
         }
         unreferenced
+    }
+
+    /// Return current exact cluster-wide active session refcount for a single storage page hash.
+    pub fn page_ref_count(&self, page_hash: &str) -> u32 {
+        self.page_refs.get(page_hash).copied().unwrap_or(0)
     }
 
     /// Return current segments for a session with live `shared_refs`.
@@ -354,6 +412,7 @@ impl SharedPrefixTracker {
         self.owners.clear();
         self.session_segments.clear();
         self.leading_page_owners.clear();
+        self.page_refs.clear();
     }
 
     pub fn active_session_count(&self) -> usize {
@@ -473,5 +532,61 @@ mod tests {
         assert_eq!(segs[1].kind, SegmentKind::CompactedHistory);
         assert_eq!(segs[1].end_token, 16_384);
         assert_eq!(segs[2].kind, SegmentKind::ExclusiveTail);
+    }
+
+    #[test]
+    fn growing_turn_and_mismatched_shared_prefix_never_release_live_pages() {
+        let mut tracker = SharedPrefixTracker::new();
+        let sys = fake_hashes("sys", 32);
+        let mut a_t1 = sys.clone();
+        a_t1.extend(fake_hashes("a1", 100)); // 132 pages -> [0..132]
+
+        let mut a_t2 = a_t1.clone();
+        a_t2.extend(fake_hashes("a2", 60)); // 192 pages -> [0..192] (tail grew!)
+
+        let s1 = sid("s-grow");
+        let segs_t1 = slice_hybrid_segments(&a_t1, 64, &SemanticBoundaries::default(), 16_384, 1);
+        let (_, sup1) = tracker.update_session(&s1, segs_t1);
+        assert!(sup1.is_empty());
+
+        // Turn 2 grows monotonically: old ExclusiveTail [0..132] became [0..192].
+        // ZERO live pages may be returned as superseded!
+        let segs_t2 = slice_hybrid_segments(&a_t2, 64, &SemanticBoundaries::default(), 16_384, 1);
+        let (_, sup2) = tracker.update_session(&s1, segs_t2);
+        assert!(
+            sup2.is_empty(),
+            "monotonically growing turn must never release live prefix pages: {sup2:?}"
+        );
+
+        // Session s2 shares the same 32-page system prompt with a DIFFERENT segment boundary!
+        let mut b_t1 = sys.clone();
+        b_t1.extend(fake_hashes("b1", 50));
+        let s2 = sid("s-peer");
+        let segs_b = slice_hybrid_segments(
+            &b_t1,
+            64,
+            &SemanticBoundaries {
+                system_prompt_end_tokens: Some(32 * 64),
+                ..Default::default()
+            },
+            16_384,
+            1,
+        );
+        tracker.update_session(&s2, segs_b);
+
+        // Finishing s1 MUST NOT emit any of the 32 shared system pages still held by s2!
+        let unref_s1 = tracker.remove_session(&s1);
+        let emitted_pages: BTreeSet<&String> = unref_s1
+            .iter()
+            .flat_map(|seg| seg.page_hashes.iter())
+            .collect();
+        for sys_page in &sys {
+            assert!(
+                !emitted_pages.contains(sys_page),
+                "shared system page still held by s2 must never be evicted"
+            );
+            assert_eq!(tracker.page_ref_count(sys_page), 1);
+        }
+        assert_eq!(emitted_pages.len(), 160); // ONLY s1's 160 exclusive pages!
     }
 }
