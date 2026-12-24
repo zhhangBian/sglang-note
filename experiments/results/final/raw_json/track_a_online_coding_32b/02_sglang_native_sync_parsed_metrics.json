@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "performance": {
+    "source": "aiperf",
+    "window_unix_ns": [
+      1798092673867391726,
+      1798093153867391726
+    ],
+    "duration_s": 480.0,
+    "arrivals_in_window": 88,
+    "completions_in_window": 90,
+    "failed_or_censored_arrivals": 0,
+    "requests_per_s": 0.1875,
+    "output_tokens_per_s": 87.4833,
+    "prompt_tokens_per_s": 8350.6,
+    "total_tokens_per_s": 8438.0833,
+    "ttft_ms": {
+      "n": 88,
+      "mean": 84000.3403,
+      "p50": 78962.1097,
+      "p95": 125695.7427,
+      "p99": 138299.5545,
+      "max": 138299.5545
+    },
+    "e2e_ms": {
+      "n": 88,
+      "mean": 126378.3851,
+      "p50": 113301.3077,
+      "p95": 236455.4754,
+      "p99": 389904.5768,
+      "max": 389904.5768
+    },
+    "tpot_ms": {
+      "n": 88,
+      "mean": 70.3302,
+      "p50": 61.9676,
+      "p95": 135.561,
+      "p99": 398.709,
+      "max": 398.709
+    },
+    "itl_ms": {
+      "n": 88,
+      "mean": 70.3302,
+      "p50": 61.9676,
+      "p95": 135.561,
+      "p99": 398.709,
+      "max": 398.709
+    }
+  },
+  "storage_and_engine": {
+    "available": true,
+    "sample_count": 94,
+    "router_metric_samples": 94,
+    "collection_errors": 0,
+    "dram_utilization": {
+      "n": 94,
+      "mean": 0.8289,
+      "p50": 0.8284,
+      "p95": 0.8469,
+      "p99": 0.8492,
+      "max": 0.8492
+    },
+    "dram_evicted_tokens": 3938176.0,
+    "dram_evicted_bytes": 117717336064.0,
+    "master_allocated_file_bytes": 386043748352.0,
+    "master_successful_evictions": 13.0,
+    "master_evicted_keys_mem": 14033.0,
+    "master_evicted_keys_total": 14033.0,
+    "master_promotion_completed_bytes": 0.0,
+    "master_soft_pin_key_count_max": 0.0,
+    "master_soft_pin_key_count_mean": 0.0,
+    "prefetched_tokens": null,
+    "prefetch_deferred_tokens": null,
+    "prefetch_unfulfilled_tokens": null,
+    "prefetch_hit_tokens": null,
+    "l2_duplicate_reclaim_tokens": null,
+    "linker_ssd_stall_s": 352.6539,
+    "linker_ssd_stall_s_rank_sum": 715.7226,
+    "linker_offload_duration_s": 983.6719,
+    "tp0_input_overhead_s": 0.2225,
+    "queue_wait_mean_s": 81.745,
+    "process_io_read_bytes": 2276537622528.0,
+    "process_io_write_bytes": 117164032000.0,
+    "block_device_read_bytes": 2251146047488.0,
+    "block_device_write_bytes": 117452673024.0,
+    "block_device_read_ratio": 0.9888,
+    "nvme_read_amp": 2.5197,
+    "master_ssd_read_bytes": null,
+    "master_ssd_write_bytes": null,
+    "master_dram_hit_bytes": 602218168320.0,
+    "master_dram_hit_bytes_net_inference": 484765495296.0,
+    "master_ssd_hit_bytes": 893403529216.0,
+    "ssd_hit_share_of_l2_l3": 0.5973,
+    "ssd_hit_share_net_inference": 0.6483,
+    "ssd_hit_share_net_inference_method": "file_cache_hit / (max(0, mem_cache_hit - write_bytes) + file_cache_hit)",
+    "gpu_cache_hit_ratio": 0.0,
+    "l1_cache_hit_ratio": 0.0,
+    "l2_cache_hit_ratio": 0.0,
+    "l3_cache_hit_ratio": 0.864,
+    "engine_cache_hit_ratio": 0.8169,
+    "recompute_ratio": 0.1831,
+    "recompute_fallback_tokens": null,
+    "recompute_fallback_ratio": null,
+    "worker_requests": {
+      "0": 47.0,
+      "1": 41.0
+    },
+    "worker_load_skew_max_over_min": 1.146,
+    "worker_switch_source": "router.log+lifecycle.jsonl",
+    "consecutive_pairs": 105,
+    "worker_switches": 6,
+    "worker_switch_rate": 0.0571
+  },
+  "fairness_audit": {
+    "eviction_policy": "fifo",
+    "physical_nvme_verified": true,
+    "block_device_read_ratio": 0.9888,
+    "bucket_discard": {
+      "entries": 0,
+      "reads": 0,
+      "bytes": 0,
+      "failures": 0
+    },
+    "control_audit": {
+      "available": true,
+      "control_total": 0,
+      "control_2xx": 0,
+      "control_non_2xx": 0,
+      "control_status_counts": {},
+      "control_errors": 0,
+      "cleanup_errors": 0
+    },
+    "warnings": []
+  },
+  "provenance": {
+    "run_dir": "/home/youweizhuo/lemon/workspace/TokenCache/logs/p3_native_sync_2xtp2_d48_c24_20261224_140550",
+    "launch_or_manifest_sha256": "c06670ece5f9b8627cca8a8d31179dfed4f3b8fb23778f2969cc6de443a9b43f",
+    "requests_sha256": "94e8a60a8fb9ceda0b7b49fd47858354660ee03167ff94cbb98715ab481d136f",
+    "rl_steps_sha256": null,
+    "telemetry_sha256": "af3b6792b7e033d9679a6d59aa69053478f341a06854dc1b24c77a6f9ff9bde4",
+    "lifecycle_sha256": "912cd4a060d3820bbd7c7ec92ea2833b32ba337f7b143ddb9490007b0781275c",
+    "git_commit": null,
+    "eviction_policy": "fifo"
+  }
+}

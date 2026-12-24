@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "performance": {
+    "source": "aiperf",
+    "window_unix_ns": [
+      1798086713503539750,
+      1798087193503539750
+    ],
+    "duration_s": 480.0,
+    "arrivals_in_window": 89,
+    "completions_in_window": 90,
+    "failed_or_censored_arrivals": 0,
+    "requests_per_s": 0.1875,
+    "output_tokens_per_s": 81.2458,
+    "prompt_tokens_per_s": 8172.7812,
+    "total_tokens_per_s": 8254.0271,
+    "ttft_ms": {
+      "n": 89,
+      "mean": 90169.6333,
+      "p50": 78823.1443,
+      "p95": 209988.6752,
+      "p99": 225645.752,
+      "max": 225645.752
+    },
+    "e2e_ms": {
+      "n": 89,
+      "mean": 128191.3922,
+      "p50": 107930.7536,
+      "p95": 241244.7098,
+      "p99": 383989.0713,
+      "max": 383989.0713
+    },
+    "tpot_ms": {
+      "n": 89,
+      "mean": 73.376,
+      "p50": 61.424,
+      "p95": 155.5903,
+      "p99": 291.9276,
+      "max": 291.9276
+    },
+    "itl_ms": {
+      "n": 89,
+      "mean": 73.376,
+      "p50": 61.424,
+      "p95": 155.5903,
+      "p99": 291.9276,
+      "max": 291.9276
+    }
+  },
+  "storage_and_engine": {
+    "available": true,
+    "sample_count": 94,
+    "router_metric_samples": 94,
+    "collection_errors": 0,
+    "dram_utilization": {
+      "n": 94,
+      "mean": 0.8294,
+      "p50": 0.83,
+      "p95": 0.8476,
+      "p99": 0.849,
+      "max": 0.849
+    },
+    "dram_evicted_tokens": 4027264.0,
+    "dram_evicted_bytes": 406629384192.0,
+    "master_allocated_file_bytes": 382050779136.0,
+    "master_successful_evictions": 46.0,
+    "master_evicted_keys_mem": 48474.0,
+    "master_evicted_keys_total": 48474.0,
+    "master_promotion_completed_bytes": 277889417216.0,
+    "master_soft_pin_key_count_max": 0.0,
+    "master_soft_pin_key_count_mean": 0.0,
+    "prefetched_tokens": null,
+    "prefetch_deferred_tokens": null,
+    "prefetch_unfulfilled_tokens": null,
+    "prefetch_hit_tokens": null,
+    "l2_duplicate_reclaim_tokens": null,
+    "linker_ssd_stall_s": 380.9883,
+    "linker_ssd_stall_s_rank_sum": 764.4791,
+    "linker_offload_duration_s": 1487.5231,
+    "tp0_input_overhead_s": 0.1877,
+    "queue_wait_mean_s": 80.2319,
+    "process_io_read_bytes": 2301886246912.0,
+    "process_io_write_bytes": 132538175488.0,
+    "block_device_read_bytes": 2270594805760.0,
+    "block_device_write_bytes": 132387074048.0,
+    "block_device_read_ratio": 0.9864,
+    "nvme_read_amp": 1.4903,
+    "master_ssd_read_bytes": null,
+    "master_ssd_write_bytes": null,
+    "master_dram_hit_bytes": 711664336896.0,
+    "master_dram_hit_bytes_net_inference": 579277262848.0,
+    "master_ssd_hit_bytes": 1523555762176.0,
+    "ssd_hit_share_of_l2_l3": 0.6816,
+    "ssd_hit_share_net_inference": 0.7245,
+    "ssd_hit_share_net_inference_method": "file_cache_hit / (max(0, mem_cache_hit - write_bytes) + file_cache_hit)",
+    "gpu_cache_hit_ratio": 0.0,
+    "l1_cache_hit_ratio": 0.0,
+    "l2_cache_hit_ratio": 0.0,
+    "l3_cache_hit_ratio": 0.8822,
+    "engine_cache_hit_ratio": 0.7995,
+    "recompute_ratio": 0.189,
+    "recompute_fallback_tokens": null,
+    "recompute_fallback_ratio": null,
+    "worker_requests": {
+      "0": 53.0,
+      "1": 37.0
+    },
+    "worker_load_skew_max_over_min": 1.432,
+    "worker_switch_source": "router.log+lifecycle.jsonl",
+    "consecutive_pairs": 108,
+    "worker_switches": 7,
+    "worker_switch_rate": 0.0648
+  },
+  "fairness_audit": {
+    "eviction_policy": "fifo",
+    "physical_nvme_verified": true,
+    "block_device_read_ratio": 0.9864,
+    "bucket_discard": {
+      "entries": 0,
+      "reads": 0,
+      "bytes": 0,
+      "failures": 0
+    },
+    "control_audit": {
+      "available": true,
+      "control_total": 489,
+      "control_2xx": 412,
+      "control_non_2xx": 77,
+      "control_status_counts": {
+        "200": 412,
+        "400": 77
+      },
+      "control_errors": 0,
+      "cleanup_errors": 0
+    },
+    "warnings": [
+      "lifecycle.jsonl recorded 77/489 non-2xx control responses ({'200': 412, '400': 77})"
+    ]
+  },
+  "provenance": {
+    "run_dir": "/home/youweizhuo/lemon/workspace/TokenCache/logs/p2f_to_online_2xtp2_d48_c24_20261224_122539",
+    "launch_or_manifest_sha256": "6831f3b3f2a392b757af647b92aa4c62a14ffe54cbd12af82d92b49e001ff9f7",
+    "requests_sha256": "8577355d22dafcfb2803a8a570ecd3d8ff1cb7131a16ddce286af5b7239a8361",
+    "rl_steps_sha256": null,
+    "telemetry_sha256": "8af10e109ac123064cac33276bd68f1d66ff3c128c95615e78b6d5cdb9057b80",
+    "lifecycle_sha256": "bb927f27170201bdedd2d8a19737c92d58b1f450cfe0262d58cf12581bd47101",
+    "git_commit": null,
+    "eviction_policy": "fifo"
+  }
+}

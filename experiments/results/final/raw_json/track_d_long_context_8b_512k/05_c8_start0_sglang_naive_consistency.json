@@ -1,0 +1,18 @@
+{
+  "prompt": "Reply with the exact sum: 17 + 25 =",
+  "temperature": 0.0,
+  "response_text": "<think>\nOkay, let's see, I need to calculate 17 plus",
+  "response_sha256": "aabdbb47c546dba421a566bcad1997e0ebd5345bce430583071f3d112a0f9ce7",
+  "usage": {
+    "prompt_tokens": 22,
+    "total_tokens": 38,
+    "completion_tokens": 16,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "reasoning_tokens": 0,
+    "completion_tokens_details": {
+      "reasoning_tokens": 0
+    }
+  }
+}
