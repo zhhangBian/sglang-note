@@ -263,12 +263,27 @@ async def run_step(
     errors = 0
     hot_dispatches = 0
     cold_throttles = 0
+    proactive_active_throttles = 0
     cold_stagger_waits = 0
+    effective_policy = "static_l2" if args.feedback_l2_admission_gating else args.feedback_admission_policy
     stagger_s = (0.0 if args.dry_run else 20.0) if args.feedback_cold_stagger_s is None else max(0.0, float(args.feedback_cold_stagger_s))
     last_cold_admit_mono: float | None = None
     l2_budget_tokens = args.cluster_l2_tokens
     l2_safe_tokens = int(l2_budget_tokens * args.l2_high_water)
     est_traj_tokens: dict[str, tuple[str, int, int]] = {}
+
+    def register_group_trajs(grp: dict[str, Any]) -> None:
+        """Synchronously reserve each admitted trajectory's estimated KV footprint.
+
+        Prevents tick-0 multi-group floods while allowing every finished/early-stop
+        trajectory to free its headroom immediately in `finally:`.
+        """
+        rkey = f"step{step_idx}-{grp['group_id']}"
+        sp = int(grp.get("shared_prefix_tokens", 0))
+        tail = max(4096, args.avg_active_tokens_estimate - sp)
+        for tr in grp["trajectories"]:
+            sid = f"step{step_idx}-{tr['traj_id']}"
+            est_traj_tokens.setdefault(sid, (rkey, sp, tail))
 
     def remaining_active_tokens() -> int:
         # Count each active group's shared prefix once plus each active trajectory's unique tail.
@@ -290,7 +305,7 @@ async def run_step(
         return sp + len(grp["trajectories"]) * per_traj_tail
 
     def pop_next_group() -> dict[str, Any] | None:
-        nonlocal hot_dispatches, cold_throttles, cold_stagger_waits, last_cold_admit_mono
+        nonlocal hot_dispatches, cold_throttles, proactive_active_throttles, cold_stagger_waits, last_cold_admit_mono
         if not pending_groups:
             return None
         if args.mode == "passive":
@@ -306,16 +321,21 @@ async def run_step(
             last_cold_admit_mono = time.monotonic()
             return pending_groups.pop(0)
         # Gate cold group admission on live Router feedback (normal dispatch + L2/L3 headroom).
-        # Static peak-sum L2 token gating is opt-in only (--feedback-l2-admission-gating) so
-        # sandbox/tool-wait groups can overlap with draining waves when GPUs/L2 are healthy.
         pressured = not should_admit_cold_group(feedback, args.l2_high_water, args.feedback_l3_admit_threshold)
         next_grp = pending_groups[0]
-        over_l2_headroom = False
-        if args.feedback_l2_admission_gating:
-            # Account for both running trajectories and just-admitted group tasks not yet scheduled.
+        over_proactive_budget = False
+        if effective_policy == "hybrid":
+            # Proactive active-trajectory working-set cap: prevents cold-start floods
+            # while freeing headroom the instant individual early-stop/short trajectories finish.
+            if (remaining_active_tokens() + est_group_tokens(next_grp)) > l2_budget_tokens:
+                over_proactive_budget = True
+                proactive_active_throttles += 1
+        elif effective_policy == "static_l2":
+            # Legacy static group-level cap against l2_safe_tokens (matches v1_gated ablation).
             effective_active = max(remaining_active_tokens(), sum(active_group_est_tokens.values()))
-            over_l2_headroom = (effective_active + est_group_tokens(next_grp)) > l2_safe_tokens
-        if pressured or over_l2_headroom:
+            if (effective_active + est_group_tokens(next_grp)) > l2_safe_tokens:
+                over_proactive_budget = True
+        if pressured or over_proactive_budget:
             cold_throttles += 1
             return None
         # Pace consecutive cold-group launches so live Router telemetry reflects each wave
@@ -336,7 +356,7 @@ async def run_step(
         group_active_trajs[routing_key] = group_active_trajs.get(routing_key, 0) + 1
         session_id = f"step{step_idx}-{traj['traj_id']}"
         shared_p = int(grp.get("shared_prefix_tokens", 0))
-        est_traj_tokens[session_id] = (routing_key, shared_p, max(4096, args.avg_active_tokens_estimate - shared_p))
+        est_traj_tokens.setdefault(session_id, (routing_key, shared_p, max(4096, args.avg_active_tokens_estimate - shared_p)))
         history_parts: list[str] = []
         cum_prompt = 0
         try:
@@ -555,6 +575,7 @@ async def run_step(
             nxt = pop_next_group()
             if nxt is None:
                 break
+            register_group_trajs(nxt)
             task = asyncio.create_task(run_group(nxt))
             active_group_tasks.add(task)
             active_group_est_tokens[task] = est_group_tokens(nxt)
@@ -600,10 +621,13 @@ async def run_step(
         "feedback_headers_seen": feedback.seen_headers,
         "hot_group_dispatches": hot_dispatches,
         "cold_group_throttles": cold_throttles,
+        "proactive_active_throttles": proactive_active_throttles,
         "cold_stagger_waits": cold_stagger_waits,
+        "feedback_admission_policy": effective_policy,
+        "feedback_active_traj_gating": (effective_policy == "hybrid"),
         "feedback_cold_stagger_s": stagger_s,
         "feedback_l3_admit_threshold": args.feedback_l3_admit_threshold,
-        "feedback_l2_admission_gating": bool(args.feedback_l2_admission_gating),
+        "feedback_l2_admission_gating": (effective_policy == "static_l2"),
         "suppress_l3_emitted": suppress_l3_emitted,
         "suppress_l3_remaining_trajs": suppress_l3_remaining_trajs,
         "cluster_l2_tokens": l2_budget_tokens,
@@ -640,6 +664,8 @@ async def run_all(args: argparse.Namespace) -> None:
         "wait_scale": args.wait_scale,
         "l2_high_water": args.l2_high_water,
         "l3_high_water": args.l3_high_water,
+        "feedback_admission_policy": "static_l2" if args.feedback_l2_admission_gating else args.feedback_admission_policy,
+        "feedback_active_traj_gating": (not args.feedback_l2_admission_gating and args.feedback_admission_policy == "hybrid"),
         "feedback_l3_admit_threshold": args.feedback_l3_admit_threshold,
         "feedback_cold_stagger_s": (0.0 if args.dry_run else 20.0) if args.feedback_cold_stagger_s is None else max(0.0, float(args.feedback_cold_stagger_s)),
         "feedback_l2_admission_gating": bool(args.feedback_l2_admission_gating),
@@ -700,7 +726,11 @@ def main() -> None:
     parser.add_argument("--dram-gib-total", type=float, default=None, help="Cluster Mooncake DRAM GiB; computes cluster_l2_tokens = dram_gib_total*GiB/bytes_per_token")
     parser.add_argument("--bytes-per-token", type=int, default=262144, help="KV cache bytes/token (262144 for Qwen3-32B BF16)")
     parser.add_argument("--cluster-l2-tokens", type=int, default=262144, help="Default matches 64 GiB Qwen3-32B cluster DRAM")
-    parser.add_argument("--feedback-l2-admission-gating", action=argparse.BooleanOptionalAction, default=False, help="Opt-in static token-cap admission gate (default False: rely on live Router feedback + stagger)")
+    parser.add_argument(
+        "--feedback-admission-policy", choices=("hybrid", "reactive", "static_l2"), default="hybrid",
+        help="Cold-group admission policy in feedback mode: hybrid (proactive active-traj budget + live Router feedback + stagger, default), reactive (live feedback + stagger only), or static_l2 (legacy group-level l2_safe_tokens cap)",
+    )
+    parser.add_argument("--feedback-l2-admission-gating", action=argparse.BooleanOptionalAction, default=False, help="Legacy alias selecting static_l2 peak-sum token-cap admission gate")
     parser.add_argument("--avg-active-tokens-estimate", type=int, default=32768)
     parser.add_argument("--request-timeout-s", type=int, default=3600)
     parser.add_argument("--seed", type=int, default=20261223)

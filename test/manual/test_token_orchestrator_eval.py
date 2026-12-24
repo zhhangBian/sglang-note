@@ -656,17 +656,41 @@ def test_rl_feedback_wave_gating_and_events() -> None:
         step = json.loads((out / "rl_steps.jsonl").read_text(encoding="utf-8").strip())
         assert step["cluster_l2_tokens"] == 262144
         assert step["l2_safe_tokens"] == 209715
+        assert step["feedback_admission_policy"] == "static_l2"
         assert step["feedback_l2_admission_gating"] is True
         assert step["cold_group_throttles"] > 0
         assert step["suppress_l3_emitted"] is True
 
-        # Verify default feedback admission relies on live Router feedback + stagger
-        # rather than the static peak-sum token cap.
+        # Verify default hybrid policy enforces proactive active-trajectory headroom
+        # (blocking cold-start floods) while freeing finished trajectories immediately.
+        out_hybrid = tmp / "rl-fb-hybrid"
+        subprocess.check_call([
+            sys.executable, str(SCRIPTS / "rl_rollout_replay.py"),
+            "--pool", str(pool), "--out", str(out_hybrid),
+            "--mode", "feedback", "--dry-run", "--emit-lifecycle-events",
+            "--steps", "1", "--groups-per-step", "6", "--rollouts-per-group", "4",
+            "--max-active-groups", "6", "--max-concurrency", "24",
+            "--dram-gib-total", "48", "--bytes-per-token", "262144",
+            "--l2-high-water", "0.99", "--avg-active-tokens-estimate", "32768",
+            "--feedback-l3-admit-threshold", "0.50", "--feedback-cold-stagger-s", "0.0",
+        ])
+        step_hybrid = json.loads((out_hybrid / "rl_steps.jsonl").read_text(encoding="utf-8").strip())
+        assert step_hybrid["feedback_admission_policy"] == "hybrid"
+        assert step_hybrid["feedback_active_traj_gating"] is True
+        assert step_hybrid["feedback_l2_admission_gating"] is False
+        assert step_hybrid["proactive_active_throttles"] > 0
+        assert step_hybrid["trajectories_completed"] == 24
+        manifest_hybrid = json.loads((out_hybrid / "run_manifest.json").read_text(encoding="utf-8"))
+        assert manifest_hybrid["feedback_admission_policy"] == "hybrid"
+        assert manifest_hybrid["feedback_active_traj_gating"] is True
+
+        # Verify reactive-only policy skips proactive token cap and uses live feedback + stagger.
         out_live = tmp / "rl-fb-live"
         subprocess.check_call([
             sys.executable, str(SCRIPTS / "rl_rollout_replay.py"),
             "--pool", str(pool), "--out", str(out_live),
             "--mode", "feedback", "--dry-run", "--emit-lifecycle-events",
+            "--feedback-admission-policy", "reactive",
             "--steps", "1", "--groups-per-step", "4", "--rollouts-per-group", "2",
             "--max-active-groups", "4", "--max-concurrency", "16",
             "--dram-gib-total", "16", "--bytes-per-token", "262144",
@@ -674,7 +698,10 @@ def test_rl_feedback_wave_gating_and_events() -> None:
             "--feedback-cold-stagger-s", "0.05",
         ])
         step_live = json.loads((out_live / "rl_steps.jsonl").read_text(encoding="utf-8").strip())
+        assert step_live["feedback_admission_policy"] == "reactive"
+        assert step_live["feedback_active_traj_gating"] is False
         assert step_live["feedback_l2_admission_gating"] is False
+        assert step_live["proactive_active_throttles"] == 0
         assert step_live["feedback_l3_admit_threshold"] == 0.50
         assert step_live["feedback_cold_stagger_s"] == 0.05
         assert step_live["cold_stagger_waits"] >= 1
