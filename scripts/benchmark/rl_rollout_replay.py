@@ -61,6 +61,19 @@ def git_commit() -> str:
 L3_CONGESTION_MAP = {"low": 0.2, "moderate": 0.55, "high": 0.9}
 
 
+def should_admit_cold_group(
+    feedback: FeedbackState,
+    l2_high_water: float,
+    l3_admit_threshold: float,
+) -> bool:
+    """Return True only when live Router feedback reports healthy L2 and L3 headroom."""
+    return (
+        feedback.recommended_dispatch == "normal"
+        and feedback.l2_utilization < l2_high_water
+        and feedback.l3_congestion < l3_admit_threshold
+    )
+
+
 @dataclass
 class FeedbackState:
     hot_prefixes: set[str] = field(default_factory=set)
@@ -250,6 +263,9 @@ async def run_step(
     errors = 0
     hot_dispatches = 0
     cold_throttles = 0
+    cold_stagger_waits = 0
+    stagger_s = (0.0 if args.dry_run else 20.0) if args.feedback_cold_stagger_s is None else max(0.0, float(args.feedback_cold_stagger_s))
+    last_cold_admit_mono: float | None = None
     l2_budget_tokens = args.cluster_l2_tokens
     l2_safe_tokens = int(l2_budget_tokens * args.l2_high_water)
     est_traj_tokens: dict[str, tuple[str, int, int]] = {}
@@ -274,7 +290,7 @@ async def run_step(
         return sp + len(grp["trajectories"]) * per_traj_tail
 
     def pop_next_group() -> dict[str, Any] | None:
-        nonlocal hot_dispatches, cold_throttles
+        nonlocal hot_dispatches, cold_throttles, cold_stagger_waits, last_cold_admit_mono
         if not pending_groups:
             return None
         if args.mode == "passive":
@@ -287,24 +303,28 @@ async def run_step(
                 return pending_groups.pop(idx)
         # Always allow the first active group to make progress.
         if not active_group_tasks:
+            last_cold_admit_mono = time.monotonic()
             return pending_groups.pop(0)
-        # Gate cold group admission when feedback reports L2/L3 pressure OR when adding
-        # the next group would push estimated active working set past the L2 high-water mark.
-        pressured = (
-            feedback.recommended_dispatch in ("hot_only", "throttle")
-            or feedback.l2_utilization >= args.l2_high_water
-            or feedback.l3_congestion >= args.l3_high_water
-        )
+        # Gate cold group admission on live Router feedback (normal dispatch + L2/L3 headroom).
+        # Static peak-sum L2 token gating is opt-in only (--feedback-l2-admission-gating) so
+        # sandbox/tool-wait groups can overlap with draining waves when GPUs/L2 are healthy.
+        pressured = not should_admit_cold_group(feedback, args.l2_high_water, args.feedback_l3_admit_threshold)
         next_grp = pending_groups[0]
-        # Account for both running trajectories and just-admitted group tasks not yet scheduled.
-        effective_active = max(remaining_active_tokens(), sum(active_group_est_tokens.values()))
-        over_l2_headroom = (
-            args.feedback_l2_admission_gating
-            and (effective_active + est_group_tokens(next_grp)) > l2_safe_tokens
-        )
+        over_l2_headroom = False
+        if args.feedback_l2_admission_gating:
+            # Account for both running trajectories and just-admitted group tasks not yet scheduled.
+            effective_active = max(remaining_active_tokens(), sum(active_group_est_tokens.values()))
+            over_l2_headroom = (effective_active + est_group_tokens(next_grp)) > l2_safe_tokens
         if pressured or over_l2_headroom:
             cold_throttles += 1
             return None
+        # Pace consecutive cold-group launches so live Router telemetry reflects each wave
+        # before admitting the next group.
+        now_mono = time.monotonic()
+        if stagger_s > 0.0 and last_cold_admit_mono is not None and (now_mono - last_cold_admit_mono) < stagger_s:
+            cold_stagger_waits += 1
+            return None
+        last_cold_admit_mono = now_mono
         return pending_groups.pop(0)
 
     async def run_trajectory(grp: dict[str, Any], traj: dict[str, Any]) -> None:
@@ -580,6 +600,10 @@ async def run_step(
         "feedback_headers_seen": feedback.seen_headers,
         "hot_group_dispatches": hot_dispatches,
         "cold_group_throttles": cold_throttles,
+        "cold_stagger_waits": cold_stagger_waits,
+        "feedback_cold_stagger_s": stagger_s,
+        "feedback_l3_admit_threshold": args.feedback_l3_admit_threshold,
+        "feedback_l2_admission_gating": bool(args.feedback_l2_admission_gating),
         "suppress_l3_emitted": suppress_l3_emitted,
         "suppress_l3_remaining_trajs": suppress_l3_remaining_trajs,
         "cluster_l2_tokens": l2_budget_tokens,
@@ -616,6 +640,9 @@ async def run_all(args: argparse.Namespace) -> None:
         "wait_scale": args.wait_scale,
         "l2_high_water": args.l2_high_water,
         "l3_high_water": args.l3_high_water,
+        "feedback_l3_admit_threshold": args.feedback_l3_admit_threshold,
+        "feedback_cold_stagger_s": (0.0 if args.dry_run else 20.0) if args.feedback_cold_stagger_s is None else max(0.0, float(args.feedback_cold_stagger_s)),
+        "feedback_l2_admission_gating": bool(args.feedback_l2_admission_gating),
         "cluster_l2_tokens": args.cluster_l2_tokens,
         "seed": args.seed,
         "git_commit": git_commit(),
@@ -668,10 +695,12 @@ def main() -> None:
     parser.add_argument("--wait-scale", type=float, default=1.0, help="Multiplier on tool wait durations")
     parser.add_argument("--l2-high-water", type=float, default=0.80)
     parser.add_argument("--l3-high-water", type=float, default=0.75)
+    parser.add_argument("--feedback-l3-admit-threshold", type=float, default=0.50, help="In feedback mode, require live l3_congestion < threshold to admit a new cold group")
+    parser.add_argument("--feedback-cold-stagger-s", type=float, default=None, help="Minimum stagger seconds between admitting consecutive cold groups in feedback mode (default: 20.0 live, 0.0 dry-run)")
     parser.add_argument("--dram-gib-total", type=float, default=None, help="Cluster Mooncake DRAM GiB; computes cluster_l2_tokens = dram_gib_total*GiB/bytes_per_token")
     parser.add_argument("--bytes-per-token", type=int, default=262144, help="KV cache bytes/token (262144 for Qwen3-32B BF16)")
     parser.add_argument("--cluster-l2-tokens", type=int, default=262144, help="Default matches 64 GiB Qwen3-32B cluster DRAM")
-    parser.add_argument("--feedback-l2-admission-gating", action=argparse.BooleanOptionalAction, default=True, help="In feedback mode, gate new cold groups when est active tokens exceed cluster_l2_tokens*l2_high_water")
+    parser.add_argument("--feedback-l2-admission-gating", action=argparse.BooleanOptionalAction, default=False, help="Opt-in static token-cap admission gate (default False: rely on live Router feedback + stagger)")
     parser.add_argument("--avg-active-tokens-estimate", type=int, default=32768)
     parser.add_argument("--request-timeout-s", type=int, default=3600)
     parser.add_argument("--seed", type=int, default=20261223)

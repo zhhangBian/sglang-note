@@ -90,6 +90,14 @@ def test_split_feedback_headers() -> None:
     assert fb2.t_io_queue_s == 12.3
     assert fb2.recommended_dispatch == "throttle"
 
+    # Verify live Router-feedback cold-group admission helper.
+    fb_ok = mod.FeedbackState(l2_utilization=0.60, l3_congestion=0.45, recommended_dispatch="normal")
+    assert mod.should_admit_cold_group(fb_ok, 0.80, 0.50) is True
+    assert mod.should_admit_cold_group(mod.FeedbackState(l2_utilization=0.60, l3_congestion=0.55, recommended_dispatch="normal"), 0.80, 0.50) is False
+    assert mod.should_admit_cold_group(mod.FeedbackState(l2_utilization=0.80, l3_congestion=0.10, recommended_dispatch="normal"), 0.80, 0.50) is False
+    assert mod.should_admit_cold_group(mod.FeedbackState(l2_utilization=0.10, l3_congestion=0.10, recommended_dispatch="hot_only"), 0.80, 0.50) is False
+    assert mod.should_admit_cold_group(mod.FeedbackState(l2_utilization=0.10, l3_congestion=0.10, recommended_dispatch="throttle"), 0.80, 0.50) is False
+
     # Verify single-token word filler stays ~1.0x and shares exact group prefixes.
     p_a = mod.make_prompt_text("grp-0", "r0", 200, 50, 0)
     p_b = mod.make_prompt_text("grp-0", "r1", 200, 50, 0)
@@ -643,12 +651,34 @@ def test_rl_feedback_wave_gating_and_events() -> None:
             "--max-active-groups", "6", "--max-concurrency", "24",
             "--dram-gib-total", "64", "--bytes-per-token", "262144",
             "--l2-high-water", "0.80", "--avg-active-tokens-estimate", "32768",
+            "--feedback-l2-admission-gating",
         ])
         step = json.loads((out / "rl_steps.jsonl").read_text(encoding="utf-8").strip())
         assert step["cluster_l2_tokens"] == 262144
         assert step["l2_safe_tokens"] == 209715
+        assert step["feedback_l2_admission_gating"] is True
         assert step["cold_group_throttles"] > 0
         assert step["suppress_l3_emitted"] is True
+
+        # Verify default feedback admission relies on live Router feedback + stagger
+        # rather than the static peak-sum token cap.
+        out_live = tmp / "rl-fb-live"
+        subprocess.check_call([
+            sys.executable, str(SCRIPTS / "rl_rollout_replay.py"),
+            "--pool", str(pool), "--out", str(out_live),
+            "--mode", "feedback", "--dry-run", "--emit-lifecycle-events",
+            "--steps", "1", "--groups-per-step", "4", "--rollouts-per-group", "2",
+            "--max-active-groups", "4", "--max-concurrency", "16",
+            "--dram-gib-total", "16", "--bytes-per-token", "262144",
+            "--l2-high-water", "0.99", "--feedback-l3-admit-threshold", "0.50",
+            "--feedback-cold-stagger-s", "0.05",
+        ])
+        step_live = json.loads((out_live / "rl_steps.jsonl").read_text(encoding="utf-8").strip())
+        assert step_live["feedback_l2_admission_gating"] is False
+        assert step_live["feedback_l3_admit_threshold"] == 0.50
+        assert step_live["feedback_cold_stagger_s"] == 0.05
+        assert step_live["cold_stagger_waits"] >= 1
+        assert step_live["trajectories_completed"] == 8
 
         events = [json.loads(line) for line in (out / "lifecycle.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
         early_stops = [i for i, e in enumerate(events) if e["event"] == "session_finished" and e.get("reason") == "early_stop"]
