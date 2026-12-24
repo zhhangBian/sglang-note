@@ -434,6 +434,7 @@ async def run_step(
                         req_end_ns = time.time_ns()
                         e2e_ms = (req_end_ns - req_start_ns) / 1e6
                         ttft_ms = ((first_tok_ns or req_end_ns) - req_start_ns) / 1e6
+                        tpot_ms = max(0.0, (e2e_ms - ttft_ms) / max(out_tok - 1, 1)) if out_tok > 1 else None
                         request_count += 1
                         prompt_tokens_total += reported_prompt_tokens
                         output_tokens_total += out_tok
@@ -451,6 +452,7 @@ async def run_step(
                             "request_end_ns": req_end_ns,
                             "ttft_ms": round(ttft_ms, 3),
                             "e2e_ms": round(e2e_ms, 3),
+                            "tpot_ms": round(tpot_ms, 3) if tpot_ms is not None else None,
                             "itl_samples_ms": itl_samples_ms,
                             "early_stop_traj": bool(traj.get("early_stop")),
                             "error": err_msg,
@@ -462,6 +464,7 @@ async def run_step(
                         continue
 
                 req_end_ns = time.time_ns()
+                tpot_ms = max(0.0, (e2e_ms - ttft_ms) / max(out_tok - 1, 1)) if out_tok > 1 else None
                 request_count += 1
                 prompt_tokens_total += reported_prompt_tokens
                 output_tokens_total += out_tok
@@ -479,6 +482,7 @@ async def run_step(
                     "request_end_ns": req_end_ns,
                     "ttft_ms": round(ttft_ms, 3),
                     "e2e_ms": round(e2e_ms, 3),
+                    "tpot_ms": round(tpot_ms, 3) if tpot_ms is not None else None,
                     "itl_samples_ms": itl_samples_ms,
                     "early_stop_traj": bool(traj.get("early_stop")),
                     "error": err_msg,

@@ -87,6 +87,7 @@ PROM_NAMES = {
     "master_evicted_key_count",
     "master_evict_disk_replica_requests_total",
     "master_promotion_completed_bytes_total",
+    "master_soft_pin_key_count",
 }
 
 
@@ -183,6 +184,7 @@ def metric_val(row: dict[str, Any], key: str, unit: str) -> float | None:
 def parse_aiperf_profile(path: Path, start_ns: int | None, stop_ns: int | None) -> dict[str, Any]:
     ttft_ms: list[float] = []
     e2e_ms: list[float] = []
+    tpot_ms: list[float] = []
     itl_ms: list[float] = []
     completed_out_tokens = 0
     completed_prompt_tokens = 0
@@ -225,16 +227,25 @@ def parse_aiperf_profile(path: Path, start_ns: int | None, stop_ns: int | None) 
                 if in_tok is not None:
                     completed_prompt_tokens += int(in_tok)
             if entered:
-                if (v := metric_val(row, "time_to_first_token", "ms")) is not None:
-                    ttft_ms.append(v)
-                if (v := metric_val(row, "request_latency", "ms")) is not None:
-                    e2e_ms.append(v)
-                if (v := metric_val(row, "inter_token_latency", "ms")) is not None:
-                    itl_ms.append(v)
+                ttft_v = metric_val(row, "time_to_first_token", "ms")
+                e2e_v = metric_val(row, "request_latency", "ms")
+                tpot_v = metric_val(row, "time_per_output_token", "ms")
+                itl_v = metric_val(row, "inter_token_latency", "ms")
+                if ttft_v is not None:
+                    ttft_ms.append(ttft_v)
+                if e2e_v is not None:
+                    e2e_ms.append(e2e_v)
+                if tpot_v is not None:
+                    tpot_ms.append(tpot_v)
+                elif e2e_v is not None and ttft_v is not None and out_tok > 1:
+                    tpot_ms.append(max(0.0, (e2e_v - ttft_v) / (out_tok - 1.0)))
+                if itl_v is not None:
+                    itl_ms.append(itl_v)
 
     w_start = start_ns if start_ns is not None else min_ns
     w_stop = stop_ns if stop_ns is not None else max_ns
     duration_s = ((w_stop - w_start) / 1e9) if (w_start is not None and w_stop is not None and w_stop > w_start) else None
+    total_tok = completed_prompt_tokens + completed_out_tokens
     return {
         "source": "aiperf",
         "window_unix_ns": [w_start, w_stop],
@@ -245,8 +256,10 @@ def parse_aiperf_profile(path: Path, start_ns: int | None, stop_ns: int | None) 
         "requests_per_s": round(completions_in_window / duration_s, 4) if duration_s else None,
         "output_tokens_per_s": round(completed_out_tokens / duration_s, 4) if duration_s else None,
         "prompt_tokens_per_s": round(completed_prompt_tokens / duration_s, 4) if duration_s else None,
+        "total_tokens_per_s": round(total_tok / duration_s, 4) if duration_s else None,
         "ttft_ms": dist_stats(ttft_ms),
         "e2e_ms": dist_stats(e2e_ms),
+        "tpot_ms": dist_stats(tpot_ms),
         "itl_ms": dist_stats(itl_ms),
     }
 
@@ -254,6 +267,7 @@ def parse_aiperf_profile(path: Path, start_ns: int | None, stop_ns: int | None) 
 def parse_rl_requests(req_path: Path, steps_path: Path | None) -> dict[str, Any]:
     ttft_ms: list[float] = []
     e2e_ms: list[float] = []
+    tpot_ms: list[float] = []
     itl_ms: list[float] = []
     out_total = 0
     in_total = 0
@@ -277,11 +291,18 @@ def parse_rl_requests(req_path: Path, steps_path: Path | None) -> dict[str, Any]
                 continue
             completed += 1
             in_total += int(r.get("prompt_tokens", 0))
-            out_total += int(r.get("completion_tokens", 0))
-            if r.get("ttft_ms") is not None:
-                ttft_ms.append(float(r["ttft_ms"]))
-            if r.get("e2e_ms") is not None:
-                e2e_ms.append(float(r["e2e_ms"]))
+            out_tok = int(r.get("completion_tokens", 0))
+            out_total += out_tok
+            ttft_v = float(r["ttft_ms"]) if r.get("ttft_ms") is not None else None
+            e2e_v = float(r["e2e_ms"]) if r.get("e2e_ms") is not None else None
+            if ttft_v is not None:
+                ttft_ms.append(ttft_v)
+            if e2e_v is not None:
+                e2e_ms.append(e2e_v)
+            if r.get("tpot_ms") is not None:
+                tpot_ms.append(float(r["tpot_ms"]))
+            elif e2e_v is not None and ttft_v is not None and out_tok > 1:
+                tpot_ms.append(max(0.0, (e2e_v - ttft_v) / (out_tok - 1.0)))
             if isinstance(r.get("itl_samples_ms"), list):
                 itl_ms.extend(float(x) for x in r["itl_samples_ms"])
             elif r.get("itl_ms") is not None:
@@ -315,8 +336,10 @@ def parse_rl_requests(req_path: Path, steps_path: Path | None) -> dict[str, Any]
         "requests_per_s": round(completed / duration_s, 4) if duration_s else None,
         "output_tokens_per_s": round(out_total / duration_s, 4) if duration_s else None,
         "prompt_tokens_per_s": round(in_total / duration_s, 4) if duration_s else None,
+        "total_tokens_per_s": round((in_total + out_total) / duration_s, 4) if duration_s else None,
         "ttft_ms": dist_stats(ttft_ms),
         "e2e_ms": dist_stats(e2e_ms),
+        "tpot_ms": dist_stats(tpot_ms),
         "itl_ms": dist_stats(itl_ms),
         "rl_rollout": rl_summary,
     }
@@ -384,6 +407,7 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
                     "master_evicted_key_count",
                     "master_evict_disk_replica_requests_total",
                     "master_promotion_completed_bytes_total",
+                    "master_soft_pin_key_count",
                     "master_offload_enqueued_total",
                     "master_offload_completed_total",
                 ):
@@ -416,6 +440,9 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
                     "sglang:prefill_effective_tokens_total",
                     "sglang:evicted_tokens_total",
                     "sglang:prefetched_tokens_total",
+                    "sglang:storage_prefetch_deferred_tokens_total",
+                    "sglang:storage_prefetch_unfulfilled_tokens_total",
+                    "sglang:storage_prefetch_hit_tokens_total",
                     "sglang:load_back_tokens_total",
                     "sglang:linker_ssd_stall_seconds_total",
                     "sglang:linker_forward_wait_seconds_sum",
@@ -538,6 +565,12 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
     dram_evicted_bytes = delta(store_series.get("master_evicted_size_bytes_mem", []))
     if dram_evicted_bytes is None:
         dram_evicted_bytes = delta(store_series.get("master_dram_evicted_bytes_total", []))
+    soft_pin_series = store_series.get("master_soft_pin_key_count", [])
+    nvme_read_amp = (
+        round(blk_r_delta / ssd_hit, 4)
+        if blk_r_delta is not None and ssd_hit is not None and ssd_hit > 0
+        else None
+    )
 
     return {
         "available": True,
@@ -552,6 +585,12 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
         "master_evicted_keys_mem": delta(store_series.get("master_evicted_key_count_mem", [])),
         "master_evicted_keys_total": delta(store_series.get("master_evicted_key_count", [])),
         "master_promotion_completed_bytes": delta(store_series.get("master_promotion_completed_bytes_total", [])),
+        "master_soft_pin_key_count_max": max(soft_pin_series) if soft_pin_series else None,
+        "master_soft_pin_key_count_mean": round(sum(soft_pin_series) / len(soft_pin_series), 2) if soft_pin_series else None,
+        "prefetched_tokens": sum_worker_delta("sglang:prefetched_tokens_total"),
+        "prefetch_deferred_tokens": sum_worker_delta("sglang:storage_prefetch_deferred_tokens_total"),
+        "prefetch_unfulfilled_tokens": sum_worker_delta("sglang:storage_prefetch_unfulfilled_tokens_total"),
+        "prefetch_hit_tokens": sum_worker_delta("sglang:storage_prefetch_hit_tokens_total"),
         "l2_duplicate_reclaim_tokens": sum_worker_delta("sglang:hicache_duplicate_reclaimed_tokens_total"),
         "linker_ssd_stall_s": linker_wait,
         "linker_ssd_stall_s_rank_sum": linker_wait_rank_sum,
@@ -563,6 +602,7 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
         "block_device_read_bytes": blk_r_delta,
         "block_device_write_bytes": blk_w_delta,
         "block_device_read_ratio": blk_read_ratio,
+        "nvme_read_amp": nvme_read_amp,
         "master_ssd_read_bytes": delta(store_series.get("master_ssd_read_bytes_total", [])),
         "master_ssd_write_bytes": delta(store_series.get("master_ssd_write_bytes_total", [])),
         "master_dram_hit_bytes": dram_hit,
@@ -572,8 +612,12 @@ def parse_telemetry(path: Path, start_ns: int | None, stop_ns: int | None) -> di
         "ssd_hit_share_net_inference": ssd_hit_share_net,
         "ssd_hit_share_net_inference_method": ssd_hit_share_net_method,
         "gpu_cache_hit_ratio": round(device_cached_tok / prompt_tok, 4) if (device_cached_tok is not None and prompt_tok and prompt_tok > 0) else None,
+        "l1_cache_hit_ratio": round(device_cached_tok / prompt_tok, 4) if (device_cached_tok is not None and prompt_tok and prompt_tok > 0) else None,
+        "l2_cache_hit_ratio": round(prefill_eff_host / prompt_tok, 4) if (prefill_eff_host is not None and prompt_tok and prompt_tok > 0) else None,
+        "l3_cache_hit_ratio": round(prefill_eff_storage / prompt_tok, 4) if (prefill_eff_storage is not None and prompt_tok and prompt_tok > 0) else None,
         "engine_cache_hit_ratio": round(cached_tok / prompt_tok, 4) if (cached_tok is not None and prompt_tok and prompt_tok > 0) else None,
         "recompute_ratio": round(eff_prefill / prompt_tok, 4) if (eff_prefill is not None and prompt_tok and prompt_tok > 0) else None,
+        "recompute_fallback_tokens": recompute_fallback,
         "recompute_fallback_ratio": round(recompute_fallback / prompt_tok, 4) if (recompute_fallback is not None and prompt_tok and prompt_tok > 0) else None,
         "worker_requests": worker_reqs,
         "worker_load_skew_max_over_min": load_skew,
@@ -827,7 +871,9 @@ def write_csv_row(report: dict[str, Any], csv_path: Path, label: str) -> None:
         "label": label,
         "source": p["source"],
         "requests_per_s": p["requests_per_s"],
+        "prompt_tokens_per_s": p["prompt_tokens_per_s"],
         "output_tokens_per_s": p["output_tokens_per_s"],
+        "total_tokens_per_s": p["total_tokens_per_s"],
         "ttft_mean_ms": p["ttft_ms"]["mean"],
         "ttft_p50_ms": p["ttft_ms"]["p50"],
         "ttft_p95_ms": p["ttft_ms"]["p95"],
@@ -836,6 +882,10 @@ def write_csv_row(report: dict[str, Any], csv_path: Path, label: str) -> None:
         "e2e_p50_ms": p["e2e_ms"]["p50"],
         "e2e_p95_ms": p["e2e_ms"]["p95"],
         "e2e_p99_ms": p["e2e_ms"]["p99"],
+        "tpot_mean_ms": p["tpot_ms"]["mean"],
+        "tpot_p50_ms": p["tpot_ms"]["p50"],
+        "tpot_p95_ms": p["tpot_ms"]["p95"],
+        "tpot_p99_ms": p["tpot_ms"]["p99"],
         "itl_mean_ms": p["itl_ms"]["mean"],
         "itl_p50_ms": p["itl_ms"]["p50"],
         "itl_p95_ms": p["itl_ms"]["p95"],
@@ -844,15 +894,28 @@ def write_csv_row(report: dict[str, Any], csv_path: Path, label: str) -> None:
         "dram_util_mean": (s.get("dram_utilization") or {}).get("mean"),
         "dram_util_peak": (s.get("dram_utilization") or {}).get("max"),
         "dram_evicted_tokens": s.get("dram_evicted_tokens"),
+        "master_successful_evictions": s.get("master_successful_evictions"),
+        "master_soft_pin_key_count_max": s.get("master_soft_pin_key_count_max"),
+        "master_soft_pin_key_count_mean": s.get("master_soft_pin_key_count_mean"),
+        "master_promotion_completed_bytes": s.get("master_promotion_completed_bytes"),
+        "prefetched_tokens": s.get("prefetched_tokens"),
+        "prefetch_deferred_tokens": s.get("prefetch_deferred_tokens"),
+        "prefetch_unfulfilled_tokens": s.get("prefetch_unfulfilled_tokens"),
+        "prefetch_hit_tokens": s.get("prefetch_hit_tokens"),
         "process_io_read_bytes": s.get("process_io_read_bytes"),
         "process_io_write_bytes": s.get("process_io_write_bytes"),
         "block_device_read_bytes": s.get("block_device_read_bytes"),
         "block_device_write_bytes": s.get("block_device_write_bytes"),
         "block_device_read_ratio": s.get("block_device_read_ratio"),
+        "nvme_read_amp": s.get("nvme_read_amp"),
         "ssd_hit_share_of_l2_l3": s.get("ssd_hit_share_of_l2_l3"),
         "ssd_hit_share_net_inference": s.get("ssd_hit_share_net_inference"),
+        "l1_cache_hit_ratio": s.get("l1_cache_hit_ratio"),
+        "l2_cache_hit_ratio": s.get("l2_cache_hit_ratio"),
+        "l3_cache_hit_ratio": s.get("l3_cache_hit_ratio"),
         "worker_load_skew_max_over_min": s.get("worker_load_skew_max_over_min"),
         "recompute_ratio": s.get("recompute_ratio"),
+        "recompute_fallback_tokens": s.get("recompute_fallback_tokens"),
         "rl_step_time_mean_s": (rl.get("step_time_s") or {}).get("mean"),
         "eviction_policy": report["fairness_audit"]["eviction_policy"],
         "bucket_discard_failures": report["fairness_audit"]["bucket_discard"]["failures"],

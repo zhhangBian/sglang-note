@@ -155,14 +155,28 @@ def test_rl_replay_and_metrics_parser() -> None:
             ])
             report = json.loads(report_path.read_text(encoding="utf-8"))
             assert report["performance"]["completions_in_window"] == 2 * 4 * 3 * 3
+            assert report["performance"]["total_tokens_per_s"] > report["performance"]["output_tokens_per_s"]
             assert report["performance"]["rl_rollout"]["step_count"] == 2
             assert report["performance"]["ttft_ms"]["p99"] is not None
+            for stat in ("mean", "p50", "p95", "p99"):
+                assert report["performance"]["e2e_ms"][stat] is not None
+                assert report["performance"]["tpot_ms"][stat] is not None
             assert report["performance"]["itl_ms"]["n"] > 0
             assert report["provenance"]["requests_sha256"]
             if mode == "feedback":
                 assert report["performance"]["rl_rollout"]["feedback_headers_seen"] > 0
                 assert report["performance"]["rl_rollout"]["suppress_l3_emitted_steps"] >= 1
         csv_lines = (tmp / "summary.csv").read_text(encoding="utf-8").splitlines()
+        assert "total_tokens_per_s" in csv_lines[0]
+        assert "tpot_mean_ms" in csv_lines[0]
+        assert "tpot_p99_ms" in csv_lines[0]
+        assert "nvme_read_amp" in csv_lines[0]
+        assert "master_soft_pin_key_count_max" in csv_lines[0]
+        assert "l1_cache_hit_ratio" in csv_lines[0]
+        assert "l2_cache_hit_ratio" in csv_lines[0]
+        assert "l3_cache_hit_ratio" in csv_lines[0]
+        assert "recompute_fallback_tokens" in csv_lines[0]
+        assert "prefetched_tokens" in csv_lines[0]
         assert "block_device_read_bytes" in csv_lines[0]
         assert "bucket_discard_failures" in csv_lines[0]
         assert "worker_load_skew_max_over_min" in csv_lines[0]
@@ -222,11 +236,17 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
                     'sglang:num_requests_total{engine_type="unified",is_streaming="true",model_name="qwen3-agentx"} 0\n'
                     'sglang:prefill_effective_tokens_total{mode="input",tp_rank="0"} 0\n'
                     'sglang:prefill_effective_tokens_total{mode="device_hit",tp_rank="0"} 0\n'
+                    'sglang:prefill_effective_tokens_total{mode="host_hit",tp_rank="0"} 0\n'
+                    'sglang:prefill_effective_tokens_total{mode="storage_hit",tp_rank="0"} 0\n'
+                    'sglang:recompute_fallback_tokens_total{tp_rank="0"} 0\n'
+                    'sglang:prefetched_tokens_total{tp_rank="0"} 0\n'
+                    'sglang:storage_prefetch_hit_tokens_total{tp_rank="0"} 0\n'
                 ),
                 "store_metrics": (
                     "mem_cache_hit_bytes_total 0\n"
                     "file_cache_hit_bytes_total 0\n"
                     "master_promotion_completed_bytes_total 0\n"
+                    "master_soft_pin_key_count 4\n"
                 ),
             }),
             json.dumps({
@@ -250,11 +270,17 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
                     'sglang:num_requests_total{engine_type="unified",is_streaming="true",model_name="qwen3-agentx"} 42\n'
                     'sglang:prefill_effective_tokens_total{mode="input",tp_rank="0"} 2500\n'
                     'sglang:prefill_effective_tokens_total{mode="device_hit",tp_rank="0"} 2000\n'
+                    'sglang:prefill_effective_tokens_total{mode="host_hit",tp_rank="0"} 3000\n'
+                    'sglang:prefill_effective_tokens_total{mode="storage_hit",tp_rank="0"} 2500\n'
+                    'sglang:recompute_fallback_tokens_total{tp_rank="0"} 64\n'
+                    'sglang:prefetched_tokens_total{tp_rank="0"} 512\n'
+                    'sglang:storage_prefetch_hit_tokens_total{tp_rank="0"} 256\n'
                 ),
                 "store_metrics": (
                     "mem_cache_hit_bytes_total 400\n"
                     "file_cache_hit_bytes_total 600\n"
                     "master_promotion_completed_bytes_total 128\n"
+                    "master_soft_pin_key_count 12\n"
                 ),
             }),
         ]) + "\n", encoding="utf-8")
@@ -299,6 +325,7 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
         ], text=True))
         assert nvme_rep["fairness_audit"]["physical_nvme_verified"] is True
         assert nvme_rep["storage_and_engine"]["block_device_read_ratio"] == 0.98
+        assert nvme_rep["storage_and_engine"]["nvme_read_amp"] == round(490_000_000 / 600, 4)
         assert not any("POSIX_FADV_DONTNEED" in w for w in nvme_rep["fairness_audit"]["warnings"])
         assert nvme_rep["storage_and_engine"]["ssd_hit_share_net_inference"] == 0.6667
 
@@ -322,18 +349,29 @@ def test_aiperf_metrics_and_fairness_audit() -> None:
         assert mrep["storage_and_engine"]["dram_utilization"]["mean"] == 0.675
         assert mrep["storage_and_engine"]["dram_utilization"]["max"] == 0.85
         assert mrep["storage_and_engine"]["dram_evicted_bytes"] == 45.0
+        assert report["performance"]["total_tokens_per_s"] == 1100.0
         assert report["performance"]["ttft_ms"]["p50"] == 140.0
         assert report["performance"]["ttft_ms"]["p99"] == 190.0
+        for stat in ("mean", "p50", "p95", "p99"):
+            assert report["performance"]["tpot_ms"][stat] is not None
         assert report["storage_and_engine"]["dram_evicted_tokens"] == 320.0
+        assert report["storage_and_engine"]["master_soft_pin_key_count_max"] == 12.0
+        assert report["storage_and_engine"]["master_soft_pin_key_count_mean"] == 8.0
+        assert report["storage_and_engine"]["prefetched_tokens"] == 512.0
+        assert report["storage_and_engine"]["prefetch_hit_tokens"] == 256.0
         assert report["storage_and_engine"]["linker_ssd_stall_s"] == 12.5
         assert report["storage_and_engine"]["linker_ssd_stall_s_rank_sum"] == 24.0
         assert report["storage_and_engine"]["queue_wait_mean_s"] == 2.0
         assert report["storage_and_engine"]["tp0_input_overhead_s"] == 1.2
         assert report["storage_and_engine"]["gpu_cache_hit_ratio"] == 0.2
+        assert report["storage_and_engine"]["l1_cache_hit_ratio"] == 0.2
+        assert report["storage_and_engine"]["l2_cache_hit_ratio"] == 0.3
+        assert report["storage_and_engine"]["l3_cache_hit_ratio"] == 0.25
         assert report["storage_and_engine"]["master_promotion_completed_bytes"] == 128.0
         assert report["storage_and_engine"]["process_io_read_bytes"] == 500_000_000.0
         assert report["storage_and_engine"]["block_device_read_bytes"] == 0.0
         assert report["storage_and_engine"]["recompute_ratio"] == 0.25
+        assert report["storage_and_engine"]["recompute_fallback_tokens"] == 64.0
         assert report["storage_and_engine"]["ssd_hit_share_of_l2_l3"] == 0.6
         assert report["storage_and_engine"]["worker_requests"]["0"] == 42.0
         assert report["fairness_audit"]["bucket_discard"]["reads"] == 10
@@ -517,6 +555,9 @@ def test_compare_runs() -> None:
         assert cmp_data["consistency"]["prompt_token_mismatches"] == 0
         assert cmp_data["consistency"]["completion_token_mismatches"] == 0
         assert cmp_data["fairness_check"]["fair"] is True
+        assert "total_tokens_per_s_pct" in cmp_data["delta_percent"]
+        assert "prompt_tokens_per_s_pct" in cmp_data["delta_percent"]
+        assert "tpot_ms_p95_pct" in cmp_data["delta_percent"]
 
         # Verify AIPerf turn matching uses (source_trace_id, source_outer_idx, source_inner_idx).
         a1, a2 = tmp / "aiperf1", tmp / "aiperf2"
@@ -632,11 +673,19 @@ def test_build_results_table_and_expansion_workloads() -> None:
                 "--out-sha256sums", str(out_sums),
             ])
             md_text = out_md.read_text(encoding="utf-8")
+            assert "## Serving Performance" in md_text
+            assert "## Storage, KVCache & Fairness" in md_text
+            assert "TPOT mean/p50/p95/p99 (ms)" in md_text
+            assert "total tok/s" in md_text
+            assert "L1/L2/L3 Hit" in md_text
+            assert "SoftPin (max/mean)" in md_text
             assert "p0_final_native" in md_text
             assert "p0_final_rfc_base" in md_text
             assert "(+" in md_text or "(-" in md_text
             csv_lines = out_csv.read_text(encoding="utf-8").splitlines()
             assert len(csv_lines) == 3  # header + 2 phase0 runs
+            for col in ("total_tokens_per_s", "tpot_mean_ms", "tpot_p99_ms", "nvme_read_amp", "l1_cache_hit_ratio", "master_soft_pin_key_count_max", "prefetched_tokens"):
+                assert col in csv_lines[0]
             subprocess.check_call(["sha256sum", "-c", str(out_sums)], cwd=str(tmp))
 
     # Verify Qwen3-30B-A3B and Qwen3-8B expansion dry-runs + parent manifest SHA fallback.

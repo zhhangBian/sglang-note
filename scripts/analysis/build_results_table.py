@@ -2,10 +2,12 @@
 """Aggregate TokenOrchestrator parsed_metrics.json artifacts into Markdown, CSV, and SHA256SUMS.
 
 Follows `research-area-standard/standard.md`:
-  - Reports throughput, TTFT/E2E/ITL (mean/p50/p95/p99), Linker SSD stall,
-    DRAM utilization & eviction, physical block-device read/write bytes & ratio,
-    raw + net-inference SSD hit share, recompute ratio, worker skew/switch rate,
-    RL step time & tail straggler ratio, and fairness audit status.
+  - Reports throughput (req/s, prompt/out/total tok/s), E2E/TTFT/TPOT/ITL
+    (mean/p50/p95/p99), Linker SSD stall, DRAM utilization & eviction cycles/keys/tokens,
+    soft-pin keys, promotion bytes, physical block-device read/write bytes & read amp,
+    L1/L2/L3 hit rates, raw + net-inference SSD hit share, prefetch counters,
+    recompute ratio/fallback tokens, worker skew/switch rate, RL step time & tail
+    straggler ratio, and fairness audit status.
   - Emits a verifiable SHA256SUMS manifest covering every input JSON and output file.
 """
 
@@ -23,8 +25,9 @@ CSV_COLUMNS = [
     "label",
     "source",
     "requests_per_s",
-    "output_tokens_per_s",
     "prompt_tokens_per_s",
+    "output_tokens_per_s",
+    "total_tokens_per_s",
     "ttft_mean_ms",
     "ttft_p50_ms",
     "ttft_p95_ms",
@@ -33,6 +36,10 @@ CSV_COLUMNS = [
     "e2e_p50_ms",
     "e2e_p95_ms",
     "e2e_p99_ms",
+    "tpot_mean_ms",
+    "tpot_p50_ms",
+    "tpot_p95_ms",
+    "tpot_p99_ms",
     "itl_mean_ms",
     "itl_p50_ms",
     "itl_p95_ms",
@@ -42,13 +49,27 @@ CSV_COLUMNS = [
     "dram_util_max",
     "dram_evicted_tokens",
     "dram_evicted_bytes",
+    "master_successful_evictions",
+    "master_evicted_keys_mem",
+    "master_soft_pin_key_count_max",
+    "master_soft_pin_key_count_mean",
+    "master_promotion_completed_bytes",
     "block_device_read_bytes",
     "block_device_write_bytes",
     "block_device_read_ratio",
+    "nvme_read_amp",
     "ssd_hit_share_of_l2_l3",
     "ssd_hit_share_net_inference",
+    "l1_cache_hit_ratio",
+    "l2_cache_hit_ratio",
+    "l3_cache_hit_ratio",
     "engine_cache_hit_ratio",
     "recompute_ratio",
+    "recompute_fallback_tokens",
+    "prefetched_tokens",
+    "prefetch_deferred_tokens",
+    "prefetch_unfulfilled_tokens",
+    "prefetch_hit_tokens",
     "queue_wait_mean_s",
     "tp0_input_overhead_s",
     "worker_load_skew_max_over_min",
@@ -97,12 +118,48 @@ def flatten_report(label: str, path: Path) -> dict[str, Any]:
     f = data.get("fairness_audit") or {}
     rl = p.get("rl_rollout") or {}
     prov = data.get("provenance") or {}
+
+    prompt_tps = p.get("prompt_tokens_per_s")
+    out_tps = p.get("output_tokens_per_s")
+    total_tps = p.get("total_tokens_per_s")
+    if total_tps is None and prompt_tps is not None and out_tps is not None:
+        total_tps = round(float(prompt_tps) + float(out_tps), 4)
+
+    blk_r = s.get("block_device_read_bytes")
+    blk_w = s.get("block_device_write_bytes")
+    proc_r = s.get("process_io_read_bytes")
+    proc_w = s.get("process_io_write_bytes")
+    dram_hit = s.get("master_dram_hit_bytes")
+    ssd_hit = s.get("master_ssd_hit_bytes")
+
+    blk_ratio = s.get("block_device_read_ratio")
+    if blk_ratio is None and blk_r is not None and proc_r is not None and float(proc_r) > 0:
+        blk_ratio = round(float(blk_r) / float(proc_r), 4)
+
+    nvme_read_amp = s.get("nvme_read_amp")
+    if nvme_read_amp is None and blk_r is not None and ssd_hit is not None and float(ssd_hit) > 0:
+        nvme_read_amp = round(float(blk_r) / float(ssd_hit), 4)
+
+    ssd_hit_net = s.get("ssd_hit_share_net_inference")
+    if ssd_hit_net is None and ssd_hit is not None and dram_hit is not None:
+        wt = blk_w if blk_w is not None else proc_w
+        if wt is not None:
+            net_dram = max(0.0, float(dram_hit) - float(wt))
+            denom = net_dram + float(ssd_hit)
+            ssd_hit_net = round(float(ssd_hit) / denom, 4) if denom > 0 else None
+
+    l1_hit = s.get("l1_cache_hit_ratio")
+    if l1_hit is None:
+        l1_hit = s.get("gpu_cache_hit_ratio")
+
+    tpot = p.get("tpot_ms") or {}
     return {
         "label": label,
         "source": p.get("source"),
         "requests_per_s": p.get("requests_per_s"),
-        "output_tokens_per_s": p.get("output_tokens_per_s"),
-        "prompt_tokens_per_s": p.get("prompt_tokens_per_s"),
+        "prompt_tokens_per_s": prompt_tps,
+        "output_tokens_per_s": out_tps,
+        "total_tokens_per_s": total_tps,
         "ttft_mean_ms": (p.get("ttft_ms") or {}).get("mean"),
         "ttft_p50_ms": (p.get("ttft_ms") or {}).get("p50"),
         "ttft_p95_ms": (p.get("ttft_ms") or {}).get("p95"),
@@ -111,6 +168,10 @@ def flatten_report(label: str, path: Path) -> dict[str, Any]:
         "e2e_p50_ms": (p.get("e2e_ms") or {}).get("p50"),
         "e2e_p95_ms": (p.get("e2e_ms") or {}).get("p95"),
         "e2e_p99_ms": (p.get("e2e_ms") or {}).get("p99"),
+        "tpot_mean_ms": tpot.get("mean"),
+        "tpot_p50_ms": tpot.get("p50"),
+        "tpot_p95_ms": tpot.get("p95"),
+        "tpot_p99_ms": tpot.get("p99"),
         "itl_mean_ms": (p.get("itl_ms") or {}).get("mean"),
         "itl_p50_ms": (p.get("itl_ms") or {}).get("p50"),
         "itl_p95_ms": (p.get("itl_ms") or {}).get("p95"),
@@ -120,13 +181,27 @@ def flatten_report(label: str, path: Path) -> dict[str, Any]:
         "dram_util_max": (s.get("dram_utilization") or {}).get("max"),
         "dram_evicted_tokens": s.get("dram_evicted_tokens"),
         "dram_evicted_bytes": s.get("dram_evicted_bytes"),
-        "block_device_read_bytes": s.get("block_device_read_bytes"),
-        "block_device_write_bytes": s.get("block_device_write_bytes"),
-        "block_device_read_ratio": s.get("block_device_read_ratio"),
+        "master_successful_evictions": s.get("master_successful_evictions"),
+        "master_evicted_keys_mem": s.get("master_evicted_keys_mem"),
+        "master_soft_pin_key_count_max": s.get("master_soft_pin_key_count_max"),
+        "master_soft_pin_key_count_mean": s.get("master_soft_pin_key_count_mean"),
+        "master_promotion_completed_bytes": s.get("master_promotion_completed_bytes"),
+        "block_device_read_bytes": blk_r,
+        "block_device_write_bytes": blk_w,
+        "block_device_read_ratio": blk_ratio,
+        "nvme_read_amp": nvme_read_amp,
         "ssd_hit_share_of_l2_l3": s.get("ssd_hit_share_of_l2_l3"),
-        "ssd_hit_share_net_inference": s.get("ssd_hit_share_net_inference"),
+        "ssd_hit_share_net_inference": ssd_hit_net,
+        "l1_cache_hit_ratio": l1_hit,
+        "l2_cache_hit_ratio": s.get("l2_cache_hit_ratio"),
+        "l3_cache_hit_ratio": s.get("l3_cache_hit_ratio"),
         "engine_cache_hit_ratio": s.get("engine_cache_hit_ratio"),
         "recompute_ratio": s.get("recompute_ratio"),
+        "recompute_fallback_tokens": s.get("recompute_fallback_tokens"),
+        "prefetched_tokens": s.get("prefetched_tokens"),
+        "prefetch_deferred_tokens": s.get("prefetch_deferred_tokens"),
+        "prefetch_unfulfilled_tokens": s.get("prefetch_unfulfilled_tokens"),
+        "prefetch_hit_tokens": s.get("prefetch_hit_tokens"),
         "queue_wait_mean_s": s.get("queue_wait_mean_s"),
         "tp0_input_overhead_s": s.get("tp0_input_overhead_s"),
         "worker_load_skew_max_over_min": s.get("worker_load_skew_max_over_min"),
@@ -149,6 +224,18 @@ def _fmt(val: Any, scale: float = 1.0, digits: int = 2, suffix: str = "") -> str
     return f"{float(val) * scale:.{digits}f}{suffix}"
 
 
+def _fmt_int(val: Any) -> str:
+    if val is None:
+        return "-"
+    return f"{int(round(float(val))):,}"
+
+
+def _fmt_bool(val: Any) -> str:
+    if val is None:
+        return "-"
+    return "yes" if bool(val) else "no"
+
+
 def _fmt_delta(base: Any, cur: Any) -> str:
     if base is None or cur is None or float(base) <= 0:
         return ""
@@ -158,46 +245,80 @@ def _fmt_delta(base: Any, cur: Any) -> str:
 
 def render_markdown(rows: list[dict[str, Any]], baseline_label: str | None) -> str:
     base = next((r for r in rows if r["label"] == baseline_label), None) if baseline_label else None
+
+    def d(r: dict[str, Any], col: str) -> str:
+        if base is None or r is base:
+            return ""
+        return _fmt_delta(base.get(col), r.get(col))
+
     lines = [
         "# Benchmark Results Summary",
         "",
-        "| Run | req/s | out tok/s | TTFT mean/p50/p95/p99 (s) | E2E mean/p50/p95/p99 (s) | ITL p50/p95/p99 (ms) | Linker Stall (s) | SSD Hit (raw/net) | NVMe Rd (GB) | Evict tok | Recomp | Skew | Switch | RL Step (s) | Evict Pol | Warnings |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|",
+        "## Serving Performance",
+        "",
+        "| Run | req/s | prompt tok/s | out tok/s | total tok/s | TTFT mean/p50/p95/p99 (s) | E2E mean/p50/p95/p99 (s) | TPOT mean/p50/p95/p99 (ms) | ITL mean/p50/p95/p99 (ms) | RL Step (s) / Straggler |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in rows:
-        def d(col: str) -> str:
-            if base is None or r is base:
-                return ""
-            return _fmt_delta(base.get(col), r.get(col))
-
-        ttft_delta = d("ttft_p95_ms")
+        ttft_delta = d(r, "ttft_p95_ms")
         ttft = " / ".join(
             _fmt(r[f"ttft_{k}_ms"], 1e-3, 2) for k in ("mean", "p50", "p95", "p99")
         ) + (f" [p95{ttft_delta}]" if ttft_delta else "")
+        e2e_delta = d(r, "e2e_p95_ms")
         e2e = " / ".join(
             _fmt(r[f"e2e_{k}_ms"], 1e-3, 2) for k in ("mean", "p50", "p95", "p99")
+        ) + (f" [p95{e2e_delta}]" if e2e_delta else "")
+        tpot = " / ".join(
+            _fmt(r[f"tpot_{k}_ms"], 1.0, 1) for k in ("mean", "p50", "p95", "p99")
         )
         itl = " / ".join(
-            _fmt(r[f"itl_{k}_ms"], 1.0, 1) for k in ("p50", "p95", "p99")
+            _fmt(r[f"itl_{k}_ms"], 1.0, 1) for k in ("mean", "p50", "p95", "p99")
         )
-        ssd_share = f"{_fmt(r['ssd_hit_share_of_l2_l3'], 100.0, 1, '%')} / {_fmt(r['ssd_hit_share_net_inference'], 100.0, 1, '%')}"
+        rl_cell = f"{_fmt(r['rl_step_time_mean_s'], 1.0, 1)}{d(r, 'rl_step_time_mean_s')} / {_fmt(r['rl_tail_straggler_mean'], 1.0, 3)}"
         lines.append(
             f"| `{r['label']}` "
-            f"| {_fmt(r['requests_per_s'], 1.0, 4)}{d('requests_per_s')} "
-            f"| {_fmt(r['output_tokens_per_s'], 1.0, 2)}{d('output_tokens_per_s')} "
+            f"| {_fmt(r['requests_per_s'], 1.0, 4)}{d(r, 'requests_per_s')} "
+            f"| {_fmt(r['prompt_tokens_per_s'], 1.0, 1)} "
+            f"| {_fmt(r['output_tokens_per_s'], 1.0, 2)}{d(r, 'output_tokens_per_s')} "
+            f"| {_fmt(r['total_tokens_per_s'], 1.0, 1)}{d(r, 'total_tokens_per_s')} "
             f"| {ttft} "
             f"| {e2e} "
+            f"| {tpot} "
             f"| {itl} "
-            f"| {_fmt(r['linker_ssd_stall_s'], 1.0, 1)}{d('linker_ssd_stall_s')} "
+            f"| {rl_cell} |"
+        )
+    lines.extend([
+        "",
+        "## Storage, KVCache & Fairness",
+        "",
+        "| Run | L1/L2/L3 Hit | SSD Hit (raw/net) | DRAM Util (mean/max) | Evict cyc/keys/tok | SoftPin (max/mean) | Promo (GB) | NVMe R/W (GB) & amp | Linker Stall (s) | Prefetch tok (tot/hit) | Recomp / Fallback tok | Skew / Switch | Evict Pol / NVMe OK / Warn |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ])
+    for r in rows:
+        tier_hit = f"{_fmt(r['l1_cache_hit_ratio'], 100.0, 1, '%')} / {_fmt(r['l2_cache_hit_ratio'], 100.0, 1, '%')} / {_fmt(r['l3_cache_hit_ratio'], 100.0, 1, '%')}"
+        ssd_share = f"{_fmt(r['ssd_hit_share_of_l2_l3'], 100.0, 1, '%')} / {_fmt(r['ssd_hit_share_net_inference'], 100.0, 1, '%')}"
+        dram_util = f"{_fmt(r['dram_util_mean'], 100.0, 1, '%')} / {_fmt(r['dram_util_max'], 100.0, 1, '%')}"
+        evict = f"{_fmt_int(r['master_successful_evictions'])} / {_fmt_int(r['master_evicted_keys_mem'])} / {_fmt(r['dram_evicted_tokens'], 1e-6, 2, 'M')}"
+        soft_pin = f"{_fmt_int(r['master_soft_pin_key_count_max'])} / {_fmt(r['master_soft_pin_key_count_mean'], 1.0, 1)}"
+        nvme_io = f"{_fmt(r['block_device_read_bytes'], 1e-9, 1)} / {_fmt(r['block_device_write_bytes'], 1e-9, 1)} ({_fmt(r['nvme_read_amp'], 1.0, 2, 'x')})"
+        pf = f"{_fmt_int(r['prefetched_tokens'])} / {_fmt_int(r['prefetch_hit_tokens'])}"
+        recomp = f"{_fmt(r['recompute_ratio'], 100.0, 1, '%')} / {_fmt_int(r['recompute_fallback_tokens'])}"
+        skew_sw = f"{_fmt(r['worker_load_skew_max_over_min'], 1.0, 3)} / {_fmt(r['worker_switch_rate'], 100.0, 1, '%')}"
+        audit = f"`{r['eviction_policy'] or '-'}` / {_fmt_bool(r['physical_nvme_verified'])} / {r['fairness_warning_count']}"
+        lines.append(
+            f"| `{r['label']}` "
+            f"| {tier_hit} "
             f"| {ssd_share} "
-            f"| {_fmt(r['block_device_read_bytes'], 1e-9, 1)} "
-            f"| {_fmt(r['dram_evicted_tokens'], 1e-6, 2, 'M')} "
-            f"| {_fmt(r['recompute_ratio'], 100.0, 1, '%')} "
-            f"| {_fmt(r['worker_load_skew_max_over_min'], 1.0, 3)} "
-            f"| {_fmt(r['worker_switch_rate'], 100.0, 1, '%')} "
-            f"| {_fmt(r['rl_step_time_mean_s'], 1.0, 1)}{d('rl_step_time_mean_s')} "
-            f"| `{r['eviction_policy'] or '-'}` "
-            f"| {r['fairness_warning_count']} |"
+            f"| {dram_util} "
+            f"| {evict} "
+            f"| {soft_pin} "
+            f"| {_fmt(r['master_promotion_completed_bytes'], 1e-9, 1)} "
+            f"| {nvme_io} "
+            f"| {_fmt(r['linker_ssd_stall_s'], 1.0, 1)}{d(r, 'linker_ssd_stall_s')} "
+            f"| {pf} "
+            f"| {recomp} "
+            f"| {skew_sw} "
+            f"| {audit} |"
         )
     lines.append("")
     lines.append("## Provenance")

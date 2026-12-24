@@ -107,15 +107,19 @@ def compare(baseline_dir: Path, candidate_dir: Path, duration: float | None, sta
 
     deltas: dict[str, float | None] = {
         "requests_per_s_pct": pct_delta(bp["requests_per_s"], cp["requests_per_s"]),
+        "prompt_tokens_per_s_pct": pct_delta(bp.get("prompt_tokens_per_s"), cp.get("prompt_tokens_per_s")),
         "output_tokens_per_s_pct": pct_delta(bp["output_tokens_per_s"], cp["output_tokens_per_s"]),
+        "total_tokens_per_s_pct": pct_delta(bp.get("total_tokens_per_s"), cp.get("total_tokens_per_s")),
         "linker_ssd_stall_s_pct": pct_delta(bs.get("linker_ssd_stall_s"), cs.get("linker_ssd_stall_s")),
         "block_device_read_bytes_pct": pct_delta(bs.get("block_device_read_bytes"), cs.get("block_device_read_bytes")),
         "block_device_write_bytes_pct": pct_delta(bs.get("block_device_write_bytes"), cs.get("block_device_write_bytes")),
         "dram_evicted_tokens_pct": pct_delta(bs.get("dram_evicted_tokens"), cs.get("dram_evicted_tokens")),
     }
-    for metric in ("ttft_ms", "e2e_ms", "itl_ms"):
+    for metric in ("ttft_ms", "e2e_ms", "tpot_ms", "itl_ms"):
+        bm = bp.get(metric) or {}
+        cm = cp.get(metric) or {}
         for stat in ("mean", "p50", "p95", "p99"):
-            deltas[f"{metric}_{stat}_pct"] = pct_delta(bp[metric][stat], cp[metric][stat])
+            deltas[f"{metric}_{stat}_pct"] = pct_delta(bm.get(stat), cm.get(stat))
     brl = bp.get("rl_rollout") or {}
     crl = cp.get("rl_rollout") or {}
     if brl and crl:
