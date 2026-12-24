@@ -43,6 +43,7 @@ impl Actor {
                 "metrics": self.v2.metrics,
                 "active_sessions": self.v2.sessions.len(),
                 "unique_segments": self.v2.prefixes.unique_segment_count(),
+                "active_soft_pin_bytes": self.v2.active_soft_pin_bytes(Instant::now()),
                 "telemetry_totals": {
                     "recompute_fallback_tokens": self.v2.telemetry.total_recompute_fallback_tokens,
                     "suppressed_l3_write_bytes": self.v2.telemetry.total_suppressed_l3_write_bytes,

@@ -109,8 +109,10 @@ pub fn dram_xfer_ms(
     (bytes as f64 / bw) * 1000.0
 }
 
-/// Past: compute unit-space reuse value `Value(s)` from `docs/1222 idea.md` §4.1:
-/// `Value(s) = (shared_refs * T_recompute_s) / (bytes_gib * max(T_reuse_s, 0.5))`.
+/// Past: compute model-agnostic dimensionless reuse value `Value(s)` from `docs/1222 idea.md` §4.1,
+/// normalized by the model's baseline unit recompute density (`s / GiB`) and a 60s reference horizon
+/// so elastic L2 thresholds behave consistently across Qwen3-32B (`256 KiB/tok`), Qwen3-30B-A3B
+/// (`98 KiB/tok`), and Qwen3-8B (`147 KiB/tok`).
 pub fn segment_value_score(
     seg: &Segment,
     t_reuse_ms: f64,
@@ -121,6 +123,11 @@ pub fn segment_value_score(
 ) -> f64 {
     let t_recomp_s = recompute_ms(seg.token_len(), worker_url, telemetry, config, now) / 1000.0;
     let bytes_gib = (seg.bytes as f64 / GIB).max(1e-4);
+    let base_bytes_per_tok_gib = (config.bytes_per_token as f64 / GIB).max(1e-9);
+    let base_density_s_per_gib =
+        (1.0 / config.default_prefill_tok_per_sec.max(100.0)) / base_bytes_per_tok_gib;
+    let rel_density =
+        ((t_recomp_s / bytes_gib) / base_density_s_per_gib.max(1e-6)).clamp(0.25, 4.0);
     let reuse_s = (t_reuse_ms / 1000.0).max(0.5);
     let refs = seg.shared_refs.max(1) as f64;
     let kind_weight = match seg.kind {
@@ -130,7 +137,7 @@ pub fn segment_value_score(
         SegmentKind::ExclusiveTail => 0.75,
         SegmentKind::CompactedHistory => 0.0,
     };
-    kind_weight * (refs * t_recomp_s) / (bytes_gib * reuse_s)
+    kind_weight * refs * rel_density * (60.0 / reuse_s)
 }
 
 /// Past: choose elastic L2/L3 `TierPolicyPayload` for a segment with strictly bounded TTL.
@@ -203,22 +210,30 @@ pub fn decide_tier_policy(
     let t_use_ms = wait.remaining_ms + t_queue_ms;
     let value = segment_value_score(seg, t_use_ms, worker_url, telemetry, config, now);
 
-    // Dynamic elastic threshold: low when L2 DRAM has plenty of room, rises under pressure.
+    // Dimensionless elastic threshold: low when L2 DRAM has plenty of room, rises under pressure.
     let dynamic_threshold = if pressure.l2_utilization < config.l2_low_water {
-        0.04
+        0.25
     } else if pressure.l2_utilization < config.l2_high_water {
-        0.15
+        0.55
     } else {
-        0.45
+        1.50
     };
 
     // Bounded TTL strictly clamped to `[min_pin_ttl_ms, max_pin_ttl_ms]` (never permanent!).
-    let bounded_ttl =
-        ((t_use_ms * 1.25).round() as u64).clamp(config.min_pin_ttl_ms, config.max_pin_ttl_ms);
+    // On cold-start (`PriorFallback`), floor history-chunk TTL so first-write soft-pins don't
+    // expire in 3-7s before multi-turn reuse arrives.
+    let is_prior_fallback = wait.source == crate::estimator::EstimateSource::PriorFallback;
+    let effective_ttl_horizon_ms = if is_prior_fallback {
+        t_use_ms.max(45_000.0)
+    } else {
+        t_use_ms
+    };
+    let bounded_ttl = ((effective_ttl_horizon_ms * 1.25).round() as u64)
+        .clamp(config.min_pin_ttl_ms, config.max_pin_ttl_ms);
     let score = (value / (value + 1.0)) as f32;
 
     // Deprioritize cold exclusive tails once DRAM enters the warm operating band
-    // (preserving space for shared/high-value prefixes even below the emergency high watermark).
+    // (preserving soft-pin space for shared/high-value multi-turn prefix segments).
     let l2_warm_water = if config.l2_high_water > 0.0 {
         (0.5 * (config.l2_low_water + config.l2_high_water)).min(config.l2_high_water)
     } else {
@@ -227,18 +242,19 @@ pub fn decide_tier_policy(
     if matches!(
         seg.kind,
         SegmentKind::SharedSystem | SegmentKind::SharedAncestor
-    ) || (value >= dynamic_threshold && wait.confidence >= config.min_prefetch_confidence)
-    {
+    ) {
+        // Mooncake 0.3.14 applies soft_pin TTL at write time: grant shared prefixes the full
+        // bounded `max_pin_ttl_ms` on write (still immediately released via RELEASE_SEGMENT).
         TierPolicyPayload {
             scope: TierScope::Segment,
             mode: TierMode::PreferDram,
             priority_score: score,
-            ttl_ms: bounded_ttl,
+            ttl_ms: config.max_pin_ttl_ms,
             revision,
             reason: Some(if seg.shared_refs >= 2 {
                 "shared_high_value".into()
             } else {
-                "elastic_l2_high_value".into()
+                "shared_prefix_bounded_pin".into()
             }),
         }
     } else if seg.kind == SegmentKind::ExclusiveTail
@@ -252,6 +268,18 @@ pub fn decide_tier_policy(
             ttl_ms: config.min_pin_ttl_ms,
             revision,
             reason: Some("cold_exclusive_tail".into()),
+        }
+    } else if value >= dynamic_threshold
+        && (wait.confidence >= config.min_prefetch_confidence
+            || (is_prior_fallback && seg.kind == SegmentKind::HistoryChunk))
+    {
+        TierPolicyPayload {
+            scope: TierScope::Segment,
+            mode: TierMode::PreferDram,
+            priority_score: score,
+            ttl_ms: bounded_ttl,
+            revision,
+            reason: Some("elastic_l2_high_value".into()),
         }
     } else {
         TierPolicyPayload {
@@ -307,11 +335,13 @@ pub fn evaluate_prefetch_admission(
 
     // Because KV prefix caching is strictly contiguous, skipping `seg` forces recomputing
     // the entire suffix from `seg.start_token` to `session_total_tokens` on the GPU.
+    // When requests are already queued on GPU compute, synchronous recompute delays both this
+    // request and queued followers (whereas async SharedDram prefetch uses zero GPU compute).
     let recompute_cascade_tokens = session_total_tokens
         .saturating_sub(seg.start_token)
         .max(seg.token_len());
     let waiting_reqs = worker_snap.map(|w| w.telemetry.waiting_reqs).unwrap_or(0);
-    let gpu_contention_factor = 1.0 + 0.08 * (waiting_reqs.min(20) as f64);
+    let gpu_contention_factor = 1.0 + 0.50 * (waiting_reqs.min(10) as f64);
     let t_recomp_ms = recompute_ms(recompute_cascade_tokens, worker_url, telemetry, config, now)
         * gpu_contention_factor;
 
@@ -395,7 +425,13 @@ pub fn evaluate_prefetch_admission(
     let dt_saved_ms = (critical_path_without_prefetch - t_xfer_dram_ms).max(0.0)
         * (seg.shared_refs.max(1) as f64).min(4.0);
     let shadow = telemetry.shadow_costs(worker_url, seg.bytes, config, now);
-    if config.shadow_cost_gating_enabled && wait.confidence * dt_saved_ms <= shadow.total_ms() {
+    // Speculative prefetches (low `p`) bear full shared-L3 waste penalty; guaranteed queued
+    // turns (`p -> 1.0`) will read those exact SSD bytes anyway, so only pacing contention (25%)
+    // + full DRAM eviction & local bus costs apply.
+    let effective_shared_io_ms =
+        shadow.c_shared_io_ms * (0.25 + 0.75 * (1.0 - wait.confidence.clamp(0.0, 1.0)));
+    let effective_shadow_ms = shadow.c_evict_ms + shadow.c_local_bw_ms + effective_shared_io_ms;
+    if config.shadow_cost_gating_enabled && wait.confidence * dt_saved_ms <= effective_shadow_ms {
         return SegmentPrefetchDecision::Skip {
             reason: "shadow_cost_exceeds_benefit",
         };
@@ -412,7 +448,7 @@ pub fn evaluate_prefetch_admission(
     } else {
         PrefetchPriorityClass::Background
     };
-    let priority_score = ((wait.confidence * dt_saved_ms) / (shadow.total_ms() + 100.0)) as f32;
+    let priority_score = ((wait.confidence * dt_saved_ms) / (effective_shadow_ms + 100.0)) as f32;
 
     SegmentPrefetchDecision::Admit(PrefetchPayload {
         priority_class,
@@ -760,7 +796,97 @@ mod tests {
             now,
         );
         assert_eq!(p_sys.mode, TierMode::PreferDram);
-        assert!(p_sys.ttl_ms <= cfg.max_pin_ttl_ms);
+        assert_eq!(p_sys.ttl_ms, cfg.max_pin_ttl_ms);
+
+        // Cold-start PriorFallback on SharedSystem still grants full bounded max_pin_ttl_ms
+        // so first-write Mooncake soft-pin does not expire in 7-10s.
+        let cold_prior = WaitEstimate {
+            will_return: true,
+            remaining_ms: 2_500.0,
+            confidence: 0.15,
+            survivor_samples: 0,
+            source: EstimateSource::PriorFallback,
+        };
+        let p_sys_cold = decide_tier_policy(
+            &shared_sys,
+            65_536,
+            &cold_prior,
+            "http://w0:30000",
+            1,
+            &tele,
+            &cfg,
+            now,
+        );
+        assert_eq!(p_sys_cold.mode, TierMode::PreferDram);
+        assert_eq!(p_sys_cold.ttl_ms, cfg.max_pin_ttl_ms);
+
+        // Value(s) normalization keeps multi-turn HistoryChunk eligible for PreferDram under
+        // steady-state 0.83 DRAM across 32B (256 KiB/tok) and 30B-MoE (98 KiB/tok) while
+        // keeping single-session ExclusiveTail DeprioritizeL2!
+        tele.update_worker(
+            "http://w0:30000",
+            "pool",
+            WorkerTelemetry {
+                dram_occupancy: 0.83,
+                t_queue_est_ms: 75_000.0,
+                ..Default::default()
+            },
+            None,
+            now,
+        );
+        let hist = sample_segment(16_384, 1, SegmentKind::HistoryChunk);
+        let active_wait = WaitEstimate {
+            will_return: true,
+            remaining_ms: 2_000.0,
+            confidence: 0.55,
+            survivor_samples: 12,
+            source: EstimateSource::Global,
+        };
+        let p_hist_32b = decide_tier_policy(
+            &hist,
+            65_536,
+            &active_wait,
+            "http://w0:30000",
+            1,
+            &tele,
+            &cfg,
+            now,
+        );
+        assert_eq!(p_hist_32b.mode, TierMode::PreferDram);
+        assert!(p_hist_32b.ttl_ms >= 60_000 && p_hist_32b.ttl_ms <= cfg.max_pin_ttl_ms);
+        let p_tail_steady = decide_tier_policy(
+            &cold_tail,
+            65_536,
+            &active_wait,
+            "http://w0:30000",
+            1,
+            &tele,
+            &cfg,
+            now,
+        );
+        assert_eq!(p_tail_steady.mode, TierMode::DeprioritizeL2);
+
+        // Model-density invariance: same dimensionless score across 256 KiB/tok and 98 KiB/tok.
+        let mut moe_cfg = cfg.clone();
+        moe_cfg.bytes_per_token = 98_304;
+        let mut hist_moe = hist.clone();
+        hist_moe.bytes = hist.token_len() * moe_cfg.bytes_per_token;
+        let v_32b = segment_value_score(&hist, 75_000.0, "http://w0:30000", &tele, &cfg, now);
+        let v_moe =
+            segment_value_score(&hist_moe, 75_000.0, "http://w0:30000", &tele, &moe_cfg, now);
+        assert!((v_32b - v_moe).abs() < 1e-6);
+
+        // Restore 0.90 pressure for remaining assertions.
+        tele.update_worker(
+            "http://w0:30000",
+            "pool",
+            WorkerTelemetry {
+                dram_occupancy: 0.90,
+                ..Default::default()
+            },
+            None,
+            now,
+        );
 
         let p_tail = decide_tier_policy(
             &cold_tail,

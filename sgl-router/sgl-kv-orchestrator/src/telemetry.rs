@@ -14,6 +14,7 @@ use std::{
 };
 
 const TELEMETRY_FRESH_WINDOW: Duration = Duration::from_secs(10);
+const EVICTION_RATE_WINDOW: Duration = Duration::from_secs(60);
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 #[derive(Clone, Debug)]
@@ -23,6 +24,9 @@ pub struct WorkerSnapshot {
     pub telemetry: WorkerTelemetry,
     pub capabilities: ReceiverCapabilities,
     pub updated_at: Instant,
+    /// Rolling 60s `(sample_time, dram_eviction_bytes_delta, window_ms)` samples so
+    /// discrete Mooncake 5% batch eviction bursts are smoothed into true physical `T_stay`.
+    eviction_window: VecDeque<(Instant, u64, u64)>,
 }
 
 impl WorkerSnapshot {
@@ -78,24 +82,48 @@ impl WorkerSnapshot {
         }
     }
 
+    /// Rolling 60s average DRAM eviction rate (bytes/s), smoothing discrete 5% Mooncake
+    /// batch-eviction bursts while falling back cleanly to the single-frame rate on startup.
+    pub fn rolling_eviction_rate_bps(&self, now: Instant) -> f64 {
+        let mut total_bytes: u64 = 0;
+        let mut total_window_ms: u64 = 0;
+        for &(at, bytes, win_ms) in &self.eviction_window {
+            if now.saturating_duration_since(at) <= EVICTION_RATE_WINDOW {
+                total_bytes = total_bytes.saturating_add(bytes);
+                total_window_ms = total_window_ms.saturating_add(win_ms);
+            }
+        }
+        if total_window_ms >= 5_000 {
+            if total_bytes > 0 {
+                total_bytes as f64 / (total_window_ms as f64 / 1000.0)
+            } else {
+                0.0
+            }
+        } else {
+            self.telemetry.dram_eviction_rate_bps
+        }
+    }
+
     /// Estimated L2 DRAM residency duration `T_stay(w)` in ms before eviction.
     pub fn est_dram_stay_ms(&self, config: &TokenOrchestratorConfig, now: Instant) -> f64 {
         if !self.is_fresh(now) {
-            return 60_000.0;
+            return 300_000.0;
         }
         let t = &self.telemetry;
-        if t.dram_eviction_rate_bps > 1.0 && t.dram_capacity_bytes > 0 {
-            ((t.dram_capacity_bytes as f64 / t.dram_eviction_rate_bps) * 1000.0)
-                .clamp(500.0, 600_000.0)
-        } else if t.dram_eviction_rate_bps > 1.0 {
+        let evict_bps = self.rolling_eviction_rate_bps(now);
+        if evict_bps > 1.0 && t.dram_capacity_bytes > 0 {
+            // Active DRAM residency spans usable capacity (~85% watermark) divided by
+            // smoothed long-run eviction bandwidth.
+            let usable_bytes = (t.dram_capacity_bytes as f64) * 0.85;
+            ((usable_bytes / evict_bps) * 1000.0).clamp(500.0, 600_000.0)
+        } else if evict_bps > 1.0 {
             // Active evictions observed without capacity gauge -> assume short stay.
-            10_000.0
-        } else if t.dram_occupancy < config.l2_low_water {
-            300_000.0
+            15_000.0
         } else if t.dram_occupancy < config.l2_high_water {
-            60_000.0
+            // Zero evictions observed across the rolling window while under high watermark.
+            300_000.0
         } else {
-            12_000.0
+            30_000.0
         }
     }
 
@@ -215,6 +243,8 @@ impl ClusterTelemetry {
             .total_linker_ssd_stall_ms
             .saturating_add(telemetry.linker_ssd_stall_ms_delta);
 
+        let evict_delta = telemetry.dram_eviction_bytes_delta;
+        let win_ms = telemetry.window_ms.max(1);
         let entry = self
             .workers
             .entry(worker_url.to_owned())
@@ -224,6 +254,7 @@ impl ClusterTelemetry {
                 telemetry: telemetry.clone(),
                 capabilities: capabilities.clone().unwrap_or_default(),
                 updated_at: now,
+                eviction_window: VecDeque::with_capacity(128),
             });
         entry.pool = pool.to_owned();
         entry.telemetry = telemetry;
@@ -231,6 +262,17 @@ impl ClusterTelemetry {
             entry.capabilities = caps;
         }
         entry.updated_at = now;
+        entry.eviction_window.push_back((now, evict_delta, win_ms));
+        while entry
+            .eviction_window
+            .front()
+            .is_some_and(|&(at, _, _)| now.saturating_duration_since(at) > EVICTION_RATE_WINDOW)
+        {
+            entry.eviction_window.pop_front();
+        }
+        while entry.eviction_window.len() > 256 {
+            entry.eviction_window.pop_front();
+        }
     }
 
     pub fn worker(&self, worker_url: &str) -> Option<&WorkerSnapshot> {
@@ -579,5 +621,40 @@ mod tests {
         let p = tele.pressure(&cfg, now);
         assert!(p.l2_utilization >= cfg.l2_high_water);
         assert_eq!(p.recommended_dispatch, "hot_only");
+    }
+
+    #[test]
+    fn rolling_eviction_window_smooths_batch_bursts_into_true_dram_stay_time() {
+        let cfg = TokenOrchestratorConfig::default();
+        let start = Instant::now();
+        let mut tele = ClusterTelemetry::new();
+        let cap = 192 * (1u64 << 30); // 192 GiB cluster DRAM
+
+        // Simulate 30s of 500ms telemetry ticks with ONE discrete 9.6 GiB Mooncake batch eviction
+        // burst (instantaneous 0.5s rate = 19.2 GiB/s, true 30s rate = 0.32 GiB/s -> T_stay ~ 510s).
+        for i in 0..60u64 {
+            let at = start + Duration::from_millis(i * 500);
+            let burst = i == 30;
+            tele.update_worker(
+                "http://w0:30000",
+                "pool",
+                WorkerTelemetry {
+                    window_ms: 500,
+                    dram_occupancy: 0.83,
+                    dram_capacity_bytes: cap,
+                    dram_eviction_bytes_delta: if burst { 9_600_000_000 } else { 0 },
+                    dram_eviction_rate_bps: if burst { 19_200_000_000.0 } else { 0.0 },
+                    ..Default::default()
+                },
+                None,
+                at,
+            );
+        }
+        let end = start + Duration::from_millis(59 * 500);
+        let stay_ms = tele.pool_dram_stay_ms("http://w0:30000", &cfg, end);
+        assert!(
+            stay_ms > 400_000.0 && stay_ms <= 600_000.0,
+            "smoothed T_stay should reflect ~0.32 GB/s (~540s), got {stay_ms}ms"
+        );
     }
 }

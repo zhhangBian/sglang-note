@@ -1457,3 +1457,101 @@ async fn token_orchestrator_v2_queued_arrival_prefetch_and_busy_gpu_recompute_gu
         "must not emit skip_l3_read while GPU waiting_reqs=6: {acts:?}"
     );
 }
+
+#[tokio::test]
+async fn token_orchestrator_v2_enforces_strict_soft_pin_dram_budget_cap() {
+    let engine = worker().await;
+    // Configure tight cluster DRAM capacity so 1 segment (64 tok * 262,144 = 16 MiB) fits
+    // within 45% of 40 MiB (= 18 MiB), while a 2nd 16 MiB HistoryChunk must be downgraded!
+    let fixture = Fixture::new_v2(
+        &[&engine],
+        json!({
+            "segment_chunk_tokens": 64,
+            "max_soft_pin_dram_ratio": 0.45
+        }),
+    )
+    .await;
+    let _recv = fixture
+        .v2_receiver(
+            &engine,
+            "linker-w0",
+            json!({
+                "dram_occupancy": 0.60,
+                "dram_capacity_bytes": 40 * 1024 * 1024,
+                "t_io_queue_ewma_ms": 100.0,
+                "prefill_tok_per_sec": 5_500.0
+            }),
+        )
+        .await;
+
+    // 192 tokens -> 3 segments of 64 tok (16 MiB each): 2 HistoryChunks + 1 ExclusiveTail.
+    // 45% of 40 MiB = 18 MiB -> only 1 HistoryChunk (16 MiB) fits; 2nd must be downgraded!
+    let resp = fixture
+        .post(
+            "/generate",
+            json!({
+                "input_ids": (0..192).collect::<Vec<u32>>(),
+                "kv_context": {
+                    "session_id": "s-pin-cap",
+                    "incarnation": "inc-1",
+                    "branch_id": "main",
+                    "revision": 1,
+                    "branch_revision": 1,
+                    "request_id": "r-cap-1",
+                    "request_incarnation": "once"
+                }
+            }),
+        )
+        .header(AUTH, "Bearer secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let _: Value = resp.json().await.unwrap();
+
+    let url = format!("{}{CAPS}", fixture.server.0);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let caps = data(fixture.client.get(&url).bearer_auth("secret")).await;
+        let active_pin = caps["token_orchestrator"]["active_soft_pin_bytes"]
+            .as_u64()
+            .unwrap_or(0);
+        let downgrades = caps["token_orchestrator"]["metrics"]["soft_pin_budget_downgrades"]
+            .as_u64()
+            .unwrap_or(0);
+        if active_pin > 0 && downgrades >= 1 {
+            assert!(
+                active_pin <= (40 * 1024 * 1024 * 45) / 100,
+                "active_soft_pin_bytes ({active_pin}) exceeded 45% DRAM cap!"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected bounded active_soft_pin_bytes & downgrade: {caps}"
+        );
+        sleep(Duration::from_millis(15)).await;
+    }
+
+    // Finishing the session immediately reclaims soft-pin budget back to 0!
+    data(
+        fixture
+            .post(
+                "/v1/kv/session/events",
+                json!({
+                    "session_id": "s-pin-cap",
+                    "event": "session_finished"
+                }),
+            )
+            .bearer_auth("secret"),
+    )
+    .await;
+    let caps_after = data(fixture.client.get(&url).bearer_auth("secret")).await;
+    assert_eq!(
+        caps_after["token_orchestrator"]["active_soft_pin_bytes"]
+            .as_u64()
+            .unwrap(),
+        0
+    );
+}

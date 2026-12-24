@@ -92,6 +92,8 @@ pub(super) struct V2Metrics {
     pub telemetry_frames: u64,
     pub rl_suppress_l3_events: u64,
     pub rl_weight_updates: u64,
+    pub soft_pin_budget_downgrades: u64,
+    pub prefetch_skip_reasons: BTreeMap<String, u64>,
 }
 
 pub(super) struct OrchestratorV2 {
@@ -102,6 +104,9 @@ pub(super) struct OrchestratorV2 {
     pub outbox: VecDeque<V2DeliveryItem>,
     pub inflight: BTreeMap<String, InflightV2>,
     pub last_recompute_decision: BTreeMap<String, (RecomputeDecision, u64, Instant)>,
+    /// Active soft-pinned segments (`segment_id -> (bytes, expires_at)`) enforcing the strict
+    /// `max_soft_pin_dram_ratio` (default 45%) cluster DRAM cap.
+    pub active_soft_pins: BTreeMap<String, (u64, Instant)>,
     pub metrics: V2Metrics,
     pub last_planner_tick: Instant,
 }
@@ -117,9 +122,32 @@ impl OrchestratorV2 {
             outbox: VecDeque::new(),
             inflight: BTreeMap::new(),
             last_recompute_decision: BTreeMap::new(),
+            active_soft_pins: BTreeMap::new(),
             metrics: V2Metrics::default(),
             last_planner_tick: Instant::now(),
         }
+    }
+
+    pub fn prune_soft_pins(&mut self, now: Instant) -> u64 {
+        self.active_soft_pins.retain(|_, &mut (_, exp)| exp > now);
+        self.active_soft_pins
+            .values()
+            .fold(0u64, |acc, (bytes, _)| acc.saturating_add(*bytes))
+    }
+
+    pub fn active_soft_pin_bytes(&self, now: Instant) -> u64 {
+        self.active_soft_pins
+            .values()
+            .filter(|&&(_, exp)| exp > now)
+            .fold(0u64, |acc, (bytes, _)| acc.saturating_add(*bytes))
+    }
+
+    pub fn record_prefetch_skip(&mut self, reason: &str) {
+        *self
+            .metrics
+            .prefetch_skip_reasons
+            .entry(reason.to_owned())
+            .or_insert(0) += 1;
     }
 
     pub fn enqueue(&mut self, item: V2DeliveryItem) {
@@ -245,11 +273,11 @@ impl Actor {
         });
     }
 
-    /// Bounded execution deadline for paced `PREFETCH_SEGMENT` hints (`>= 10s` headroom so
+    /// Bounded execution deadline for paced `PREFETCH_SEGMENT` hints (`10-45s` headroom so
     /// Linker's token-bucket `PrefetchScheduler` doesn't prematurely expire paced chunks while
     /// yielding to active on-demand reads).
     fn prefetch_deadline_ms(&self, t_use_ms: f64) -> u64 {
-        let max_budget = self.config.operation_ttl_ms.clamp(10_000, 30_000);
+        let max_budget = self.config.operation_ttl_ms.clamp(10_000, 45_000);
         (t_use_ms.max(15_000.0) as u64).clamp(10_000, max_budget)
     }
 
@@ -393,6 +421,9 @@ impl Actor {
         let (segments, superseded_exclusive) = self.v2.prefixes.update_session(task, raw_segments);
 
         // 3. Emit RELEASE_SEGMENT for any exclusive segments superseded (e.g. compaction).
+        for dead in &superseded_exclusive {
+            self.v2.active_soft_pins.remove(&dead.segment_id);
+        }
         if self
             .transport
             .select(domain, Hint::ReleaseSegment, worker)
@@ -589,7 +620,7 @@ impl Actor {
                     continue;
                 }
                 let cancel_token = format!("pf-arr-{sid}-{policy_rev}-{}", seg.start_token);
-                if let SegmentPrefetchDecision::Admit(payload) = evaluate_prefetch_admission(
+                match evaluate_prefetch_admission(
                     seg,
                     session_total_tokens,
                     &arrived_wait,
@@ -601,42 +632,53 @@ impl Actor {
                     &cfg,
                     at,
                 ) {
-                    let target_workers = self
-                        .transport
-                        .workers_in_domain(domain, Hint::PrefetchSegment);
-                    let chosen_worker = self
-                        .v2
-                        .telemetry
-                        .least_busy_prefetch_worker(&target_workers, at)
-                        .cloned()
-                        .unwrap_or_else(|| worker.to_owned());
-                    if let Some(live_sess) = self.v2.sessions.get_mut(sid) {
-                        live_sess
-                            .prefetched_this_wait
-                            .insert(seg.segment_id.clone());
-                        live_sess.active_cancel_tokens.push((
-                            cancel_token,
-                            domain.clone(),
-                            chosen_worker.clone(),
-                        ));
+                    SegmentPrefetchDecision::Admit(payload) => {
+                        let target_workers = self
+                            .transport
+                            .workers_in_domain(domain, Hint::PrefetchSegment);
+                        let chosen_worker = self
+                            .v2
+                            .telemetry
+                            .least_busy_prefetch_worker(&target_workers, at)
+                            .cloned()
+                            .unwrap_or_else(|| worker.to_owned());
+                        if let Some(live_sess) = self.v2.sessions.get_mut(sid) {
+                            live_sess
+                                .prefetched_this_wait
+                                .insert(seg.segment_id.clone());
+                            live_sess.active_cancel_tokens.push((
+                                cancel_token,
+                                domain.clone(),
+                                chosen_worker.clone(),
+                            ));
+                        }
+                        let deadline_ms = self.prefetch_deadline_ms(worker_t_queue_ms);
+                        self.v2.enqueue(V2DeliveryItem {
+                            domain: domain.clone(),
+                            target: V2Target::ExactWorker(chosen_worker),
+                            session_id: sid.clone(),
+                            action: Hint::PrefetchSegment,
+                            pages: seg.page_hashes.clone(),
+                            segment_id: Some(seg.segment_id.clone()),
+                            token_range: Some(seg.token_range()),
+                            tier_policy: None,
+                            release: None,
+                            prefetch: Some(payload),
+                            cancel_token: None,
+                            recompute: None,
+                            deadline: at + Duration::from_millis(deadline_ms),
+                        });
+                        admitted_on_arrival += 1;
                     }
-                    let deadline_ms = self.prefetch_deadline_ms(worker_t_queue_ms);
-                    self.v2.enqueue(V2DeliveryItem {
-                        domain: domain.clone(),
-                        target: V2Target::ExactWorker(chosen_worker),
-                        session_id: sid.clone(),
-                        action: Hint::PrefetchSegment,
-                        pages: seg.page_hashes.clone(),
-                        segment_id: Some(seg.segment_id.clone()),
-                        token_range: Some(seg.token_range()),
-                        tier_policy: None,
-                        release: None,
-                        prefetch: Some(payload),
-                        cancel_token: None,
-                        recompute: None,
-                        deadline: at + Duration::from_millis(deadline_ms),
-                    });
-                    admitted_on_arrival += 1;
+                    SegmentPrefetchDecision::FallbackRecompute { .. } => {
+                        self.v2.record_prefetch_skip("arrival_fallback_recompute");
+                    }
+                    SegmentPrefetchDecision::DeferTooEarly { .. } => {
+                        self.v2.record_prefetch_skip("arrival_defer_too_early");
+                    }
+                    SegmentPrefetchDecision::Skip { reason } => {
+                        self.v2.record_prefetch_skip(reason);
+                    }
                 }
             }
         }
@@ -654,19 +696,61 @@ impl Actor {
         revision: u64,
         now: Instant,
     ) {
-        let cfg = &self.config.token_orchestrator;
+        let cfg = self.config.token_orchestrator.clone();
         let session_total_tokens = segments.last().map_or(0, |s| s.end_token);
+        let mut pinned_bytes = self.v2.prune_soft_pins(now);
+        let cluster_dram_cap = self
+            .v2
+            .telemetry
+            .pressure(&cfg, now)
+            .cluster_dram_capacity_bytes;
+        let pin_budget_bytes = if cluster_dram_cap > 0 {
+            (cluster_dram_cap as f64 * cfg.max_soft_pin_dram_ratio) as u64
+        } else {
+            // Conservative cap before first Master capacity scrape (32 GiB).
+            32u64 << 30
+        };
         for seg in segments {
-            let policy = decide_tier_policy(
+            let mut policy = decide_tier_policy(
                 seg,
                 session_total_tokens,
                 wait_est,
                 worker,
                 revision,
                 &self.v2.telemetry,
-                cfg,
+                &cfg,
                 now,
             );
+            // Enforce strict cluster-wide soft-pin DRAM cap (<= max_soft_pin_dram_ratio,
+            // default 45%) so soft-pins never starve active turns or trigger Mooncake NO_SPACE.
+            if policy.mode == TierMode::PreferDram {
+                let already_pinned = self.v2.active_soft_pins.contains_key(&seg.segment_id);
+                let is_shared_prefix = matches!(
+                    seg.kind,
+                    SegmentKind::SharedSystem | SegmentKind::SharedAncestor
+                );
+                let fits_budget = already_pinned
+                    || pinned_bytes.saturating_add(seg.bytes) <= pin_budget_bytes
+                    || (is_shared_prefix
+                        && pinned_bytes.saturating_add(seg.bytes)
+                            <= (pin_budget_bytes as f64 * 1.15) as u64);
+                if fits_budget {
+                    let expires_at = now + Duration::from_millis(policy.ttl_ms);
+                    if !already_pinned {
+                        pinned_bytes = pinned_bytes.saturating_add(seg.bytes);
+                    }
+                    self.v2
+                        .active_soft_pins
+                        .insert(seg.segment_id.clone(), (seg.bytes, expires_at));
+                } else {
+                    policy.mode = TierMode::Normal;
+                    self.v2.metrics.soft_pin_budget_downgrades += 1;
+                }
+            } else if policy.mode == TierMode::DeprioritizeL2 {
+                if let Some((old_bytes, _)) = self.v2.active_soft_pins.remove(&seg.segment_id) {
+                    pinned_bytes = pinned_bytes.saturating_sub(old_bytes);
+                }
+            }
             // Skip no-op `Normal` policies to keep ZMQ control traffic minimal (< 1% overhead).
             if policy.mode == TierMode::Normal {
                 continue;
@@ -1173,6 +1257,7 @@ impl Actor {
         }
         for seg in segs {
             if seg.end_token <= watermark_tokens && seg.shared_refs <= 1 {
+                self.v2.active_soft_pins.remove(&seg.segment_id);
                 let token_range = seg.token_range();
                 self.v2.enqueue(V2DeliveryItem {
                     domain: domain.clone(),
@@ -1274,6 +1359,7 @@ impl Actor {
                             .filter(|w| w != &sess.last_worker)
                             .collect();
                         for seg in unreferenced {
+                            self.v2.active_soft_pins.remove(&seg.segment_id);
                             let token_range = seg.token_range();
                             // Issue store eviction (`batch_remove`) on one peer only to avoid
                             // duplicate Master RPCs across workers sharing the same Mooncake pool.
@@ -1392,6 +1478,7 @@ impl Actor {
             self.v2.estimator.reset_groups();
             self.v2.telemetry.invalidate_all_cache_state();
             self.v2.last_recompute_decision.clear();
+            self.v2.active_soft_pins.clear();
             self.v2.outbox.clear();
             if let Ok(mut guard) = self.shared.write() {
                 guard.session_last_worker.clear();
@@ -1487,7 +1574,7 @@ impl Actor {
                 let id = self.next_id();
                 let remaining = item.deadline.saturating_duration_since(now);
                 let max_deadline_ms = if item.action == Hint::PrefetchSegment {
-                    self.config.operation_ttl_ms.clamp(10_000, 30_000)
+                    self.config.operation_ttl_ms.clamp(10_000, 45_000)
                 } else {
                     self.config.rpc_timeout_ms
                 };

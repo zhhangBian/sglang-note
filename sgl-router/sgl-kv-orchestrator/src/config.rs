@@ -122,6 +122,10 @@ pub struct TokenOrchestratorConfig {
     /// under `RECOMPUTE_ADVICE`, protecting GPU compute and Decode ITL from monolithic 100K+ recomputes.
     #[serde(default = "default_max_recompute_fallback_tokens")]
     pub max_recompute_fallback_tokens: u64,
+    /// Hard upper bound on fraction of cluster Mooncake L2 DRAM allowed to be actively
+    /// soft-pinned (`PreferDram`) across all sessions, preventing soft-pin starvation.
+    #[serde(default = "default_max_soft_pin_dram_ratio")]
+    pub max_soft_pin_dram_ratio: f64,
 }
 
 impl Default for TokenOrchestratorConfig {
@@ -163,6 +167,7 @@ impl Default for TokenOrchestratorConfig {
             dynamic_prefetch_enabled: true,
             static_dram_max_tokens: None,
             max_recompute_fallback_tokens: default_max_recompute_fallback_tokens(),
+            max_soft_pin_dram_ratio: default_max_soft_pin_dram_ratio(),
         }
     }
 }
@@ -197,6 +202,7 @@ impl TokenOrchestratorConfig {
                 && (0.0..=1.0).contains(&self.l2_high_water)
                 && self.l2_low_water <= self.l2_high_water
                 && (0.0..=1.0).contains(&self.min_prefetch_confidence)
+                && (0.0..=0.80).contains(&self.max_soft_pin_dram_ratio)
                 && self.l3_congestion_io_queue_ms > 0.0
                 && self.l3_high_congestion_io_queue_ms >= self.l3_congestion_io_queue_ms,
             "token_orchestrator watermarks and thresholds must be valid"
@@ -234,6 +240,9 @@ fn default_prefill_tok_per_sec() -> f64 {
 }
 fn default_max_recompute_fallback_tokens() -> u64 {
     4_096
+}
+fn default_max_soft_pin_dram_ratio() -> f64 {
+    0.45
 }
 fn default_ssd_bw_bps() -> f64 {
     2_500_000_000.0
