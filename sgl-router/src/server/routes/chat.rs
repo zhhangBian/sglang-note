@@ -434,7 +434,8 @@ impl<'a> ModelRouting<'a> {
                 // Every eligible worker already failed this request: report the last failure.
                 Err(error) => return failed.ok_or(error),
             };
-            // TokenOrchestrator joint routing + delayed GPU binding (`min_w(T_queue(w) + T_load(s,w))`).
+            // TokenOrchestrator Working-Set Cohort Dispatch Gate + Joint Routing.
+            let mut dispatch_permit = None;
             if workers.decode.is_none() {
                 if let Some(runtime) = &ctx.orchestration {
                     let sid =
@@ -445,7 +446,9 @@ impl<'a> ModelRouting<'a> {
                                 ctx.config.model.affinity.as_ref().and_then(|cfg| {
                                     nonempty_header(&headers, &cfg.session_id_header)
                                 })
-                            });
+                            })
+                            .or_else(|| nonempty_header(&headers, "x-session-id"))
+                            .or_else(|| nonempty_header(&headers, "x-correlation-id"));
                     let gid = kv_context
                         .as_ref()
                         .and_then(|c| c.group_id.as_deref())
@@ -457,7 +460,28 @@ impl<'a> ModelRouting<'a> {
                                 .and_then(|cfg| nonempty_header(&headers, &cfg.header_name))
                         })
                         .or_else(|| nonempty_header(&headers, "x-sgl-routing-key"));
-                    if let Some(better) = crate::orchestration::recommend_joint_worker(
+                    if runtime.dispatch_gate_enabled() {
+                        if let Some((selected, permit)) =
+                            crate::orchestration::acquire_dispatch_permit(
+                                runtime,
+                                &ctx.registry,
+                                ctx.radix_tree_prefix_provider.as_ref(),
+                                &request.model,
+                                &excluded,
+                                &workers.prefill,
+                                sid,
+                                gid,
+                                request.tokens.as_ref().map(|t| t.ids.as_slice()),
+                                &request.cache_namespace,
+                                request.sequence_token_count as u64,
+                                kv_context.is_some(),
+                            )
+                            .await
+                        {
+                            workers.prefill = selected;
+                            dispatch_permit = Some(permit);
+                        }
+                    } else if let Some(better) = crate::orchestration::recommend_joint_worker(
                         runtime,
                         &ctx.registry,
                         &ctx.router_inflight_load,
@@ -522,9 +546,28 @@ impl<'a> ModelRouting<'a> {
                         let tool_name = context.tool_name.clone();
                         let group_id = context.group_id.clone();
                         let worker_url = dispatched_worker_url;
+                        let permit = dispatch_permit.take();
                         attempt.response = attempt.response.map(|body| {
                             crate::orchestration::track_turn_completion(
-                                body, runtime, session_id, worker_url, tool_name, group_id,
+                                body,
+                                Some(runtime),
+                                session_id,
+                                worker_url,
+                                tool_name,
+                                group_id,
+                                permit,
+                            )
+                        });
+                    } else if let Some(permit) = dispatch_permit.take() {
+                        attempt.response = attempt.response.map(|body| {
+                            crate::orchestration::track_turn_completion(
+                                body,
+                                None,
+                                String::new(),
+                                dispatched_worker_url,
+                                None,
+                                None,
+                                Some(permit),
                             )
                         });
                     }

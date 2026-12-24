@@ -5,6 +5,7 @@
 //! and asynchronous storage hint delivery.
 
 mod config;
+pub mod dispatch_gate;
 pub mod estimator;
 pub mod feedback;
 mod ingress;
@@ -19,6 +20,10 @@ pub mod telemetry;
 mod transport;
 
 pub use config::{OrchestrationConfig, TokenOrchestratorConfig};
+pub use dispatch_gate::{
+    zero_hint_prefix_session_key, DispatchGate, DispatchGateMetrics, DispatchPermit,
+    DispatchRequest, LocalityTier,
+};
 pub use feedback::{ClusterFeedback, SessionAdvice, FEEDBACK_HEADER_NAME};
 pub use ingress::{ControlError, KvContext, Runtime};
 pub use planner::{JointRoutingDecision, RoutingCandidate};

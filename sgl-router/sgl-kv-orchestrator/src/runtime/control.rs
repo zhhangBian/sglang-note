@@ -41,6 +41,7 @@ impl Actor {
             "token_orchestrator": {
                 "enabled": self.config.token_orchestrator.enabled,
                 "metrics": self.v2.metrics,
+                "dispatch_gate": self.gate.metrics(),
                 "active_sessions": self.v2.sessions.len(),
                 "unique_segments": self.v2.prefixes.unique_segment_count(),
                 "active_soft_pin_bytes": self.v2.active_soft_pin_bytes(Instant::now()),

@@ -51,6 +51,9 @@ pub(super) struct V2DeliveryItem {
     pub prefetch: Option<PrefetchPayload>,
     pub cancel_token: Option<String>,
     pub recompute: Option<RecomputeAdvicePayload>,
+    /// True only for speculative unshared (`shared_refs == 1`) promotions subject to the
+    /// rolling DRAM churn budget (charged strictly on actual SSD `submitted_bytes > 0` in `complete_v2`).
+    pub is_unshared_promo: bool,
     pub deadline: Instant,
 }
 
@@ -60,6 +63,7 @@ pub(super) struct InflightV2 {
     pub segment_id: Option<String>,
     pub cancel_token: Option<String>,
     pub bytes: u64,
+    pub is_unshared_promo: bool,
     pub sent_at: Instant,
     pub deadline: Instant,
 }
@@ -197,7 +201,7 @@ impl OrchestratorV2 {
 
 impl Actor {
     /// Publish latest telemetry, hot prefixes, and feedback header into `SharedRuntimeView`
-    /// so HTTP routing and response headers read it in O(1) without touching the Actor loop.
+    /// so HTTP routing, DispatchGate, and response headers read it in O(1) without touching Actor.
     pub(super) fn sync_shared_view(&self) {
         let now = Instant::now();
         let snapshot =
@@ -205,6 +209,9 @@ impl Actor {
         if let Ok(mut guard) = self.shared.write() {
             guard.feedback = snapshot;
             guard.telemetry = self.v2.telemetry.clone();
+        }
+        if let Ok(mut tv) = self.telemetry_view.write() {
+            *tv = self.v2.telemetry.clone();
         }
     }
 
@@ -241,6 +248,7 @@ impl Actor {
 
         if self.config.token_orchestrator.enabled {
             self.maybe_emit_worker_recompute_advice(&worker_url, now);
+            self.gate.poke_waiters(&self.v2.telemetry);
         }
         self.sync_shared_view();
     }
@@ -294,6 +302,7 @@ impl Actor {
             prefetch: None,
             cancel_token: None,
             recompute: Some(advice),
+            is_unshared_promo: false,
             deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
         });
     }
@@ -390,6 +399,7 @@ impl Actor {
                     prefetch: None,
                     cancel_token: Some(cancel_tok),
                     recompute: None,
+                    is_unshared_promo: false,
                     deadline: at + Duration::from_millis(self.config.rpc_timeout_ms),
                 });
             }
@@ -472,11 +482,12 @@ impl Actor {
                             ReleaseReason::BranchDead
                         },
                         cancel_inflight_prefetch: true,
-                        evict_from_store: false,
+                        evict_from_store: true,
                     }),
                     prefetch: None,
                     cancel_token: None,
                     recompute: None,
+                    is_unshared_promo: false,
                     deadline: at + Duration::from_millis(self.config.rpc_timeout_ms),
                 });
             }
@@ -506,6 +517,7 @@ impl Actor {
                     prefetch: None,
                     cancel_token: None,
                     recompute: None,
+                    is_unshared_promo: false,
                     deadline: at + Duration::from_millis(self.config.rpc_timeout_ms),
                 });
             }
@@ -652,7 +664,7 @@ impl Actor {
             } else {
                 None
             };
-            let mut recent_unshared_bytes = self.v2.unshared_promo_bytes_in_window(at);
+            let recent_unshared_bytes = self.v2.unshared_promo_bytes_in_window(at);
             let mut admitted_on_arrival = 0usize;
             let mut admitted_unshared = 0usize;
             for seg in &segments {
@@ -670,8 +682,7 @@ impl Actor {
                     continue;
                 }
                 if !is_shared
-                    && unshared_promo_cap_bytes
-                        .is_some_and(|cap| recent_unshared_bytes.saturating_add(seg.bytes) > cap)
+                    && unshared_promo_cap_bytes.is_some_and(|cap| recent_unshared_bytes >= cap)
                 {
                     self.v2.record_prefetch_skip("unshared_promo_churn_budget");
                     continue;
@@ -723,13 +734,12 @@ impl Actor {
                             prefetch: Some(payload),
                             cancel_token: None,
                             recompute: None,
+                            is_unshared_promo: !is_shared,
                             deadline: at + Duration::from_millis(deadline_ms),
                         });
                         admitted_on_arrival += 1;
                         if !is_shared {
                             admitted_unshared += 1;
-                            recent_unshared_bytes = recent_unshared_bytes.saturating_add(seg.bytes);
-                            self.v2.record_unshared_promo(at, seg.bytes);
                         }
                     }
                     SegmentPrefetchDecision::FallbackRecompute { .. } => {
@@ -830,8 +840,131 @@ impl Actor {
                 prefetch: None,
                 cancel_token: None,
                 recompute: None,
+                is_unshared_promo: false,
                 deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
             });
+        }
+    }
+
+    /// Head-of-line `p = 1.0` lookahead prefetch triggered by `DispatchGate` BEFORE a queued
+    /// returning session's worker slot opens, overlapping SSD->SharedDram promotion with Router wait.
+    /// Exempt from speculative `unshared_promo_churn_budget` because this request is already queued.
+    pub(super) fn on_lookahead_prefetch_v2(&mut self, session_id: &str) {
+        if !self.config.token_orchestrator.enabled {
+            return;
+        }
+        let Some(sess) = self.v2.sessions.get(session_id).cloned() else {
+            return;
+        };
+        let segments = self.v2.prefixes.segments_for(&sess.identity);
+        if segments.is_empty() {
+            return;
+        }
+        if self
+            .transport
+            .select(&sess.domain, Hint::PrefetchSegment, &sess.last_worker)
+            .is_none()
+        {
+            return;
+        }
+        let now = Instant::now();
+        let cfg = self.config.token_orchestrator.clone();
+        let session_total_tokens = segments.last().map_or(0, |s| s.end_token);
+        let worker_t_queue_ms = self
+            .v2
+            .telemetry
+            .worker(&sess.last_worker)
+            .map(|w| w.est_queue_wait_ms(0, 0, &cfg, now))
+            .unwrap_or(0.0);
+        // Request is waiting in the Router DispatchGate queue (not yet counted in worker
+        // `waiting_reqs`), so supply a conservative 4s Router-wait horizon for Inequality 1a.
+        let lookahead_wait = crate::estimator::WaitEstimate {
+            will_return: true,
+            remaining_ms: worker_t_queue_ms.max(4_000.0),
+            confidence: 1.0,
+            survivor_samples: 1,
+            source: crate::estimator::EstimateSource::Session,
+        };
+        let is_rl_high_conf = sess.group_id.is_some() && sess.rl_group_remaining.unwrap_or(0) > 0;
+        let mut admitted = 0usize;
+        for seg in segments {
+            if admitted >= 2 {
+                break;
+            }
+            if seg.kind == SegmentKind::CompactedHistory
+                || sess.prefetched_this_wait.contains(&seg.segment_id)
+            {
+                continue;
+            }
+            let cancel_token = format!(
+                "pf-la-{}-{}-{}",
+                session_id,
+                seg.start_token,
+                self.serial + 1
+            );
+            match evaluate_prefetch_admission(
+                &seg,
+                session_total_tokens,
+                &lookahead_wait,
+                &sess.last_worker,
+                0,
+                is_rl_high_conf,
+                cancel_token.clone(),
+                &self.v2.telemetry,
+                &cfg,
+                now,
+            ) {
+                SegmentPrefetchDecision::Admit(mut payload) => {
+                    payload.priority_class = PrefetchPriorityClass::High;
+                    let target_workers = self
+                        .transport
+                        .workers_in_domain(&sess.domain, Hint::PrefetchSegment);
+                    let chosen_worker = self
+                        .v2
+                        .telemetry
+                        .least_busy_prefetch_worker(&target_workers, now)
+                        .cloned()
+                        .unwrap_or_else(|| sess.last_worker.clone());
+                    if let Some(live_sess) = self.v2.sessions.get_mut(session_id) {
+                        live_sess
+                            .prefetched_this_wait
+                            .insert(seg.segment_id.clone());
+                        live_sess.active_cancel_tokens.push((
+                            cancel_token,
+                            sess.domain.clone(),
+                            chosen_worker.clone(),
+                        ));
+                    }
+                    let deadline_ms = self.prefetch_deadline_ms(30_000.0);
+                    let token_range = seg.token_range();
+                    self.v2.enqueue(V2DeliveryItem {
+                        domain: sess.domain.clone(),
+                        target: V2Target::ExactWorker(chosen_worker),
+                        session_id: session_id.to_owned(),
+                        action: Hint::PrefetchSegment,
+                        pages: seg.page_hashes,
+                        segment_id: Some(seg.segment_id),
+                        token_range: Some(token_range),
+                        tier_policy: None,
+                        release: None,
+                        prefetch: Some(payload),
+                        cancel_token: None,
+                        recompute: None,
+                        is_unshared_promo: false,
+                        deadline: now + Duration::from_millis(deadline_ms),
+                    });
+                    admitted += 1;
+                }
+                SegmentPrefetchDecision::FallbackRecompute { .. } => {
+                    self.v2.record_prefetch_skip("lookahead_fallback_recompute");
+                }
+                SegmentPrefetchDecision::DeferTooEarly { .. } => {
+                    self.v2.record_prefetch_skip("lookahead_defer_too_early");
+                }
+                SegmentPrefetchDecision::Skip { reason } => {
+                    self.v2.record_prefetch_skip(reason);
+                }
+            }
         }
     }
 
@@ -945,6 +1078,7 @@ impl Actor {
                         prefetch: None,
                         cancel_token: Some(tok),
                         recompute: None,
+                        is_unshared_promo: false,
                         deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
                     });
                     if let Ok(mut guard) = self.shared.write() {
@@ -1025,12 +1159,8 @@ impl Actor {
                 }
                 let is_shared = seg.shared_refs >= 2 || is_rl_high_conf;
                 if !is_shared
-                    && unshared_promo_cap_bytes.is_some_and(|cap| {
-                        self.v2
-                            .unshared_promo_bytes_in_window(now)
-                            .saturating_add(seg.bytes)
-                            > cap
-                    })
+                    && unshared_promo_cap_bytes
+                        .is_some_and(|cap| self.v2.unshared_promo_bytes_in_window(now) >= cap)
                 {
                     self.v2.record_prefetch_skip("unshared_promo_churn_budget");
                     continue;
@@ -1050,9 +1180,6 @@ impl Actor {
                 );
                 match decision {
                     SegmentPrefetchDecision::Admit(payload) => {
-                        if !is_shared {
-                            self.v2.record_unshared_promo(now, seg.bytes);
-                        }
                         let target_worker = self
                             .transport
                             .workers_in_domain(&sess.domain, Hint::PrefetchSegment);
@@ -1088,6 +1215,7 @@ impl Actor {
                             prefetch: Some(payload),
                             cancel_token: None,
                             recompute: None,
+                            is_unshared_promo: !is_shared,
                             deadline: now + Duration::from_millis(deadline_ms),
                         });
                         // Limit speculative admission to at most 1 segment per session per tick
@@ -1110,6 +1238,7 @@ impl Actor {
                 }
             }
         }
+        self.gate.poke_waiters(&self.v2.telemetry);
         self.sync_shared_view();
     }
 
@@ -1182,6 +1311,7 @@ impl Actor {
                             prefetch: None,
                             cancel_token: None,
                             recompute: None,
+                            is_unshared_promo: false,
                             deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
                         });
                     }
@@ -1266,6 +1396,7 @@ impl Actor {
                                 prefetch: Some(payload),
                                 cancel_token: None,
                                 recompute: None,
+                                is_unshared_promo: false,
                                 deadline: now + Duration::from_millis(deadline_ms),
                             });
                             submitted_segments += 1;
@@ -1361,11 +1492,12 @@ impl Actor {
                     release: Some(ReleasePayload {
                         reason: ReleaseReason::Compacted,
                         cancel_inflight_prefetch: true,
-                        evict_from_store: false,
+                        evict_from_store: true,
                     }),
                     prefetch: None,
                     cancel_token: None,
                     recompute: None,
+                    is_unshared_promo: false,
                     deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
                 });
             }
@@ -1385,6 +1517,7 @@ impl Actor {
             ReleaseReason::Finished
         };
         for task in ended {
+            self.gate.on_session_finished(&task.session_id);
             let unreferenced = self.v2.prefixes.remove_session(task);
             let removed = self.v2.sessions.remove(&task.session_id);
             if let Some(sess) = &removed {
@@ -1412,6 +1545,7 @@ impl Actor {
                             prefetch: None,
                             cancel_token: Some(tok.clone()),
                             recompute: None,
+                            is_unshared_promo: false,
                             deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
                         });
                     }
@@ -1439,6 +1573,7 @@ impl Actor {
                             prefetch: None,
                             cancel_token: None,
                             recompute: None,
+                            is_unshared_promo: false,
                             deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
                         });
                     } else {
@@ -1451,8 +1586,9 @@ impl Actor {
                         for seg in unreferenced {
                             self.v2.active_soft_pins.remove(&seg.segment_id);
                             let token_range = seg.token_range();
-                            // Issue store eviction (`batch_remove`) on one peer only to avoid
-                            // duplicate Master RPCs across workers sharing the same Mooncake pool.
+                            // Immediately reclaim dead unreferenced segments from shared Mooncake
+                            // DRAM on a single owner peer (avoiding duplicate Master RPCs across
+                            // sibling workers sharing the same Mooncake pool).
                             self.v2.enqueue(V2DeliveryItem {
                                 domain: sess.domain.clone(),
                                 target: V2Target::ExactWorker(sess.last_worker.clone()),
@@ -1465,11 +1601,12 @@ impl Actor {
                                 release: Some(ReleasePayload {
                                     reason,
                                     cancel_inflight_prefetch: true,
-                                    evict_from_store: early_stop,
+                                    evict_from_store: true,
                                 }),
                                 prefetch: None,
                                 cancel_token: None,
                                 recompute: None,
+                                is_unshared_promo: false,
                                 deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
                             });
                             for sibling in &other_workers {
@@ -1490,6 +1627,7 @@ impl Actor {
                                     prefetch: None,
                                     cancel_token: None,
                                     recompute: None,
+                                    is_unshared_promo: false,
                                     deadline: now
                                         + Duration::from_millis(self.config.rpc_timeout_ms),
                                 });
@@ -1542,6 +1680,7 @@ impl Actor {
                 prefetch: None,
                 cancel_token: None,
                 recompute: None,
+                is_unshared_promo: false,
                 deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
             });
         }
@@ -1553,6 +1692,7 @@ impl Actor {
     pub(super) fn handle_weight_update_v2(&mut self, invalidate_all: bool) -> Value {
         let now = Instant::now();
         self.v2.metrics.rl_weight_updates += 1;
+        self.gate.on_weight_update();
         let ended_sessions: Vec<SessionIdentity> = if invalidate_all {
             self.index.all_sessions()
         } else {
@@ -1608,6 +1748,7 @@ impl Actor {
                 prefetch: None,
                 cancel_token: None,
                 recompute: None,
+                is_unshared_promo: false,
                 deadline: now + Duration::from_millis(self.config.rpc_timeout_ms),
             });
         }
@@ -1723,6 +1864,7 @@ impl Actor {
                                 .map(|p| p.cancel_token.clone())
                                 .or_else(|| item.cancel_token.clone()),
                             bytes,
+                            is_unshared_promo: item.is_unshared_promo,
                             sent_at: now,
                             deadline: item.deadline,
                         },
@@ -1745,6 +1887,11 @@ impl Actor {
             }
         }
         if entry.action == Hint::PrefetchSegment {
+            // Charge the rolling unshared-promotion churn budget strictly for ACTUAL SSD->DRAM
+            // bytes promoted (not 0-byte already-in-DRAM receipts!).
+            if entry.is_unshared_promo && update.submitted_bytes > 0 {
+                self.v2.record_unshared_promo(now, update.submitted_bytes);
+            }
             let status_label = match update.status {
                 Status::Completed | Status::Submitted | Status::Partial => {
                     if let Ok(mut guard) = self.shared.write() {

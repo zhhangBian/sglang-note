@@ -457,6 +457,15 @@ pub struct WorkerTelemetry {
     pub recompute_fallback_count_delta: u64,
     #[serde(default)]
     pub recompute_fallback_tokens_delta: u64,
+    // Additive GPU L1 capacity & offload-pressure telemetry (backwards-compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_kv_total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_kv_evictable_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_l1_hit_ratio: Option<f64>,
+    #[serde(default)]
+    pub linker_offloads_in_flight: u64,
 }
 
 fn default_true() -> bool {

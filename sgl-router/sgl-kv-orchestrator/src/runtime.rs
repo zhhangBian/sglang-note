@@ -9,11 +9,13 @@ mod lifecycle;
 mod orchestrator;
 
 use crate::{
+    dispatch_gate::DispatchGate,
     ingress::{ControlError, KvContext, Message, Route, SharedRuntimeView},
     models::SessionIdentity,
     policy,
     protocol::*,
     session_index::{Association, RequestIdentity, SessionIndex},
+    telemetry::ClusterTelemetry,
     transport::{now_ms, Transport, TransportEvent},
     OrchestrationConfig,
 };
@@ -51,6 +53,8 @@ pub(crate) struct Actor {
     retired: BTreeMap<SessionIdentity, Instant>,
     memberships: BTreeMap<(SessionIdentity, Domain), String>,
     shared: Arc<RwLock<SharedRuntimeView>>,
+    gate: Arc<DispatchGate>,
+    telemetry_view: Arc<RwLock<ClusterTelemetry>>,
     v2: OrchestratorV2,
 }
 
@@ -261,6 +265,8 @@ impl Actor {
         workers: Box<dyn Fn() -> Vec<String> + Send>,
         dropped: Arc<AtomicU64>,
         shared: Arc<RwLock<SharedRuntimeView>>,
+        gate: Arc<DispatchGate>,
+        telemetry_view: Arc<RwLock<ClusterTelemetry>>,
     ) -> anyhow::Result<Self> {
         let max_tokens = if config.token_orchestrator.enabled {
             config.token_orchestrator.max_session_tokens
@@ -285,6 +291,8 @@ impl Actor {
             events: BTreeMap::new(),
             backoff: BTreeMap::new(),
             shared,
+            gate,
+            telemetry_view,
             v2,
         })
     }
@@ -306,6 +314,9 @@ impl Actor {
                     }
                     Some(Message::TurnFinished(done)) => {
                         self.on_turn_finished_v2(done);
+                    }
+                    Some(Message::LookaheadPrefetch(session_id)) => {
+                        self.on_lookahead_prefetch_v2(&session_id);
                     }
                 },
                 event = self.transport.receive() => {

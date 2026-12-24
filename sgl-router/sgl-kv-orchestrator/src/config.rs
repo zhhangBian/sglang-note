@@ -126,6 +126,25 @@ pub struct TokenOrchestratorConfig {
     /// soft-pinned (`PreferDram`) across all sessions, preventing soft-pin starvation.
     #[serde(default = "default_max_soft_pin_dram_ratio")]
     pub max_soft_pin_dram_ratio: f64,
+    /// Enable Router-side Denning Working-Set Cohort Admission & Cache-Resident Dispatch Gate
+    /// (active when `enabled && joint_routing_enabled && dispatch_gate_enabled`).
+    #[serde(default = "default_true")]
+    pub dispatch_gate_enabled: bool,
+    /// Base active execution concurrency cap per worker inside the Dispatch Gate.
+    #[serde(default = "default_dispatch_max_active_per_worker")]
+    pub dispatch_max_active_per_worker: usize,
+    /// One-at-a-time anti-starvation aging deadline (ms) for waiting non-cohort sessions.
+    #[serde(default = "default_dispatch_aging_deadline_ms")]
+    pub dispatch_aging_deadline_ms: u64,
+    /// Idle window (ms) during which a session stays a member of its worker's active cohort.
+    #[serde(default = "default_dispatch_cohort_idle_timeout_ms")]
+    pub dispatch_cohort_idle_timeout_ms: u64,
+    /// Short grace window (ms) protecting L1-hot sessions mid-tool-call from cold expansion.
+    #[serde(default = "default_dispatch_l1_sleeping_grace_ms")]
+    pub dispatch_l1_sleeping_grace_ms: u64,
+    /// Fallback per-worker GPU L1 KV token window before live `gpu_kv_total_tokens` arrives.
+    #[serde(default = "default_dispatch_l1_token_window")]
+    pub dispatch_l1_token_window: u64,
 }
 
 impl Default for TokenOrchestratorConfig {
@@ -168,6 +187,12 @@ impl Default for TokenOrchestratorConfig {
             static_dram_max_tokens: None,
             max_recompute_fallback_tokens: default_max_recompute_fallback_tokens(),
             max_soft_pin_dram_ratio: default_max_soft_pin_dram_ratio(),
+            dispatch_gate_enabled: true,
+            dispatch_max_active_per_worker: default_dispatch_max_active_per_worker(),
+            dispatch_aging_deadline_ms: default_dispatch_aging_deadline_ms(),
+            dispatch_cohort_idle_timeout_ms: default_dispatch_cohort_idle_timeout_ms(),
+            dispatch_l1_sleeping_grace_ms: default_dispatch_l1_sleeping_grace_ms(),
+            dispatch_l1_token_window: default_dispatch_l1_token_window(),
         }
     }
 }
@@ -194,7 +219,10 @@ impl TokenOrchestratorConfig {
                 && self.global_prefetch_budget_bps > 0
                 && self.per_worker_prefetch_concurrency > 0
                 && self.planner_tick_ms > 0
-                && self.estimator_window_size >= 8,
+                && self.estimator_window_size >= 8
+                && self.dispatch_max_active_per_worker > 0
+                && self.dispatch_aging_deadline_ms >= 100
+                && self.dispatch_l1_token_window >= 64,
             "token_orchestrator rates and budgets must be positive"
         );
         anyhow::ensure!(
@@ -243,6 +271,21 @@ fn default_max_recompute_fallback_tokens() -> u64 {
 }
 fn default_max_soft_pin_dram_ratio() -> f64 {
     0.45
+}
+fn default_dispatch_max_active_per_worker() -> usize {
+    4
+}
+fn default_dispatch_aging_deadline_ms() -> u64 {
+    60_000
+}
+fn default_dispatch_cohort_idle_timeout_ms() -> u64 {
+    45_000
+}
+fn default_dispatch_l1_sleeping_grace_ms() -> u64 {
+    8_000
+}
+fn default_dispatch_l1_token_window() -> u64 {
+    262_144
 }
 fn default_ssd_bw_bps() -> f64 {
     2_500_000_000.0

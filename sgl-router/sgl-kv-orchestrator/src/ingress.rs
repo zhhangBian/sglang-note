@@ -5,6 +5,7 @@
 //! lock-free joint routing recommendations, and piggybacked Harness feedback.
 
 use crate::{
+    dispatch_gate::{DispatchGate, DispatchPermit, DispatchRequest, LookaheadHook},
     feedback::{ClusterFeedback, FeedbackSnapshot},
     models::SessionIdentity,
     planner::{recommend_joint_worker, JointRoutingDecision, RoutingCandidate},
@@ -119,6 +120,7 @@ pub(crate) enum Message {
     Api(Value, oneshot::Sender<Result<Value, ControlError>>),
     Routed(Box<Route>),
     TurnFinished(TurnCompletion),
+    LookaheadPrefetch(String),
 }
 
 pub(crate) struct Route {
@@ -173,6 +175,7 @@ pub struct Runtime {
     dropped_routes: Arc<AtomicU64>,
     config: OrchestrationConfig,
     shared: Arc<RwLock<SharedRuntimeView>>,
+    gate: Arc<DispatchGate>,
 }
 
 impl Runtime {
@@ -184,11 +187,23 @@ impl Runtime {
         let (tx, rx) = mpsc::channel(config.queue_capacity);
         let dropped_routes = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(RwLock::new(SharedRuntimeView::new(&config)));
+        let telemetry_view = Arc::new(RwLock::new(ClusterTelemetry::new()));
+        let tx_lookahead = tx.clone();
+        let lookahead_hook: LookaheadHook = Arc::new(move |sid: String| {
+            let _ = tx_lookahead.try_send(Message::LookaheadPrefetch(sid));
+        });
+        let gate = Arc::new(DispatchGate::new(
+            config.token_orchestrator.clone(),
+            Arc::clone(&telemetry_view),
+            Some(lookahead_hook),
+        ));
         let actor = Actor::new(
             config.clone(),
             Box::new(workers),
             dropped_routes.clone(),
             shared.clone(),
+            Arc::clone(&gate),
+            telemetry_view,
         )
         .await?;
         let runtime = Arc::new(Self {
@@ -196,6 +211,7 @@ impl Runtime {
             dropped_routes,
             config,
             shared,
+            gate,
         });
         tokio::spawn(actor.run(rx));
         Ok(runtime)
@@ -208,6 +224,34 @@ impl Runtime {
     pub fn joint_routing_enabled(&self) -> bool {
         self.config.token_orchestrator.enabled
             && self.config.token_orchestrator.joint_routing_enabled
+    }
+
+    pub fn dispatch_gate_enabled(&self) -> bool {
+        self.config.token_orchestrator.enabled
+            && self.config.token_orchestrator.joint_routing_enabled
+            && self.config.token_orchestrator.dispatch_gate_enabled
+    }
+
+    pub fn is_shared_dram_warm(&self, session_id: Option<&str>, group_id: Option<&str>) -> bool {
+        let now = Instant::now();
+        let warm_window = Duration::from_secs(90);
+        let Ok(guard) = self.shared.read() else {
+            return false;
+        };
+        session_id
+            .and_then(|sid| guard.warm_dram_keys.get(sid))
+            .is_some_and(|at| now.saturating_duration_since(*at) <= warm_window)
+            || group_id
+                .and_then(|gid| guard.warm_dram_keys.get(gid))
+                .is_some_and(|at| now.saturating_duration_since(*at) <= warm_window)
+    }
+
+    /// Acquire a Router-side Working-Set Cohort execution permit and selected worker.
+    pub async fn acquire_dispatch_permit(&self, req: DispatchRequest) -> Option<DispatchPermit> {
+        if !self.dispatch_gate_enabled() {
+            return None;
+        }
+        self.gate.acquire(req).await
     }
 
     pub fn bidirectional_feedback_enabled(&self) -> bool {

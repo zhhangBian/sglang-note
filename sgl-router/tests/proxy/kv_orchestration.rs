@@ -1600,3 +1600,347 @@ async fn token_orchestrator_v2_enforces_strict_soft_pin_dram_budget_cap() {
         0
     );
 }
+
+#[tokio::test]
+async fn token_orchestrator_v2_normal_session_finished_evicts_exclusive_from_single_owner_peer() {
+    let w0 = worker().await;
+    let w1 = worker().await;
+    let fixture = Fixture::new_v2(&[&w0, &w1], json!({})).await;
+    let r0 = fixture
+        .v2_receiver(&w0, "linker-w0", json!({"dram_occupancy": 0.70}))
+        .await;
+    let r1 = fixture
+        .v2_receiver(&w1, "linker-w1", json!({"dram_occupancy": 0.70}))
+        .await;
+
+    // Route Turn 1 of session `s-reclaim` (exclusive unshared tokens).
+    let resp = fixture
+        .post(
+            "/generate",
+            json!({
+                "input_ids": (500..628).collect::<Vec<u32>>(),
+                "kv_context": {
+                    "session_id": "s-reclaim",
+                    "incarnation": "inc-1",
+                    "branch_id": "main",
+                    "revision": 1,
+                    "branch_revision": 1,
+                    "request_id": "r-reclaim-1",
+                    "request_incarnation": "once"
+                }
+            }),
+        )
+        .header(AUTH, "Bearer secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let owner_url = resp
+        .headers()
+        .get("x-sgl-worker-url")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _: Value = resp.json().await.unwrap();
+    sleep(Duration::from_millis(50)).await;
+
+    // Send NORMAL session_finished (early_stop omitted / false): unreferenced exclusive
+    // segments MUST be evicted from Mooncake DRAM (`evict_from_store: true`) on the SINGLE
+    // owner peer only, while the sibling peer receives `evict_from_store: false`.
+    data(
+        fixture
+            .post(
+                "/v1/kv/session/events",
+                json!({
+                    "session_id": "s-reclaim",
+                    "event": "session_finished"
+                }),
+            )
+            .bearer_auth("secret"),
+    )
+    .await;
+
+    let (owner_acts, sibling_acts) = if owner_url == w0.0 {
+        (&r0.actions, &r1.actions)
+    } else {
+        (&r1.actions, &r0.actions)
+    };
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let oa = owner_acts.lock().unwrap().clone();
+        let sa = sibling_acts.lock().unwrap().clone();
+        let owner_evicts = oa.iter().any(|a| {
+            a["action"] == "release_segment"
+                && a["release"]["reason"] == "finished"
+                && a["release"]["evict_from_store"] == true
+                && !a["pages"].as_array().unwrap().is_empty()
+        });
+        let sibling_local_only = sa.iter().any(|a| {
+            a["action"] == "release_segment"
+                && a["release"]["reason"] == "finished"
+                && a["release"]["evict_from_store"] == false
+        });
+        if owner_evicts && sibling_local_only {
+            assert!(
+                !sa.iter().any(|a| {
+                    a["action"] == "release_segment" && a["release"]["evict_from_store"] == true
+                }),
+                "sibling peer must never duplicate batch_remove evict_from_store: {sa:?}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing single-owner evict_from_store=true: owner={oa:?} sibling={sa:?}"
+        );
+        sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test]
+async fn token_orchestrator_v2_dispatch_gate_prioritizes_l1_cohort_and_supports_zero_hint() {
+    // Controllable mock worker: holds requests whose input_ids start with 1000 or 2000
+    // until notified (avoids custom HTTP headers that the Router proxy strips by whitelist).
+    let release = Arc::new(tokio::sync::Notify::new());
+    let arrival_order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let release_clone = Arc::clone(&release);
+    let order_clone = Arc::clone(&arrival_order);
+    let generate = post(move |Json(body): Json<Value>| {
+        let release = Arc::clone(&release_clone);
+        let order = Arc::clone(&order_clone);
+        async move {
+            let ids = body["input_ids"].as_array().unwrap();
+            let first = ids[0].as_u64().unwrap_or(0);
+            let len = ids.len();
+            let (tag, should_hold) = match first {
+                10 if len == 128 => ("hot-t1", false),
+                10 => ("hot-t2", false),
+                1000 => ("cold-1", true),
+                2000 => ("cold-2", true),
+                3000 => ("cold-3", false),
+                _ => ("anon", false),
+            };
+            order.lock().unwrap().push(tag.to_owned());
+            if should_hold {
+                release.notified().await;
+            }
+            Json(body)
+        }
+    });
+    let engine = serve(Router::new().route("/generate", generate)).await;
+    let fixture = Fixture::new_v2(
+        &[&engine],
+        json!({
+            "dispatch_gate_enabled": true,
+            "dispatch_max_active_per_worker": 2,
+            "dispatch_aging_deadline_ms": 60000,
+            "dispatch_cohort_idle_timeout_ms": 45000,
+            "dispatch_l1_token_window": 4096
+        }),
+    )
+    .await;
+    let _recv = fixture
+        .v2_receiver(
+            &engine,
+            "linker-w0",
+            json!({
+                "dram_occupancy": 0.50,
+                "gpu_kv_usage_ratio": 0.40,
+                "gpu_kv_total_tokens": 4096,
+                "linker_offloads_in_flight": 0
+            }),
+        )
+        .await;
+
+    // 1. Zero-hint client (NO kv_context!) establishes an active cohort turn via prefix tokens.
+    let hot_turn1 = fixture
+        .post(
+            "/generate",
+            json!({"input_ids": (10..138).collect::<Vec<u32>>()}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let _: Value = hot_turn1.json().await.unwrap();
+
+    // 2. Fill worker base_cap (2 held cold requests, also ZERO kv_context).
+    let req_c1 = fixture
+        .post(
+            "/generate",
+            json!({"input_ids": (1000..1128).collect::<Vec<u32>>()}),
+        )
+        .send();
+    let req_c2 = fixture
+        .post(
+            "/generate",
+            json!({"input_ids": (2000..2128).collect::<Vec<u32>>()}),
+        )
+        .send();
+    let h_c1 = tokio::spawn(req_c1);
+    let h_c2 = tokio::spawn(req_c2);
+    let deadline = Instant::now() + WAIT;
+    while arrival_order.lock().unwrap().len() < 3 {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(10)).await;
+    }
+
+    // 3. Submit a 3rd cold zero-hint request: must queue in Router DispatchGate!
+    let h_c3 = tokio::spawn(
+        fixture
+            .post(
+                "/generate",
+                json!({"input_ids": (3000..3128).collect::<Vec<u32>>()}),
+            )
+            .send(),
+    );
+    let caps_url = format!("{}{CAPS}", fixture.server.0);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let caps = data(fixture.client.get(&caps_url).bearer_auth("secret")).await;
+        if caps["token_orchestrator"]["dispatch_gate"]["current_queued"]
+            .as_u64()
+            .unwrap_or(0)
+            == 1
+        {
+            assert_eq!(
+                caps["token_orchestrator"]["dispatch_gate"]["total_active"]
+                    .as_u64()
+                    .unwrap(),
+                2
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "cold-3 did not queue: {caps}");
+        sleep(Duration::from_millis(10)).await;
+    }
+
+    // 4. Returning zero-hint Turn 2 (grows prefix 10..154) MUST fast-track ahead of queued cold-3!
+    let hot_turn2 = timeout(
+        Duration::from_secs(2),
+        fixture
+            .post(
+                "/generate",
+                json!({"input_ids": (10..154).collect::<Vec<u32>>()}),
+            )
+            .send(),
+    )
+    .await
+    .expect("zero-hint L1-hot returning turn must jump ahead of queued cold-3")
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let _: Value = hot_turn2.json().await.unwrap();
+
+    // Release held cold requests so cold-3 proceeds and all permits drain cleanly.
+    release.notify_waiters();
+    for h in [h_c1, h_c2, h_c3] {
+        let resp = h.await.unwrap().unwrap().error_for_status().unwrap();
+        let _: Value = resp.json().await.unwrap();
+    }
+
+    let order = arrival_order.lock().unwrap().clone();
+    let pos_hot2 = order.iter().position(|t| t == "hot-t2").unwrap();
+    let pos_cold3 = order.iter().position(|t| t == "cold-3").unwrap();
+    assert!(
+        pos_hot2 < pos_cold3,
+        "hot-t2 must dispatch before queued cold-3: order={order:?}"
+    );
+
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let caps = data(fixture.client.get(&caps_url).bearer_auth("secret")).await;
+        let dg = &caps["token_orchestrator"]["dispatch_gate"];
+        if dg["total_active"] == 0 && dg["current_queued"] == 0 {
+            assert!(dg["l1_hot_grants"].as_u64().unwrap() >= 1);
+            assert!(dg["queued_grants"].as_u64().unwrap() >= 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "permits did not drain: {dg}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn token_orchestrator_v2_unshared_churn_budget_ignores_zero_byte_dram_hits() {
+    let engine = worker().await;
+    // Tiny 32 MiB DRAM capacity -> 3%/min unshared budget = ~983 KiB, smaller than a single
+    // 16 MiB segment (64 tok * 262,144). Because the mock Linker replies `submitted_bytes: 0`
+    // (pages already in DRAM), repeated unshared arrivals MUST NOT trip `unshared_promo_churn_budget`!
+    let fixture = Fixture::new_v2(
+        &[&engine],
+        json!({
+            "segment_chunk_tokens": 64
+        }),
+    )
+    .await;
+    let _recv = fixture
+        .v2_receiver(
+            &engine,
+            "linker-w0",
+            json!({
+                "dram_occupancy": 0.805,
+                "dram_capacity_bytes": 32 * 1024 * 1024,
+                "dram_eviction_rate_bps": 100_000.0,
+                "waiting_reqs": 4,
+                "t_queue_est_ms": 20_000.0,
+                "t_io_queue_ewma_ms": 50.0,
+                "prefill_tok_per_sec": 500.0
+            }),
+        )
+        .await;
+
+    for idx in 0..3u64 {
+        let sid = format!("s-dram-hit-{idx}");
+        let base = (idx as u32 + 1) * 1000;
+        // Turn 1 establishes segment, Turn 2 triggers queued-arrival prefetch (reply has submitted_bytes=0).
+        for (rev, len) in [(1u64, 128u32), (2u64, 192u32)] {
+            let resp = fixture
+                .post(
+                    "/generate",
+                    json!({
+                        "input_ids": (base..base + len).collect::<Vec<u32>>(),
+                        "kv_context": {
+                            "session_id": sid,
+                            "incarnation": "inc",
+                            "branch_id": "main",
+                            "revision": rev,
+                            "branch_revision": rev,
+                            "request_id": format!("r-{idx}-{rev}"),
+                            "request_incarnation": "once"
+                        }
+                    }),
+                )
+                .header(AUTH, "Bearer secret")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let _: Value = resp.json().await.unwrap();
+            sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    let caps_url = format!("{}{CAPS}", fixture.server.0);
+    let caps = data(fixture.client.get(&caps_url).bearer_auth("secret")).await;
+    let skips = &caps["token_orchestrator"]["metrics"]["prefetch_skip_reasons"];
+    assert_eq!(
+        skips
+            .get("unshared_promo_churn_budget")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        0,
+        "0-byte already-in-DRAM receipts must not exhaust unshared_promo_churn_budget: {caps}"
+    );
+    assert!(
+        caps["token_orchestrator"]["metrics"]["prefetch_segment_sent"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2,
+        "expected queued-arrival prefetches to succeed when submitted_bytes=0: {caps}"
+    );
+}
