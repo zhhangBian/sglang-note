@@ -28,9 +28,11 @@ from typing import Any
 from sglang.srt.mem_cache.storage.mooncake_store.token_orchestrator_policy import (
     DEFAULT_EST_OBJECT_BYTES,
     DEFAULT_HIGH_PRIORITY_YIELD_CAP_S,
+    DEFAULT_MAX_MASTER_PROMOTION_IN_FLIGHT,
     DEFAULT_MAX_PREFETCH_BPS,
     DEFAULT_MAX_PREFETCH_CONCURRENCY,
     DEFAULT_MAX_TTL_MS,
+    DEFAULT_PREFETCH_BURST_BYTES,
     DEFAULT_PREFETCH_CHUNK_PAGES,
     DEFAULT_PREFETCH_DEDUP_TTL_S,
     BoundedPolicyTable,
@@ -317,6 +319,9 @@ class LinkerHintReceiver:
             self.config.get("max_prefetch_concurrency", DEFAULT_MAX_PREFETCH_CONCURRENCY)
         )
         max_bps = int(self.config.get("max_prefetch_bps", DEFAULT_MAX_PREFETCH_BPS))
+        max_burst = int(
+            self.config.get("max_prefetch_burst_bytes", DEFAULT_PREFETCH_BURST_BYTES)
+        )
         chunk_pages = int(
             self.config.get("prefetch_chunk_pages", DEFAULT_PREFETCH_CHUNK_PAGES)
         )
@@ -326,6 +331,12 @@ class LinkerHintReceiver:
         high_yield_cap_s = float(
             self.config.get(
                 "high_priority_yield_cap_s", DEFAULT_HIGH_PRIORITY_YIELD_CAP_S
+            )
+        )
+        max_master_promo = int(
+            self.config.get(
+                "max_master_promotion_in_flight",
+                DEFAULT_MAX_MASTER_PROMOTION_IN_FLIGHT,
             )
         )
         est_obj_bytes = int(
@@ -347,9 +358,11 @@ class LinkerHintReceiver:
             reply_fn=self._enqueue_reply,
             max_concurrency=max_conc,
             max_prefetch_bps=max_bps,
+            max_burst_bytes=max_burst,
             chunk_pages=chunk_pages,
             dedup_ttl_s=dedup_ttl_s,
             high_priority_yield_cap_s=high_yield_cap_s,
+            max_master_promotion_in_flight=max_master_promo,
             est_object_bytes=self._est_object_bytes,
             clock=self._clock,
         )

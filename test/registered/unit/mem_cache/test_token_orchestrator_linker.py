@@ -1538,6 +1538,126 @@ master_evicted_size_bytes_mem 386027758592
         self.assertEqual(stats["submitted_ops"], 2)
         self.assertEqual(stats["no_eligible_ops"], 2)
 
+    def test_tcp_safe_defaults_strict_yield_and_master_promotion_backpressure(self):
+        from unittest.mock import patch
+
+        from sglang.srt.mem_cache.storage.mooncake_store.token_orchestrator_policy import (
+            DEFAULT_HIGH_PRIORITY_YIELD_CAP_S,
+            DEFAULT_MAX_MASTER_PROMOTION_IN_FLIGHT,
+            DEFAULT_MAX_PREFETCH_BPS,
+            DEFAULT_PREFETCH_BURST_BYTES,
+            DEFAULT_PREFETCH_CHUNK_PAGES,
+        )
+
+        # Verify TCP-safe defaults prevent Mooncake TransferWrite saturation.
+        self.assertEqual(DEFAULT_PREFETCH_CHUNK_PAGES, 16)
+        self.assertEqual(DEFAULT_MAX_PREFETCH_BPS, 1024 * 1024 * 1024)
+        self.assertEqual(DEFAULT_PREFETCH_BURST_BYTES, 256 * 1024 * 1024)
+        self.assertLess(DEFAULT_HIGH_PRIORITY_YIELD_CAP_S, 0.0)
+        self.assertEqual(DEFAULT_MAX_MASTER_PROMOTION_IN_FLIGHT, 2)
+
+        class _Resp:
+            def __init__(self, body: str) -> None:
+                self._body = body.encode()
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        scraper = MasterMetricsScraper("http://127.0.0.1:28742/metrics")
+        telemetry = LinkerTelemetryCollector(master_scraper=scraper)
+        layout = {
+            "page_size": 64,
+            "key_prefix": "model_",
+            "pools": [{"pool": "kv", "suffixes": ["_tp0_k"], "trailing_pages": 0}],
+        }
+        dispatched: list[str] = []
+        done = threading.Event()
+        replies: dict[str, dict] = {}
+
+        def _prefetch(keys):
+            dispatched.extend(keys)
+            return [1] * len(keys)
+
+        def _reply(op_id, upd):
+            replies[op_id] = upd
+            done.set()
+
+        # Simulate Mooncake Master reporting master_promotion_in_flight=2 (saturated).
+        with patch(
+            "urllib.request.urlopen",
+            return_value=_Resp(
+                "master_allocated_bytes 100\n"
+                "master_total_capacity_bytes 1000\n"
+                "master_promotion_in_flight 2\n"
+            ),
+        ):
+            telemetry.snapshot_and_reset_deltas()
+        self.assertEqual(telemetry.master_promotion_in_flight, 2)
+
+        table = BoundedPolicyTable()
+        sched = PrefetchScheduler(
+            layout=layout,
+            policy_table=table,
+            telemetry=telemetry,
+            prefetch_fn=_prefetch,
+            replica_residency_fn=None,
+            reply_fn=_reply,
+            max_concurrency=1,
+            max_prefetch_bps=4096,
+            max_burst_bytes=1024,
+            chunk_pages=1,
+            dedup_ttl_s=0.0,
+            est_object_bytes=1024,
+        )
+        # Also hold active_on_demand_reads=1 to verify default strict yield for high priority.
+        telemetry.on_demand_load_start(4096)
+        sched.start()
+        try:
+            h0, h1 = _page_hash(90), _page_hash(91)
+            sched.submit(
+                op_id="op-tcp-safe",
+                session_id="s1",
+                segment_id="seg-tcp",
+                pages=[h0, h1],
+                priority_class="high",
+                deadline_rel_s=5.0,
+            )
+            # Must stay paused while on-demand read is active (even for high priority!).
+            time.sleep(0.08)
+            self.assertEqual(dispatched, [])
+
+            # End on-demand read; must STILL stay paused because master_promotion_in_flight == 2!
+            telemetry.on_demand_load_end(4096, 4096, 0.08)
+            time.sleep(0.08)
+            self.assertEqual(dispatched, [])
+
+            # Master promotion queue drains to 1 -> wakes scheduler and paces 2 chunks cleanly.
+            t_release = time.monotonic()
+            with patch(
+                "urllib.request.urlopen",
+                return_value=_Resp(
+                    "master_allocated_bytes 100\n"
+                    "master_total_capacity_bytes 1000\n"
+                    "master_promotion_in_flight 1\n"
+                ),
+            ):
+                telemetry.snapshot_and_reset_deltas()
+            self.assertTrue(done.wait(timeout=3.0))
+            elapsed_after_release = time.monotonic() - t_release
+        finally:
+            sched.stop()
+
+        self.assertEqual(replies["op-tcp-safe"]["status"], "submitted")
+        self.assertEqual(len(dispatched), 2)
+        # Second 1024 B chunk at 4096 B/s with 1024 B burst cap must wait ~0.25s (>= 0.15s).
+        self.assertGreaterEqual(elapsed_after_release, 0.15)
+
 
 if __name__ == "__main__":
     unittest.main()

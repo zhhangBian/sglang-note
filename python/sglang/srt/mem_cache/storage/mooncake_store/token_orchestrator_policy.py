@@ -27,10 +27,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_TTL_MS = 300_000  # 5 minutes hard upper bound (no permanent PIN)
 DEFAULT_MAX_POLICY_PAGES = 65_536
 DEFAULT_MAX_PREFETCH_CONCURRENCY = 1
-DEFAULT_MAX_PREFETCH_BPS = 2 * 1024 * 1024 * 1024  # 2 GiB/s per-worker cap
-DEFAULT_PREFETCH_CHUNK_PAGES = 64
+DEFAULT_MAX_PREFETCH_BPS = 1 * 1024 * 1024 * 1024  # 1 GiB/s TCP-safe per-worker cap
+DEFAULT_PREFETCH_BURST_BYTES = 256 * 1024 * 1024  # 256 MiB max burst (1 chunk)
+DEFAULT_PREFETCH_CHUNK_PAGES = 16
 DEFAULT_PREFETCH_DEDUP_TTL_S = 2.0
-DEFAULT_HIGH_PRIORITY_YIELD_CAP_S = 0.25
+DEFAULT_HIGH_PRIORITY_YIELD_CAP_S = -1.0  # <0: strict yield while on-demand reads run
+DEFAULT_MAX_MASTER_PROMOTION_IN_FLIGHT = 2
 DEFAULT_EVICTION_RATE_WINDOW_S = 60.0
 DEFAULT_EST_OBJECT_BYTES = 16 * 1024 * 1024  # Fallback only if size unknown
 
@@ -797,10 +799,17 @@ class MasterMetricsScraper:
         elif window_s > 0.0:
             evict_rate_bps = evict_delta / window_s
 
+        promo_in_flight = _first_present(
+            parsed,
+            ("master_promotion_in_flight",),
+        )
+
         out: dict[str, Any] = {
             "dram_eviction_bytes_delta": evict_delta,
             "dram_eviction_rate_bps": evict_rate_bps,
         }
+        if promo_in_flight is not None:
+            out["master_promotion_in_flight"] = max(0, int(promo_in_flight))
         if used is not None:
             out["dram_used_bytes"] = max(0, int(used))
         if capacity is not None and capacity > 0:
@@ -895,11 +904,13 @@ class LinkerTelemetryCollector:
         self._lock = threading.Lock()
         self.on_demand_idle_cond = threading.Condition(self._lock)
 
-        # Live gauges (read by PrefetchScheduler for strict on-demand preemption).
+        # Live gauges (read by PrefetchScheduler for strict on-demand preemption
+        # and Mooncake Master promotion queue backpressure).
         self.active_on_demand_reads: int = 0
         self.inflight_load_bytes: int = 0
         self.inflight_prefetch_ops: int = 0
         self.inflight_prefetch_bytes: int = 0
+        self.master_promotion_in_flight: int = 0
 
         # EWMA & rolling window stats.
         self._io_queue_ewma_ms: float = 0.0
@@ -1076,6 +1087,13 @@ class LinkerTelemetryCollector:
             if self._master_scraper is not None
             else {}
         )
+        promo_inflight = master_info.get("master_promotion_in_flight")
+        if promo_inflight is not None:
+            with self._lock:
+                prev_promo = self.master_promotion_in_flight
+                self.master_promotion_in_flight = max(0, int(promo_inflight))
+                if self.master_promotion_in_flight < prev_promo:
+                    self.on_demand_idle_cond.notify_all()
         engine_raw = (
             self._engine_gauge_sampler()
             if self._engine_gauge_sampler is not None
@@ -1281,9 +1299,11 @@ class PrefetchScheduler:
         reply_fn: Callable[[str, dict[str, Any]], None],
         max_concurrency: int = DEFAULT_MAX_PREFETCH_CONCURRENCY,
         max_prefetch_bps: int = DEFAULT_MAX_PREFETCH_BPS,
+        max_burst_bytes: int = DEFAULT_PREFETCH_BURST_BYTES,
         chunk_pages: int = DEFAULT_PREFETCH_CHUNK_PAGES,
         dedup_ttl_s: float = DEFAULT_PREFETCH_DEDUP_TTL_S,
         high_priority_yield_cap_s: float = DEFAULT_HIGH_PRIORITY_YIELD_CAP_S,
+        max_master_promotion_in_flight: int = DEFAULT_MAX_MASTER_PROMOTION_IN_FLIGHT,
         est_object_bytes: int = DEFAULT_EST_OBJECT_BYTES,
         max_queue_size: int = 256,
         clock: Callable[[], float] = time.monotonic,
@@ -1297,9 +1317,11 @@ class PrefetchScheduler:
 
         self.max_concurrency = max(1, int(max_concurrency))
         self.max_prefetch_bps = max(0, int(max_prefetch_bps))
+        self.max_burst_bytes = max(0, int(max_burst_bytes))
         self.chunk_pages = max(1, int(chunk_pages))
         self.dedup_ttl_s = max(0.0, float(dedup_ttl_s))
         self.high_priority_yield_cap_s = float(high_priority_yield_cap_s)
+        self.max_master_promotion_in_flight = max(0, int(max_master_promotion_in_flight))
         self.est_object_bytes = max(1, int(est_object_bytes))
         self.max_queue_size = max(1, int(max_queue_size))
         self._clock = clock
@@ -1315,8 +1337,13 @@ class PrefetchScheduler:
         self._canceled_segments: set[str] = set()
         self._canceled_sessions: set[str] = set()
 
-        # Token-bucket rate limiter state.
-        self._bucket_bytes: float = float(self.max_prefetch_bps)
+        # Token-bucket rate limiter state (burst capped to avoid Mooncake TCP spikes).
+        self._bucket_capacity: float = (
+            float(min(self.max_prefetch_bps, self.max_burst_bytes))
+            if self.max_prefetch_bps > 0 and self.max_burst_bytes > 0
+            else float(self.max_prefetch_bps)
+        )
+        self._bucket_bytes: float = self._bucket_capacity
         self._bucket_last_refill: float = clock()
 
         # Short-TTL physical-key dedup cache.
@@ -1550,15 +1577,19 @@ class PrefetchScheduler:
             )
 
     def _wait_for_on_demand_idle(self, item: _PrefetchItem) -> bool:
-        """Yield background prefetch strictly while on-demand inference reads run.
+        """Yield background prefetch strictly while on-demand inference reads run
+        or while Mooncake Master's async promotion queue is saturated.
 
         - `on_demand` (rank 0) never yields.
-        - `high` (rank 1, e.g. already-queued returning turns / RL prompt groups)
-          yields for up to `high_priority_yield_cap_s` when 1 on-demand read runs
-          (protecting initial layer loads without starving imminent promotions for
-          10s into deadline expiry), and yields strictly when >= 2 on-demand reads run.
-        - `normal` / `background` (rank >= 2) yield strictly whenever any on-demand
-          read is active.
+        - `high` (rank 1) yields strictly while `active_on_demand_reads > 0` by
+          default (`high_priority_yield_cap_s < 0`, protecting Mooncake TCP
+          transport from concurrent Get + Promotion saturation). Optional
+          `high_priority_yield_cap_s >= 0` allows bounded head-start overlap on
+          RDMA/non-contending transports when `active_on_demand_reads == 1`.
+        - `normal` / `background` (rank >= 2) always yield strictly while any
+          on-demand read is active.
+        - All `priority_rank > 0` yield while `master_promotion_in_flight >=
+          max_master_promotion_in_flight` (when cap > 0).
         """
         if item.priority_rank == 0:
             return True
@@ -1573,19 +1604,24 @@ class PrefetchScheduler:
                     return False
                 with self._telemetry.on_demand_idle_cond:
                     active = self._telemetry.active_on_demand_reads
-                    if active == 0:
-                        return True
-                    if (
+                    promo_busy = (
+                        self.max_master_promotion_in_flight > 0
+                        and self._telemetry.master_promotion_in_flight
+                        >= self.max_master_promotion_in_flight
+                    )
+                    demand_ok = active == 0 or (
                         item.priority_rank == 1
                         and active == 1
                         and self.high_priority_yield_cap_s >= 0.0
                         and (now - yield_start) >= self.high_priority_yield_cap_s
-                    ):
+                    )
+                    if demand_ok and not promo_busy:
                         return True
                     yielded = True
-                    wait_s = min(0.02, max(0.001, item.deadline_mono - now))
+                    wait_s = min(0.05 if promo_busy else 0.02, max(0.001, item.deadline_mono - now))
                     if (
-                        item.priority_rank == 1
+                        not promo_busy
+                        and item.priority_rank == 1
                         and active == 1
                         and self.high_priority_yield_cap_s > 0.0
                     ):
@@ -1600,6 +1636,7 @@ class PrefetchScheduler:
     def _acquire_rate_budget(self, num_bytes: int, item: _PrefetchItem) -> bool:
         if self.max_prefetch_bps <= 0 or num_bytes <= 0 or item.priority_rank == 0:
             return True
+        required = min(float(num_bytes), self._bucket_capacity)
         while True:
             if self._stop or self._is_canceled(item):
                 return False
@@ -1610,13 +1647,13 @@ class PrefetchScheduler:
                 dt = max(0.0, now - self._bucket_last_refill)
                 self._bucket_last_refill = now
                 self._bucket_bytes = min(
-                    float(self.max_prefetch_bps),
+                    self._bucket_capacity,
                     self._bucket_bytes + dt * self.max_prefetch_bps,
                 )
-                if self._bucket_bytes >= num_bytes or num_bytes >= self.max_prefetch_bps:
-                    self._bucket_bytes = max(0.0, self._bucket_bytes - num_bytes)
+                if self._bucket_bytes >= required:
+                    self._bucket_bytes = max(0.0, self._bucket_bytes - required)
                     return True
-                deficit = num_bytes - self._bucket_bytes
+                deficit = required - self._bucket_bytes
                 sleep_s = min(deficit / self.max_prefetch_bps, 0.05)
             rem = item.deadline_mono - now
             if rem <= 0.0:
